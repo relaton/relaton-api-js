@@ -33,7 +33,9 @@ async function main(argv: string[]): Promise<void> {
     }
     case "arm": {
       const r = await arm({}, env);
-      console.log(`armed: ${r.flavors} flavors converged`);
+      console.log(
+        `armed: ${r.flavors} flavors, shadow ${r.shadow_total} records vs live ${r.live_total}`,
+      );
       break;
     }
     case "resume": {
@@ -70,7 +72,12 @@ async function main(argv: string[]): Promise<void> {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   main(process.argv.slice(2)).catch((err: unknown) => {
-    console.error(err instanceof Error ? err.message : String(err));
+    // Never print a message that carries the credential: scrub the token
+    // out of anything this CLI reports.
+    const token = process.env.CLOUDFLARE_API_TOKEN;
+    let text = err instanceof Error ? err.message : String(err);
+    if (token) text = text.split(token).join("***");
+    console.error(text);
     process.exitCode = 1;
   });
 }

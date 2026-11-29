@@ -148,10 +148,13 @@ jobs:
           FLAVOR: ${{ matrix.flavor }}
         run: |
           set -e
-          sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty')
+          # The skip is an optimization: any hiccup here (wrangler stdout
+          # pollution tripping jq, a transient D1 error) must yield "no
+          # skip" and let the wave run - it must never fail a flavor.
+          sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty' || true)
           stored=$(npx wrangler@4 d1 execute "$TARGET" --remote \
             --command "SELECT value FROM meta WHERE key='index_sha256:${FLAVOR}'" \
-            --json | jq -r '.[0].results[0].value // empty')
+            --json 2>/dev/null | jq -r '.[0].results[0].value // empty' 2>/dev/null || true)
           echo "manifest sha=${sha:0:12} stored=${stored:0:12}"
           if [ -n "$sha" ] && [ -n "$stored" ] && [ "$sha" == "$stored" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -379,10 +382,13 @@ jobs:
           FLAVOR: ${{ github.event.client_payload.flavor }}
         run: |
           set -e
-          sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty')
+          # The skip is an optimization: any hiccup here (wrangler stdout
+          # pollution tripping jq, a transient D1 error) must yield "no
+          # skip" and let the wave run - it must never fail a flavor.
+          sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty' || true)
           stored=$(npx wrangler@4 d1 execute "$TARGET" --remote \
             --command "SELECT value FROM meta WHERE key='index_sha256:${FLAVOR}'" \
-            --json | jq -r '.[0].results[0].value // empty')
+            --json 2>/dev/null | jq -r '.[0].results[0].value // empty' 2>/dev/null || true)
           echo "manifest sha=${sha:0:12} stored=${stored:0:12}"
           if [ -n "$sha" ] && [ -n "$stored" ] && [ "$sha" == "$stored" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"

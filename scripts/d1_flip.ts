@@ -41,6 +41,13 @@ async function main(argv: string[]): Promise<void> {
       console.log("bluegreen=armed");
       break;
     }
+    case "arming": {
+      // Begin populating the shadow: full sweeps land dark, readers stay
+      // on live, promotions stay refused until `arm` verifies convergence.
+      await setState("arming", {}, env);
+      console.log("bluegreen=arming");
+      break;
+    }
     case "degrade": {
       await setState("degraded", {}, env);
       console.log("bluegreen=degraded");

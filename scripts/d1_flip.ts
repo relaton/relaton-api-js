@@ -5,6 +5,7 @@
 // (see that file for the modes and the state machine)
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { spawn } from "node:child_process";
 import {
   arm,
   getStatus,
@@ -12,11 +13,32 @@ import {
   renderConfig,
   setState,
   type CfEnv,
+  type DeployFn,
   type FlipIo,
+  type WriteOpts,
 } from "../packages/relaton-api/src/lib/flip.ts";
 
 const io: FlipIo = { readFileSync, writeFileSync };
 const env: CfEnv = process.env;
+const srcPath = "wrangler.jsonc";
+const dstPath = "wrangler.flip-deploy.jsonc";
+
+/** State changes ship as a wrangler deploy of the patched config. */
+const deploy: DeployFn = (configPath) =>
+  new Promise((resolve, reject) => {
+    const child = spawn("npx", ["wrangler", "deploy", "--config", configPath], {
+      stdio: "inherit",
+    });
+    child.on("exit", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`wrangler deploy exited ${code}`));
+    });
+    child.on("error", reject);
+  });
+
+function writeOpts(): WriteOpts {
+  return { deploy, io, srcPath, dstPath };
+}
 
 async function main(argv: string[]): Promise<void> {
   const [mode, ...rest] = argv;
@@ -27,31 +49,31 @@ async function main(argv: string[]): Promise<void> {
     }
     case "promote": {
       const requireArmed = rest.includes("--require-armed");
-      const r = await promote({ requireArmed }, env);
+      const r = await promote({ requireArmed, ...writeOpts() }, env);
       for (const [k, v] of Object.entries(r)) console.log(`${k}=${v}`);
       break;
     }
     case "arm": {
-      const r = await arm({}, env);
+      const r = await arm(writeOpts(), env);
       console.log(
         `armed: ${r.flavors} flavors, shadow ${r.shadow_total} records vs live ${r.live_total}`,
       );
       break;
     }
     case "resume": {
-      await setState("armed", {}, env);
+      await setState("armed", writeOpts(), env);
       console.log("bluegreen=armed");
       break;
     }
     case "arming": {
       // Begin populating the shadow: full sweeps land dark, readers stay
-      // on live, promotions stay refused until `arm` verifies convergence.
-      await setState("arming", {}, env);
+      // on live, promotions stay refused until `arm` verifies coverage.
+      await setState("arming", writeOpts(), env);
       console.log("bluegreen=arming");
       break;
     }
     case "degrade": {
-      await setState("degraded", {}, env);
+      await setState("degraded", writeOpts(), env);
       console.log("bluegreen=degraded");
       break;
     }

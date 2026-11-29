@@ -3,9 +3,9 @@
 // D1's import machinery holds a DATABASE-WIDE lock: while a wave's SQL
 // file executes, every read on that database fails, which is why imports
 // 500 the whole read path. The fix is two databases: waves land in the
-// dark one, then this script promotes it atomically by swapping the
-// worker's D1 binding (script settings PUT), and the workflow replays
-// the same files into the previous live so the pair stays converged.
+// dark one, then this script promotes it by deploying a patched config
+// whose DB binding names the dark side, and the workflow replays the
+// same files into the previous live so the pair stays converged.
 //
 // The Cloudflare script settings are the single source of truth for
 // which database is live, the bluegreen state, and the LIVE_DB_ID var
@@ -13,6 +13,12 @@
 // binding the settings already name (see the `config` mode) — a plain
 // `wrangler deploy` would revert the binding to the committed
 // wrangler.jsonc and silently undo the last promotion.
+//
+// State changes ship via wrangler deploy (patched config): the
+// standalone script-settings PUT is 10405-blocked for API tokens, while
+// deploys carry bindings + vars and this account's tokens accept them.
+// Deploys are zero-downtime version rollouts, so a promotion moves
+// readers atomically.
 //
 // State machine (script settings var BLUEGREEN):
 //   off      single-database mode; promote refuses
@@ -27,8 +33,8 @@
 //
 // Modes (node --experimental-strip-types scripts/d1_flip.ts <mode>):
 //   status                     print the lane as JSON
-//   promote [--require-armed]  swap the live binding to the dark database
-//   arm                        assert both databases converged, set armed
+//   promote [--require-armed]  deploy the config naming the dark database
+//   arm                        coverage-gate the shadow, set armed
 //   resume                     clear degraded back to armed (after the
 //                              dark side was converged by hand)
 //   degrade                    set degraded (the workflow calls this when
@@ -39,8 +45,8 @@
 //                              --shadow, the entry targets the shadow
 //                              database instead (for its migrations)
 //
-// All HTTP goes through a CFApi fetcher the entry points accept, so the
-// logic is testable without Cloudflare.
+// All HTTP goes through a CFApi fetcher the entry points accept, and the
+// deploy through a DeployFn, so the logic is testable without Cloudflare.
 
 export const WORKER_NAME = "api-relaton-org";
 export const STATE_VARS = { live: "LIVE_DB_ID", state: "BLUEGREEN" } as const;
@@ -165,7 +171,6 @@ async function getSettings(fetchApi: CFApi, accountId: string): Promise<CfSettin
   )) as CfSettings;
 }
 
-
 /** Minimal JSONC line-comment stripper (wrangler configs carry // notes). */
 export function stripJsonc(raw: string): string {
   let out = "";
@@ -209,9 +214,10 @@ export function patchSettings(
     }
     return b;
   });
-  // A worker deployed before this feature carries neither var; a PUT that
-  // only patched existing bindings would silently keep the state absent,
-  // and every later `promote --require-armed` would refuse on "off".
+  // A worker deployed before this feature carries neither var; a patch
+  // that only rewrote existing bindings would silently keep the state
+  // absent, and every later `promote --require-armed` would refuse on
+  // "off".
   if (!bindings.some((b) => b.type === "plain_text" && b.name === STATE_VARS.live)) {
     bindings.push({ type: "plain_text", name: STATE_VARS.live, text: dbId });
   }
@@ -235,26 +241,112 @@ export async function getStatus(
   return laneOf(settings, pair);
 }
 
-/**
- * Promote the dark database atomically: one settings PUT swaps the
- * binding, so readers never observe a half-swapped state.
- */
-export async function promote(
-  opts: { requireArmed?: boolean; fetchApi?: CFApi } = {},
-  env: CfEnv,
-): Promise<{ promoted: string; previous_live: string; bluegreen: string }> {
+export interface FlipIo {
+  readFileSync(path: string, encoding: "utf8"): string;
+  writeFileSync(path: string, data: string): void;
+}
+
+export type DeployFn = (configPath: string) => Promise<void>;
+
+export interface WriteOpts {
+  fetchApi?: CFApi;
+  /**
+   * Ships a mutation by deploying the patched config. Required for state
+   * changes: the standalone script-settings PUT is 10405-blocked for API
+   * tokens, while wrangler deploy (which carries bindings + vars) is the
+   * mechanism this account's tokens accept. The callback receives the
+   * path of the emitted config.
+   */
+  deploy?: DeployFn;
+  io?: FlipIo;
+  srcPath?: string;
+  dstPath?: string;
+}
+
+function writeCtx(opts: WriteOpts, env: CfEnv): { fetchApi: CFApi; accountId: string } {
   const fetchApi = opts.fetchApi ?? makeFetchApi(env);
-  const { accountId } = resolveAccount(env);
+  return { fetchApi, accountId: resolveAccount(env).accountId };
+}
+
+/** Emit a wrangler config from already-patched settings. */
+function renderConfigFrom(
+  settings: CfSettings,
+  lane: Lane,
+  pair: [CfDatabase, CfDatabase],
+  opts: WriteOpts,
+): void {
+  if (!opts.io || !opts.srcPath || !opts.dstPath) {
+    throw new Error("mutations require io/srcPath/dstPath to emit the patched config");
+  }
+  const config = JSON.parse(stripJsonc(opts.io.readFileSync(opts.srcPath, "utf8"))) as {
+    d1_databases: Array<{ binding: string; database_name?: string; database_id: string }>;
+    vars?: Record<string, string>;
+  };
+  const bound = bindingOf(settings).id;
+  const target = pair.find((db) => db.uuid === bound);
+  if (!target) throw new Error("could not resolve the config target database");
+  const binding = config.d1_databases.find((b) => b.binding === "DB");
+  if (!binding) throw new Error("source config has no d1 binding DB");
+  binding.database_name = target.name;
+  binding.database_id = target.uuid;
+  config.vars = {
+    ...config.vars,
+    [STATE_VARS.live]: lane.live_id,
+    [STATE_VARS.state]: lane.bluegreen,
+  };
+  opts.io.writeFileSync(opts.dstPath, JSON.stringify(config, null, 2) + "\n");
+}
+
+async function mutateViaDeploy(
+  mut: { dbId: string; bluegreen?: string },
+  opts: WriteOpts,
+  env: CfEnv,
+): Promise<Lane> {
+  if (!opts.deploy) {
+    throw new Error(
+      "state changes require a deploy callback — they ship via a patched-config wrangler deploy",
+    );
+  }
+  const { fetchApi, accountId } = writeCtx(opts, env);
   const pair = await listPair(fetchApi, accountId);
   const settings = await getSettings(fetchApi, accountId);
-  const lane = laneOf(settings, pair);
+  const next = patchSettings(settings, mut);
+  const lane = laneOf(next, pair);
+  renderConfigFrom(next, lane, pair, opts);
+  await opts.deploy(opts.dstPath!);
+  // The deploy carries the new settings; verify they took (retries cover
+  // propagation lag).
+  for (let attempt = 0; ; attempt++) {
+    const after = await getSettings(fetchApi, accountId);
+    const got = laneOf(after, pair);
+    if (got.live_id === lane.live_id && got.bluegreen === lane.bluegreen) {
+      return got;
+    }
+    if (attempt >= 3) {
+      throw new Error(
+        `deploy did not take: expected live=${lane.live_id} bluegreen=${lane.bluegreen}, got live=${got.live_id} bluegreen=${got.bluegreen}`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+}
+
+/**
+ * Promote the dark database: deploy the patched config whose DB binding
+ * names the dark side, then verify the live settings moved. Readers move
+ * atomically with the deploy (zero-downtime version rollout).
+ */
+export async function promote(
+  opts: WriteOpts & { requireArmed?: boolean } = {},
+  env: CfEnv,
+): Promise<{ promoted: string; previous_live: string; bluegreen: string }> {
+  const { fetchApi, accountId } = writeCtx(opts, env);
+  const pair = await listPair(fetchApi, accountId);
+  const lane = laneOf(await getSettings(fetchApi, accountId), pair);
   if (opts.requireArmed && lane.bluegreen !== "armed") {
     throw new Error(`refusing to promote while bluegreen is "${lane.bluegreen}" (need "armed")`);
   }
-  await fetchApi(`/accounts/${accountId}/workers/scripts/${WORKER_NAME}/settings`, {
-    method: "PUT",
-    body: patchSettings(settings, { dbId: lane.dark_id }),
-  });
+  await mutateViaDeploy({ dbId: lane.dark_id }, opts, env);
   return { promoted: lane.dark_name, previous_live: lane.live_name, bluegreen: lane.bluegreen };
 }
 
@@ -281,11 +373,10 @@ async function queryDb(
  * arming sweeps carry the current corpus, live carries last sweep's.
  */
 export async function arm(
-  opts: { requireArming?: boolean; fetchApi?: CFApi } = {},
+  opts: WriteOpts & { requireArming?: boolean } = {},
   env: CfEnv,
 ): Promise<{ armed: boolean; flavors: number; shadow_total: number; live_total: number }> {
-  const fetchApi = opts.fetchApi ?? makeFetchApi(env);
-  const { accountId } = resolveAccount(env);
+  const { fetchApi, accountId } = writeCtx(opts, env);
   const pair = await listPair(fetchApi, accountId);
   const settings = await getSettings(fetchApi, accountId);
   const lane = laneOf(settings, pair);
@@ -314,32 +405,19 @@ export async function arm(
       `shadow holds ${shadowTotal} records vs live ${liveTotal} — partial shadow, refusing to arm`,
     );
   }
-  await fetchApi(`/accounts/${accountId}/workers/scripts/${WORKER_NAME}/settings`, {
-    method: "PUT",
-    body: patchSettings(settings, { dbId: lane.live_id, bluegreen: "armed" }),
-  });
+  await mutateViaDeploy({ dbId: lane.live_id, bluegreen: "armed" }, opts, env);
   return { armed: true, flavors: shadowRows.length, shadow_total: shadowTotal, live_total: liveTotal };
 }
 
-
 export async function setState(
   bluegreen: string,
-  opts: { fetchApi?: CFApi } = {},
+  opts: WriteOpts = {},
   env: CfEnv,
 ): Promise<{ bluegreen: string }> {
-  const fetchApi = opts.fetchApi ?? makeFetchApi(env);
-  const { accountId } = resolveAccount(env);
+  const { fetchApi, accountId } = writeCtx(opts, env);
   const settings = await getSettings(fetchApi, accountId);
-  await fetchApi(`/accounts/${accountId}/workers/scripts/${WORKER_NAME}/settings`, {
-    method: "PUT",
-    body: patchSettings(settings, { dbId: bindingOf(settings).id, bluegreen }),
-  });
+  await mutateViaDeploy({ dbId: bindingOf(settings).id, bluegreen }, opts, env);
   return { bluegreen };
-}
-
-export interface FlipIo {
-  readFileSync(path: string, encoding: "utf8"): string;
-  writeFileSync(path: string, data: string): void;
 }
 
 /**
@@ -355,12 +433,6 @@ export async function renderConfig(
   opts: { shadow?: boolean; io: FlipIo; fetchApi?: CFApi },
   env: CfEnv,
 ): Promise<Lane & { config_target: string }> {
-  if (!opts.io) throw new Error("renderConfig requires an io (no filesystem here); the CLI wrapper supplies node:fs");
-  const io = opts.io;
-  const config = JSON.parse(stripJsonc(io.readFileSync(srcPath, "utf8"))) as {
-    d1_databases: Array<{ binding: string; database_name?: string; database_id: string }>;
-    vars?: Record<string, string>;
-  };
   const fetchApi = opts.fetchApi ?? makeFetchApi(env);
   const { accountId } = resolveAccount(env);
   const pair = await listPair(fetchApi, accountId);
@@ -372,6 +444,10 @@ export async function renderConfig(
     : pair.find((db) => db.uuid === lane.live_id);
   if (!target) throw new Error("could not resolve the config target database");
 
+  const config = JSON.parse(stripJsonc(opts.io.readFileSync(srcPath, "utf8"))) as {
+    d1_databases: Array<{ binding: string; database_name?: string; database_id: string }>;
+    vars?: Record<string, string>;
+  };
   const binding = config.d1_databases.find((b) => b.binding === "DB");
   if (!binding) throw new Error("source config has no d1 binding DB");
   binding.database_name = target.name;
@@ -381,6 +457,6 @@ export async function renderConfig(
     [STATE_VARS.live]: lane.live_id,
     [STATE_VARS.state]: lane.bluegreen,
   };
-  io.writeFileSync(dstPath, JSON.stringify(config, null, 2) + "\n");
+  opts.io.writeFileSync(dstPath, JSON.stringify(config, null, 2) + "\n");
   return { ...lane, config_target: target.name };
 }

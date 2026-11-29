@@ -29,6 +29,23 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Resolve the blue-green lane
+        id: lane
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -e
+          # relaton-api-js#190: bluegreen off/degraded targets live;
+          # arming populates the shadow; armed lands dark + promotes.
+          node --experimental-strip-types scripts/d1_flip.ts status > lane.json
+          state=$(jq -r .bluegreen lane.json)
+          case "$state" in
+            armed|arming) echo "target=$(jq -r .dark_name lane.json)" >> "$GITHUB_OUTPUT" ;;
+            *)            echo "target=$(jq -r .live_name lane.json)" >> "$GITHUB_OUTPUT" ;;
+          esac
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          if [ "$state" = "armed" ]; then echo "promote=true"; else echo "promote=false"; fi >> "$GITHUB_OUTPUT"
       - name: Clone the data repo for dataset reads
         # Datasets are committed in relaton-data-*; reading them off a local
         # clone removes the ~80k raw.githubusercontent fetches that rate
@@ -44,6 +61,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ steps.lane.outputs.target }}
         # Numeric order, never a glob: the dump rotates iso.sql, iso-2.sql,
         # ... and a lexicographic glob imports iso-10 first and iso.sql
         # last — child rows (doc_keys, projections) would land before their
@@ -59,7 +77,7 @@ jobs:
             f="$1"
             for attempt in 1 2 3; do
               echo "importing $f (attempt $attempt)"
-              if npx wrangler@4 d1 execute api-relaton-org --remote --file="$f" --yes; then
+              if npx wrangler@4 d1 execute "$TARGET" --remote --file="$f" --yes; then
                 return 0
               fi
               echo "import of $f failed, waiting 60s before retry"
@@ -78,6 +96,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ steps.lane.outputs.target }}
         # The 2026-11-12 iso legs lost the reconcile three times here: no
         # retry (the data-files step had it, this one never did) and no
         # index on (flavor, indexed_at) - every bounded round scanned the
@@ -87,7 +106,7 @@ jobs:
           rec="bulk-sql/${{ inputs.flavor }}-reconcile.sql"
           for attempt in 1 2 3; do
             echo "importing $rec (attempt $attempt)"
-            if npx wrangler@4 d1 execute api-relaton-org --remote --file="$rec" --yes; then
+            if npx wrangler@4 d1 execute "$TARGET" --remote --file="$rec" --yes; then
               exit 0
             fi
             echo "import of $rec failed, waiting 60s before retry"
@@ -99,6 +118,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ steps.lane.outputs.target }}
         # Wrangler's sql.ingest can silently drop a file's tail ("Warning:
         # leftover buffer", 2026-11-12 etsi: the last ~3.4k rows and the
         # final chunk's flavors_v2 upsert never executed, and the leg still
@@ -109,7 +129,7 @@ jobs:
           set -e
           flavor="${{ inputs.flavor }}"
           before="${{ steps.dump.outputs.before }}"
-          indexed=$(npx wrangler@4 d1 execute api-relaton-org --remote \
+          indexed=$(npx wrangler@4 d1 execute "$TARGET" --remote \
             --command "SELECT indexed_at FROM flavors_v2 WHERE flavor='${flavor}'" \
             --json | jq -r '.[0].results[0].indexed_at')
           # Normalize for string compare: 2026-...T18:58:42.698Z sorts
@@ -122,3 +142,56 @@ jobs:
             echo "flavors_v2.indexed_at for ${flavor} is stale — the import tail was lost"
             exit 1
           fi
+
+      - name: Promote the wave to readers
+        id: promote
+        if: steps.lane.outputs.promote == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -e
+          node --experimental-strip-types scripts/d1_flip.ts promote --require-armed | tee promote.txt
+          echo "previous_live=$(sed -n 's/^previous_live=//p' promote.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Catch up the previous live database
+        if: steps.promote.outputs.previous_live != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FLAVOR: ${{ inputs.flavor }}
+          PREV: ${{ steps.promote.outputs.previous_live }}
+        run: |
+          set -e
+          # Same contract as ingest.yml: replay the wave into the previous
+          # live; on failure degrade so the next promote refuses.
+          flavor="$FLAVOR"
+          prev="$PREV"
+          ok=1
+          import_one() {
+            f="$1"
+            for attempt in 1 2 3; do
+              echo "catch-up: importing $f into $prev (attempt $attempt)"
+              if npx wrangler@4 d1 execute "$prev" --remote --file="$f" --yes; then
+                return 0
+              fi
+              echo "catch-up import of $f failed, waiting 60s before retry"
+              sleep 60
+            done
+            return 1
+          }
+          if [ -f "bulk-sql/${flavor}.sql" ]; then import_one "bulk-sql/${flavor}.sql" || ok=0; fi
+          i=2
+          while [ "$ok" = "1" ] && [ -f "bulk-sql/${flavor}-${i}.sql" ]; do
+            import_one "bulk-sql/${flavor}-${i}.sql" || ok=0
+            i=$((i+1))
+          done
+          if [ "$ok" = "1" ] && [ -f "bulk-sql/${flavor}-reconcile.sql" ]; then
+            import_one "bulk-sql/${flavor}-reconcile.sql" || ok=0
+          fi
+          if [ "$ok" != "1" ]; then
+            echo "catch-up failed after retries - degrading bluegreen"
+            node --experimental-strip-types scripts/d1_flip.ts degrade
+            exit 1
+          fi
+          echo "previous live caught up"

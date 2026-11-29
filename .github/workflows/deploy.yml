@@ -47,8 +47,20 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Apply D1 migrations (blue-green shadow)
+        run: npx wrangler d1 migrations apply api-relaton-org-shadow --remote
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       - name: Deploy Worker
-        run: npx wrangler deploy
+        # The deployed config must carry the D1 binding the live script
+        # settings already name, not the committed wrangler.jsonc id — a
+        # plain deploy would silently revert the last blue-green promotion
+        # (relaton-api-js#190). scripts/d1_flip.ts config reads the live
+        # settings and emits the patched config.
+        run: |
+          node --experimental-strip-types scripts/d1_flip.ts config wrangler.jsonc wrangler.deploy.jsonc
+          npx wrangler deploy --config wrangler.deploy.jsonc
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

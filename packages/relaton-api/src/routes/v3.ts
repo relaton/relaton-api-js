@@ -449,7 +449,16 @@ const statusRoute = createRoute({
 v3Routes.openapi(statusRoute, async (c) => {
   try {
     await c.env.DB.prepare("SELECT key FROM documents_search LIMIT 1").first();
-    return c.json({ status: "ok", service: "relaton-api", release: c.env.API_VERSION ?? "dev" });
+    return c.json({
+      status: "ok",
+      service: "relaton-api",
+      release: c.env.API_VERSION ?? "dev",
+      // Blue-green read isolation (relaton-api-js#190): which database the
+      // DB binding currently serves, and the lane state. The flip script
+      // keeps both in step with the worker binding.
+      db: c.env.LIVE_DB_ID ?? null,
+      bluegreen: c.env.BLUEGREEN ?? "off",
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (isImportError(message)) {

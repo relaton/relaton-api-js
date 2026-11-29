@@ -6,6 +6,8 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
   # PRs validate the worker bundle exactly the way the deploy does —
   # `wrangler deploy --dry-run` rejects, among other things, a dependency

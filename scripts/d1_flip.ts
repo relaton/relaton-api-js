@@ -72,12 +72,16 @@ async function main(argv: string[]): Promise<void> {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   main(process.argv.slice(2)).catch((err: unknown) => {
-    // Never print a message that carries the credential: scrub the token
-    // out of anything this CLI reports.
+    // Never construct a token-derived string: if the token appears in a
+    // message, the branch prints a static redaction instead. Error
+    // messages themselves stay free of env-derived values (see flip.ts).
     const token = process.env.CLOUDFLARE_API_TOKEN;
-    let text = err instanceof Error ? err.message : String(err);
-    if (token) text = text.split(token).join("***");
-    console.error(text);
+    const text = err instanceof Error ? err.message : String(err);
+    if (token && text.includes(token)) {
+      console.error("<redacted: the message carried the API token>");
+    } else {
+      console.error(text);
+    }
     process.exitCode = 1;
   });
 }

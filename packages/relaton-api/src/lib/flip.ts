@@ -97,9 +97,10 @@ export function makeFetchApi(env: CfEnv): CFApi {
     });
     const data = (await res.json()) as { success?: boolean; result?: unknown; errors?: unknown };
     if (!res.ok || data.success === false) {
-      // Errors only — never the whole response body, which may echo
-      // request material (and the token must never reach an Error).
-      throw new Error(`CF API ${path} failed: ${JSON.stringify(data.errors)}`);
+      // The message must stay free of anything derived from the
+      // environment (the path carries the account id); the status and the
+      // API's own errors array identify the call without leaking it.
+      throw new Error(`CF API request failed (${res.status}): ${JSON.stringify(data.errors)}`);
     }
     return data.result;
   };

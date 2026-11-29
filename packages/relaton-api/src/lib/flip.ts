@@ -18,7 +18,8 @@
 //   off      single-database mode; promote refuses
 //   arming   the shadow database is being populated by full sweeps;
 //            promote refuses
-//   armed    both databases converged; waves promote + catch up
+//   armed    the shadow covers live's corpus (arm verifies: every flavor
+//            present, >=95% of records); waves promote + catch up
 //   degraded a catch-up replay failed after the last promotion; promote
 //            refuses (promoting again would regress readers to a stale
 //            database). Recover by converging the dark side and running
@@ -96,7 +97,9 @@ export function makeFetchApi(env: CfEnv): CFApi {
     });
     const data = (await res.json()) as { success?: boolean; result?: unknown; errors?: unknown };
     if (!res.ok || data.success === false) {
-      throw new Error(`CF API ${path} failed: ${JSON.stringify(data.errors ?? data)}`);
+      // Errors only — never the whole response body, which may echo
+      // request material (and the token must never reach an Error).
+      throw new Error(`CF API ${path} failed: ${JSON.stringify(data.errors)}`);
     }
     return data.result;
   };
@@ -268,13 +271,18 @@ async function queryDb(
 }
 
 /**
- * Arm only when both databases hold the same corpus: identical flavor
- * rows and identical counts, per flavor and in total.
+ * Arm the lane. During arming the live database deliberately stays a
+ * sweep behind the shadow (readers keep serving the old corpus while the
+ * shadow fills), so exact equality is impossible to reach and wrong to
+ * demand. The gate instead catches the catastrophic failure mode — a
+ * PARTIAL shadow: the shadow must cover every flavor the live database
+ * knows, and hold at least 95% of its records. Fresher is expected:
+ * arming sweeps carry the current corpus, live carries last sweep's.
  */
 export async function arm(
   opts: { requireArming?: boolean; fetchApi?: CFApi } = {},
   env: CfEnv,
-): Promise<{ armed: boolean; flavors: number }> {
+): Promise<{ armed: boolean; flavors: number; shadow_total: number; live_total: number }> {
   const fetchApi = opts.fetchApi ?? makeFetchApi(env);
   const { accountId } = resolveAccount(env);
   const pair = await listPair(fetchApi, accountId);
@@ -286,29 +294,32 @@ export async function arm(
     );
   }
 
-  const countSql = "SELECT flavor, COUNT(*) AS n FROM documents_v2 GROUP BY flavor ORDER BY flavor";
-  const a = await queryDb(fetchApi, accountId, pair[0]!.uuid, countSql);
-  const b = await queryDb(fetchApi, accountId, pair[1]!.uuid, countSql);
-  if (a.length !== b.length) {
+  const shadow = pair.find((db) => db.name.endsWith("-shadow"))!;
+  const live = pair.find((db) => !db.name.endsWith("-shadow"))!;
+  const countSql =
+    "SELECT flavor, COUNT(*) AS n FROM documents_v2 GROUP BY flavor ORDER BY flavor";
+  const shadowRows = await queryDb(fetchApi, accountId, shadow.uuid, countSql);
+  const liveRows = await queryDb(fetchApi, accountId, live.uuid, countSql);
+
+  const shadowBy = new Map(shadowRows.map((r) => [String(r.flavor), Number(r.n)]));
+  const missing = liveRows.map((r) => String(r.flavor)).filter((f) => !shadowBy.has(f));
+  if (missing.length) {
+    throw new Error(`shadow database is missing flavors live holds: ${missing.join(", ")}`);
+  }
+  const shadowTotal = shadowRows.reduce((acc, r) => acc + Number(r.n), 0);
+  const liveTotal = liveRows.reduce((acc, r) => acc + Number(r.n), 0);
+  if (shadowTotal < liveTotal * 0.95) {
     throw new Error(
-      `flavor sets differ: ${pair[0]!.name} has ${a.length}, ${pair[1]!.name} has ${b.length}`,
+      `shadow holds ${shadowTotal} records vs live ${liveTotal} — partial shadow, refusing to arm`,
     );
-  }
-  const diffs: string[] = [];
-  for (let i = 0; i < a.length; i++) {
-    if (a[i]!.flavor !== b[i]!.flavor || a[i]!.n !== b[i]!.n) {
-      diffs.push(`${a[i]!.flavor}: ${a[i]!.n} vs ${b[i]!.flavor}: ${b[i]!.n}`);
-    }
-  }
-  if (diffs.length) {
-    throw new Error(`databases are not converged:\n  ${diffs.join("\n  ")}`);
   }
   await fetchApi(`/accounts/${accountId}/workers/scripts/${WORKER_NAME}/settings`, {
     method: "PUT",
     body: patchSettings(settings, { dbId: lane.live_id, bluegreen: "armed" }),
   });
-  return { armed: true, flavors: a.length };
+  return { armed: true, flavors: shadowRows.length, shadow_total: shadowTotal, live_total: liveTotal };
 }
+
 
 export async function setState(
   bluegreen: string,

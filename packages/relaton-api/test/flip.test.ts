@@ -171,9 +171,81 @@ describe("arm", () => {
     );
   });
 
-  it("refuses unconverged databases without a PUT", async () => {
+  // The live database is a sweep behind the shadow during arming, so the
+  // gate tolerates fresher shadow counts (16 vs 15 here) but refuses a
+  // partial shadow.
+  it("arms when the shadow covers live's flavors", async () => {
     const { api, puts } = fakeApi(settingsWith(LIVE.uuid, "arming"));
-    await expect(arm({ requireArming: true, fetchApi: api }, env)).rejects.toThrow(/not converged/);
+    const r = await arm({ requireArming: true, fetchApi: api }, env);
+    expect(r).toEqual({ armed: true, flavors: 2, shadow_total: 16, live_total: 15 });
+    expect(puts).toHaveLength(1);
+    expect(puts[0]!.bindings.find((b) => b.name === "BLUEGREEN")!.text).toBe("armed");
+    // arming leaves the binding untouched
+    expect(puts[0]!.bindings.find((b) => b.name === "DB")!.id).toBe(LIVE.uuid);
+  });
+
+  it("refuses a shadow missing a live flavor, without a PUT", async () => {
+    const { api, puts } = fakeApi(settingsWith(LIVE.uuid, "arming"));
+    api.mockImplementation(async (path: string, opts: { method?: string; body?: unknown } = {}) => {
+      if (path === "/accounts/acct/d1/database") {
+        return [LIVE, SHADOW];
+      }
+      if (path.endsWith("/settings")) {
+        if (opts.method === "PUT") {
+          const next = opts.body as CfSettings;
+          puts.push(next);
+          return next;
+        }
+        return settingsWith(LIVE.uuid, "arming");
+      }
+      const q = path.match(/^\/accounts\/acct\/d1\/database\/([^/]+)\/query$/);
+      if (q) {
+        const rows =
+          q[1] === LIVE.uuid
+            ? [
+                { flavor: "iso", n: 10 },
+                { flavor: "itu", n: 5 },
+              ]
+            : [{ flavor: "iso", n: 10 }];
+        return [{ results: rows }];
+      }
+      throw new Error(`unexpected path: ${path}`);
+    });
+    await expect(arm({ requireArming: true, fetchApi: api }, env)).rejects.toThrow(/missing flavors/);
+    expect(puts).toHaveLength(0);
+  });
+
+  it("refuses a catastrophically partial shadow, without a PUT", async () => {
+    const { api, puts } = fakeApi(settingsWith(LIVE.uuid, "arming"));
+    api.mockImplementation(async (path: string, opts: { method?: string; body?: unknown } = {}) => {
+      if (path === "/accounts/acct/d1/database") {
+        return [LIVE, SHADOW];
+      }
+      if (path.endsWith("/settings")) {
+        if (opts.method === "PUT") {
+          const next = opts.body as CfSettings;
+          puts.push(next);
+          return next;
+        }
+        return settingsWith(LIVE.uuid, "arming");
+      }
+      const q = path.match(/^\/accounts\/acct\/d1\/database\/([^/]+)\/query$/);
+      if (q) {
+        const rows =
+          q[1] === LIVE.uuid
+            ? [
+                { flavor: "iso", n: 10 },
+                { flavor: "itu", n: 5 },
+              ]
+            : [
+                { flavor: "iso", n: 10 },
+                { flavor: "itu", n: 1 },
+              ];
+        return [{ results: rows }];
+      }
+      throw new Error(`unexpected path: ${path}`);
+    });
+    await expect(arm({ requireArming: true, fetchApi: api }, env)).rejects.toThrow(/partial shadow/);
     expect(puts).toHaveLength(0);
   });
 });

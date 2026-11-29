@@ -46,6 +46,8 @@ on:
   repository_dispatch:
     types: [relaton-data-update]
 
+permissions: {}
+
 jobs:
   reconcile-manual:
     if: github.event_name == 'workflow_dispatch' && inputs.reconcile_flavor != ''

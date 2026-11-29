@@ -46,7 +46,8 @@ on:
   repository_dispatch:
     types: [relaton-data-update]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   reconcile-manual:

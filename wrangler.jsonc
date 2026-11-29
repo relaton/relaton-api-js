@@ -7,7 +7,9 @@
   "migrations_dir": "packages/relaton-api/migrations",
   "workers_dev": true,
   "vars": {
-    "API_VERSION": "3.0.0"
+    "API_VERSION": "3.0.0",
+    "LIVE_DB_ID": "c7c620c7-b102-4f85-9a8c-66c0fd3db246",
+    "BLUEGREEN": "off"
   },
   "observability": {
     "enabled": true
@@ -17,6 +19,16 @@
       "binding": "DB",
       "database_name": "api-relaton-org",
       "database_id": "c7c620c7-b102-4f85-9a8c-66c0fd3db246",
+      "migrations_dir": "packages/relaton-api/migrations"
+    },
+    {
+      // The blue-green dark side (relaton-api-js#190). Waves import here,
+      // then scripts/d1_flip.mjs promote swaps the DB binding to it. The
+      // worker never reads this binding; it exists so wrangler can target
+      // the shadow by name for imports and migrations.
+      "binding": "SHADOW",
+      "database_name": "api-relaton-org-shadow",
+      "database_id": "5971d2ad-92f2-4c0f-95a0-4cc94137c336",
       "migrations_dir": "packages/relaton-api/migrations"
     }
   ],

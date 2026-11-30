@@ -178,11 +178,25 @@ key / flavor, doubles = status and duration in ms. Query it with
 — p50/p95 latency per route:
 
 ```sql
-SELECT index, percentile(double_2, 50), percentile(double_2, 95), count(*)
+SELECT index1 AS route,
+       quantileWeighted(0.5, double2, _sample_interval) AS p50,
+       quantileWeighted(0.95, double2, _sample_interval) AS p95,
+       SUM(_sample_interval) AS requests
 FROM relaton_api_requests
-WHERE _timestamp > NOW() - INTERVAL '1' DAY
-GROUP BY index ORDER BY count(*) DESC;
+WHERE timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY route ORDER BY requests DESC;
 ```
+
+Latency budget: search (`/v3/documents`, `/v3/search`) and `/v3/resolve`
+must answer within 200 ms at p95 (#175). The daily
+`.github/workflows/latency-budget.yml` reads the p95 of the 200 answers of
+the last 24 hours per budgeted route. `tools/latency_budget.mjs` holds the
+budgets and judges the result. An over-budget route opens or updates the
+"fleet latency: over budget" issue. A run with every route in budget closes
+it. A route with fewer than 50 requests or no data in the window makes the
+run inconclusive, and the issue stays as it is. No data for every route
+fails the job. Run it on demand with an `hours` input. It uses the same
+`CLOUDFLARE_API_TOKEN` as the grammar-misses workflow.
 
 Grammar misses: every `/v3/resolve` input that no worker grammar parses
 also writes a datapoint with index `grammar_miss` (contract probes, which

@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:engine": "node --test packages/pubid-ts/test/engine.test.mjs",
     "test:contract": "node packages/relaton-api/contract/run.mjs",
+    "test:latency-budget": "node --test tools/latency_budget.test.mjs",
     "typecheck": "tsc --noEmit",
     "db:migrate:local": "wrangler d1 migrations apply api-relaton-org --local",
     "db:migrate:remote": "wrangler d1 migrations apply api-relaton-org --remote"

@@ -1,6 +1,6 @@
 {
  "name": "relaton-api contract fixtures",
- "version": "2.2.1",
+ "version": "2.2.2",
  "description": "Executable contract (TODO.api/12), v3-only since the /api/v1 cutover: every fixture is a GET against a base URL, unless it names a `method` (a `body` is sent as JSON). Assertions are the stable contract surface only \u2014 status, headers, and pinned identifiers \u2014 never titles or dates, which drift with the datasets.",
  "baseUrlEnv": "RELATON_API_BASE_URL",
  "fixtures": [
@@ -306,6 +306,107 @@
    "expect": {
     "status": 422,
     "contentType": "application/problem+json"
+   }
+  },
+  {
+   "name": "cite: a key renders as BibTeX",
+   "path": "/v3/cite",
+   "method": "POST",
+   "body": {
+    "key": "ISO 9001:2015",
+    "style": "bibtex"
+   },
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "bodyContains": [
+     "@misc{"
+    ],
+    "json": {
+     "key": "ISO 9001:2015",
+     "style": "bibtex"
+    }
+   }
+  },
+  {
+   "name": "cite: an unknown style is a problem+json 422",
+   "path": "/v3/cite",
+   "method": "POST",
+   "body": {
+    "key": "ISO 9001:2015",
+    "style": "nope"
+   },
+   "expect": {
+    "status": 422,
+    "contentType": "application/problem+json"
+   }
+  },
+  {
+   "name": "cite: an unknown key is a problem+json 404",
+   "path": "/v3/cite",
+   "method": "POST",
+   "body": {
+    "key": "RFC NOTHING",
+    "style": "bibtex"
+   },
+   "expect": {
+    "status": 404,
+    "contentType": "application/problem+json"
+   }
+  },
+  {
+   "name": "graph: ISO 9001:2015 has related editions",
+   "path": "/v3/documents/ISO%209001%3A2015/graph",
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "json": {
+     "root.key": "ISO 9001:2015",
+     "nodes.length": ">0"
+    }
+   }
+  },
+  {
+   "name": "graph: an unknown key is problem+json",
+   "path": "/v3/documents/RFC%20NOTHING/graph",
+   "expect": {
+    "status": 404,
+    "contentType": "application/problem+json"
+   }
+  },
+  {
+   "name": "chain: ISO 9001:2015 answers with its root",
+   "path": "/v3/citations/ISO%209001%3A2015/chain",
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "json": {
+     "root.key": "ISO 9001:2015",
+     "chain.length": ">0"
+    }
+   }
+  },
+  {
+   "name": "facets: a search counts results per flavor",
+   "path": "/v3/documents/facets?q=9001",
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "bodyContains": [
+     "\"facets\"",
+     "\"iso\""
+    ]
+   }
+  },
+  {
+   "name": "status: the service reports itself",
+   "path": "/v3/status",
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "json": {
+     "service": "relaton-api"
+    }
    }
   }
  ]

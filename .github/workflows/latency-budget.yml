@@ -1,0 +1,94 @@
+# p95 latency budget (relaton-api-js#175, Week-4 hardening): search and
+# resolve answer within 200 ms at p95. Every served request writes one
+# Analytics Engine datapoint (index1 = route label, double1 = status,
+# double2 = duration in ms). This job reads the p95 of the 200 answers per
+# budgeted route with the AE SQL API and judges it with
+# tools/latency_budget.mjs (budgets and the minimum request count live
+# there). An over-budget route opens or updates one tracking issue; a run
+# with every route in budget closes it. A route with too few requests or no
+# data makes the run inconclusive: the issue stays as it is. No data for
+# every route fails the job.
+#
+# Secrets: CLOUDFLARE_API_TOKEN needs the "Account Analytics: Read"
+# permission (the same token as grammar-misses.yml); CLOUDFLARE_ACCOUNT_ID.
+name: latency-budget
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Window in hours"
+        type: number
+        required: false
+        default: 24
+  schedule:
+    # Daily, off the top of the hour.
+    - cron: "23 7 * * *"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  p95:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Judge the p95 latency per budgeted route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          HOURS: ${{ inputs.hours || 24 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$HOURS" =~ ^[0-9]+$ ]] && [ "$HOURS" -ge 1 ] && [ "$HOURS" -le 168 ] || { echo "hours must be 1..168"; exit 1; }
+          sql="SELECT index1 AS route,
+                      quantileWeighted(0.95, double2, _sample_interval) AS p95,
+                      SUM(_sample_interval) AS requests
+               FROM relaton_api_requests
+               WHERE index1 IN ('/v3/documents', '/v3/resolve', '/v3/search')
+                 AND double1 = 200
+                 AND timestamp > NOW() - INTERVAL '${HOURS}' HOUR
+               GROUP BY route
+               FORMAT JSON"
+          curl -sS --fail-with-body "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/analytics_engine/sql" \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" --data "$sql" > p95.json || { cat p95.json; exit 1; }
+          # Exit codes of latency_budget.mjs: 0 every route in budget,
+          # 1 a route over budget, 2 unreadable answer, 3 inconclusive (no
+          # route over, but a route has too few requests or no data),
+          # 4 no data for any route (the AE feed is broken).
+          verdict=0
+          node tools/latency_budget.mjs < p95.json > table.md || verdict=$?
+          [ "$verdict" -ne 2 ] || { cat p95.json; exit 2; }
+          cat table.md
+          if [ "$verdict" -eq 4 ]; then
+            echo "::error::No budgeted route has AE data in the last ${HOURS} h. Check the AE binding and routeLabel."
+            exit 1
+          fi
+          if [ "$verdict" -eq 3 ]; then
+            echo "::warning::Inconclusive: a budgeted route has too few requests or no data. The tracking issue is unchanged."
+            exit 0
+          fi
+          title="fleet latency: over budget"
+          # No `|| true`: a failed lookup must fail the job, not open a
+          # duplicate tracking issue.
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --search "\"$title\" in:title" --state open --json number --jq '.[0].number')
+          if [ "$verdict" -eq 0 ]; then
+            [ -n "$existing" ] && gh issue close "$existing" -R "$GITHUB_REPOSITORY" --comment "Every budgeted route is within its p95 budget (last ${HOURS} h). Run: $RUN_URL" >/dev/null || true
+            exit 0
+          fi
+          body=$(printf '%s\n\n%s\n\n%s\n' \
+            "The p95 latency of the 200 answers over the last ${HOURS} h is over budget on at least one route (target: < 200 ms on search and resolve, #175)." \
+            "$(cat table.md)" \
+            "Run: $RUN_URL - maintained by the latency-budget workflow. It closes itself when every route is within budget.")
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body "$body" >/dev/null
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body" >/dev/null
+          fi
+          exit 1

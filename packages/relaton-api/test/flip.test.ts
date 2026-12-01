@@ -5,6 +5,8 @@ import {
   pickPair,
   promote,
   arm,
+  diff,
+  probe,
   renderConfig,
   setState,
   stripJsonc,
@@ -271,12 +273,12 @@ describe("arm", () => {
         const rows =
           q[1] === LIVE.uuid
             ? [
-                { flavor: "iso", n: 10 },
-                { flavor: "itu", n: 5 },
+                { flavor: "iso", n: 100 },
+                { flavor: "itu", n: 50 },
               ]
             : [
-                { flavor: "iso", n: 10 },
-                { flavor: "itu", n: 1 },
+                { flavor: "iso", n: 100 },
+                { flavor: "itu", n: 10 },
               ];
         return [{ results: rows }];
       }
@@ -320,5 +322,178 @@ describe("renderConfig", () => {
     expect(out.vars.LIVE_DB_ID).toBe(SHADOW.uuid);
     expect(out.vars.BLUEGREEN).toBe("armed");
     expect(out.vars.API_VERSION).toBe("3.0.0");
+  });
+});
+
+type TableCounts = Record<string, Record<string, number>>;
+
+function tableApi(
+  initial: CfSettings,
+  counts: Record<string, TableCounts>,
+  lookups: Record<string, Record<string, Record<string, string>>> = {},
+) {
+  const settings: { current: CfSettings } = { current: initial };
+  const queries: { db: string; sql: string; params?: unknown[] }[] = [];
+  const api = vi.fn(async (path: string, opts: { method?: string; body?: unknown } = {}) => {
+    if (path === "/accounts/acct/d1/database") return [LIVE, SHADOW];
+    if (path.endsWith("/settings")) return settings.current;
+    const q = path.match(/^\/accounts\/acct\/d1\/database\/([^/]+)\/query$/);
+    if (q) {
+      const db = q[1]!;
+      const { sql, params } = opts.body as { sql: string; params?: unknown[] };
+      queries.push({ db, sql, params });
+      if (params?.length) {
+        const table = sql.includes("JOIN doc_keys")
+          ? "doc_keys"
+          : sql.includes("JOIN identifiers")
+            ? "identifiers"
+            : "documents_v2";
+        const hit = lookups[db]?.[table]?.[String(params[0])];
+        return [{ results: hit ? [{ document: hit }] : [] }];
+      }
+      const table = sql.match(/FROM (doc_keys|identifiers|documents_v2)/)![1]!;
+      const byFlavor = counts[db]?.[table] ?? {};
+      return [{ results: Object.entries(byFlavor).map(([flavor, n]) => ({ flavor, n })) }];
+    }
+    throw new Error(`unexpected path: ${path}`);
+  });
+  return { api, settings, queries };
+}
+
+const fullCounts = (iso: number, itu: number): TableCounts => ({
+  documents_v2: { iso, itu },
+  doc_keys: { iso, itu },
+  identifiers: { iso: iso * 2, itu: itu * 2 },
+});
+
+describe("diff", () => {
+  it("reports the flavors where the dark lookup tables lag live", async () => {
+    const { api } = tableApi(settingsWith(SHADOW.uuid, "armed"), {
+      [SHADOW.uuid]: fullCounts(10, 5),
+      [LIVE.uuid]: { ...fullCounts(10, 5), doc_keys: { iso: 4, itu: 5 } },
+    });
+    const r = await diff({ fetchApi: api }, env);
+    expect(r.live).toBe("api-relaton-org-shadow");
+    expect(r.dark).toBe("api-relaton-org");
+    expect(r.drift).toEqual([{ table: "doc_keys", flavor: "iso", live: 10, dark: 4 }]);
+  });
+
+  it("reports a flavor that only one side holds", async () => {
+    const { api } = tableApi(settingsWith(SHADOW.uuid, "armed"), {
+      [SHADOW.uuid]: fullCounts(10, 5),
+      [LIVE.uuid]: { documents_v2: { iso: 10, itu: 5, iana: 3 }, doc_keys: { iso: 10, itu: 5 }, identifiers: { iso: 20, itu: 10 } },
+    });
+    const r = await diff({ fetchApi: api }, env);
+    expect(r.drift).toEqual([{ table: "documents_v2", flavor: "iana", live: 0, dark: 3 }]);
+  });
+
+  it("only reads: every query is a SELECT and nothing deploys", async () => {
+    const { api, queries } = tableApi(settingsWith(LIVE.uuid, "armed"), {
+      [SHADOW.uuid]: fullCounts(10, 5),
+      [LIVE.uuid]: fullCounts(10, 5),
+    });
+    const r = await diff({ fetchApi: api }, env);
+    expect(r.drift).toEqual([]);
+    expect(queries).toHaveLength(6);
+    expect(queries.every((q) => /^SELECT /.test(q.sql))).toBe(true);
+  });
+});
+
+describe("probe", () => {
+  it("runs the route's lookup chain on both databases with bound params", async () => {
+    const { api, queries } = tableApi(
+      settingsWith(SHADOW.uuid, "armed"),
+      {},
+      { [LIVE.uuid]: { doc_keys: { "ISO/IEC27001": "ISO/IEC 27001:2022" } } },
+    );
+    const [r] = await probe(["ISO/IEC 27001"], { fetchApi: api }, env);
+    expect(r).toEqual({
+      key: "ISO/IEC 27001",
+      live: { name: "api-relaton-org-shadow", exact: null, lookup: null, lookup_unhyphenated: null, docid: null },
+      dark: { name: "api-relaton-org", exact: null, lookup: "ISO/IEC 27001:2022", lookup_unhyphenated: "ISO/IEC 27001:2022", docid: null },
+    });
+    expect(queries.every((q) => /^SELECT /.test(q.sql) && !q.sql.includes("27001"))).toBe(true);
+  });
+
+  it("decodes the key, strips hyphens for the last lookup, and reads identifiers by the raw key", async () => {
+    const { api } = tableApi(
+      settingsWith(LIVE.uuid, "armed"),
+      {},
+      {
+        [LIVE.uuid]: {
+          documents_v2: { "RFC 8446": "RFC 8446" },
+          doc_keys: { RFC8446: "RFC 8446" },
+          identifiers: { "RFC-8446": "RFC 8446" },
+        },
+      },
+    );
+    const [r] = await probe(["RFC%2D8446"], { fetchApi: api }, env);
+    expect(r!.key).toBe("RFC-8446");
+    expect(r!.live).toEqual({
+      name: "api-relaton-org",
+      exact: null,
+      lookup: null,
+      lookup_unhyphenated: "RFC 8446",
+      docid: "RFC 8446",
+    });
+  });
+});
+
+describe("arm per flavor and per lookup table", () => {
+  it("arms a fresher dark side within the gate on every table", async () => {
+    const { api, settings } = tableApi(settingsWith(LIVE.uuid, "arming"), {
+      [LIVE.uuid]: fullCounts(1000, 500),
+      [SHADOW.uuid]: { ...fullCounts(1010, 500), doc_keys: { iso: 960, itu: 500 } },
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    const r = await arm({ requireArming: true, fetchApi: api, ...writeOpts }, env);
+    expect(r).toEqual({ armed: true, flavors: 2, shadow_total: 1510, live_total: 1500 });
+    expect(deployed).toHaveLength(1);
+  });
+
+  it("tolerates a small flavor that lost a few records upstream", async () => {
+    const { api, settings } = tableApi(settingsWith(LIVE.uuid, "arming"), {
+      [LIVE.uuid]: fullCounts(1000, 30),
+      [SHADOW.uuid]: fullCounts(1000, 27),
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await arm({ requireArming: true, fetchApi: api, ...writeOpts }, env);
+    expect(deployed).toHaveLength(1);
+  });
+
+  it("refuses a flavor drop that the total hides", async () => {
+    const { api, settings } = tableApi(settingsWith(LIVE.uuid, "arming"), {
+      [LIVE.uuid]: fullCounts(1000, 50),
+      [SHADOW.uuid]: fullCounts(1000, 10),
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await expect(arm({ requireArming: true, fetchApi: api, ...writeOpts }, env)).rejects.toThrow(
+      /partial shadow.*documents_v2 itu/,
+    );
+    expect(deployed).toHaveLength(0);
+  });
+
+  it("refuses a shadow whose doc_keys lag although its documents are complete", async () => {
+    const { api, settings } = tableApi(settingsWith(LIVE.uuid, "arming"), {
+      [LIVE.uuid]: fullCounts(100, 50),
+      [SHADOW.uuid]: { ...fullCounts(100, 50), doc_keys: { iso: 50, itu: 50 } },
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await expect(arm({ requireArming: true, fetchApi: api, ...writeOpts }, env)).rejects.toThrow(
+      /partial shadow.*doc_keys iso/,
+    );
+    expect(deployed).toHaveLength(0);
+  });
+
+  it("compares the dark side to live by the binding, not by the database name", async () => {
+    const { api, settings } = tableApi(settingsWith(SHADOW.uuid, "degraded"), {
+      [SHADOW.uuid]: fullCounts(100, 50),
+      [LIVE.uuid]: fullCounts(100, 10),
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await expect(arm({ requireArming: true, fetchApi: api, ...writeOpts }, env)).rejects.toThrow(
+      /partial shadow/,
+    );
+    expect(deployed).toHaveLength(0);
   });
 });

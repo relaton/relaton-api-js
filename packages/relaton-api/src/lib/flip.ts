@@ -48,7 +48,11 @@
 // All HTTP goes through a CFApi fetcher the entry points accept, and the
 // deploy through a DeployFn, so the logic is testable without Cloudflare.
 
+import { normKey } from "../pubid/norm_key.ts";
+
 export const WORKER_NAME = "api-relaton-org";
+const ARM_COVERAGE = 0.95;
+const ARM_SHORTFALL_TOLERANCE = 10;
 export const STATE_VARS = { live: "LIVE_DB_ID", state: "BLUEGREEN" } as const;
 
 export type CfEnv = { CLOUDFLARE_ACCOUNT_ID?: string; CLOUDFLARE_API_TOKEN?: string };
@@ -355,23 +359,136 @@ async function queryDb(
   accountId: string,
   dbId: string,
   sql: string,
+  params?: string[],
 ): Promise<Array<Record<string, unknown>>> {
   const res = (await fetchApi(`/accounts/${accountId}/d1/database/${dbId}/query`, {
     method: "POST",
-    body: { sql },
+    body: params ? { sql, params } : { sql },
   })) as Array<{ results?: Array<Record<string, unknown>> }>;
   return res[0]?.results ?? [];
 }
 
-/**
- * Arm the lane. During arming the live database deliberately stays a
- * sweep behind the shadow (readers keep serving the old corpus while the
- * shadow fills), so exact equality is impossible to reach and wrong to
- * demand. The gate instead catches the catastrophic failure mode — a
- * PARTIAL shadow: the shadow must cover every flavor the live database
- * knows, and hold at least 95% of its records. Fresher is expected:
- * arming sweeps carry the current corpus, live carries last sweep's.
- */
+const COUNT_SQL = {
+  documents_v2: "SELECT flavor, COUNT(*) AS n FROM documents_v2 GROUP BY flavor ORDER BY flavor",
+  doc_keys:
+    "SELECT d.flavor AS flavor, COUNT(*) AS n FROM doc_keys AS k JOIN documents_v2 AS d ON d.key = k.document GROUP BY d.flavor ORDER BY d.flavor",
+  identifiers:
+    "SELECT d.flavor AS flavor, COUNT(*) AS n FROM identifiers AS i JOIN documents_v2 AS d ON d.key = i.document GROUP BY d.flavor ORDER BY d.flavor",
+} as const;
+
+export type CountedTable = keyof typeof COUNT_SQL;
+type FlavorCounts = Record<CountedTable, Map<string, number>>;
+
+export interface TableDrift {
+  table: CountedTable;
+  flavor: string;
+  live: number;
+  dark: number;
+}
+
+async function countTables(fetchApi: CFApi, accountId: string, dbId: string): Promise<FlavorCounts> {
+  const counts = {} as FlavorCounts;
+  for (const table of Object.keys(COUNT_SQL) as CountedTable[]) {
+    const rows = await queryDb(fetchApi, accountId, dbId, COUNT_SQL[table]);
+    counts[table] = new Map(rows.map((r) => [String(r.flavor), Number(r.n)]));
+  }
+  return counts;
+}
+
+function driftOf(live: FlavorCounts, dark: FlavorCounts): TableDrift[] {
+  const drift: TableDrift[] = [];
+  for (const table of Object.keys(COUNT_SQL) as CountedTable[]) {
+    const flavors = [...new Set([...live[table].keys(), ...dark[table].keys()])].sort();
+    for (const flavor of flavors) {
+      const liveCount = live[table].get(flavor) ?? 0;
+      const darkCount = dark[table].get(flavor) ?? 0;
+      if (liveCount !== darkCount) drift.push({ table, flavor, live: liveCount, dark: darkCount });
+    }
+  }
+  return drift;
+}
+
+async function laneCounts(opts: { fetchApi?: CFApi }, env: CfEnv) {
+  const fetchApi = opts.fetchApi ?? makeFetchApi(env);
+  const { accountId } = resolveAccount(env);
+  const pair = await listPair(fetchApi, accountId);
+  const lane = laneOf(await getSettings(fetchApi, accountId), pair);
+  const live = await countTables(fetchApi, accountId, lane.live_id);
+  const dark = await countTables(fetchApi, accountId, lane.dark_id);
+  return { fetchApi, accountId, lane, live, dark };
+}
+
+export async function diff(
+  opts: { fetchApi?: CFApi } = {},
+  env: CfEnv,
+): Promise<{ live: string; dark: string; bluegreen: string; drift: TableDrift[] }> {
+  const { lane, live, dark } = await laneCounts(opts, env);
+  return { live: lane.live_name, dark: lane.dark_name, bluegreen: lane.bluegreen, drift: driftOf(live, dark) };
+}
+
+export interface KeyLookups {
+  name: string;
+  exact: string | null;
+  lookup: string | null;
+  lookup_unhyphenated: string | null;
+  docid: string | null;
+}
+
+const LOOKUP_SQL = {
+  exact: "SELECT key AS document FROM documents_v2 WHERE key = ?1 LIMIT 1",
+  lookup:
+    "SELECT d.key AS document FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key WHERE k.key = ?1 ORDER BY d.key LIMIT 1",
+  docid:
+    "SELECT d.key AS document FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key WHERE i.raw = ?1 ORDER BY d.key LIMIT 1",
+} as const;
+
+async function lookupsOn(
+  fetchApi: CFApi,
+  accountId: string,
+  db: { id: string; name: string },
+  key: string,
+): Promise<KeyLookups> {
+  const first = async (sql: string, param: string): Promise<string | null> => {
+    const rows = await queryDb(fetchApi, accountId, db.id, sql, [param]);
+    return rows[0] ? String(rows[0].document) : null;
+  };
+  return {
+    name: db.name,
+    exact: await first(LOOKUP_SQL.exact, key),
+    lookup: await first(LOOKUP_SQL.lookup, normKey(key)),
+    lookup_unhyphenated: await first(LOOKUP_SQL.lookup, normKey(key).replace(/-/g, "")),
+    docid: await first(LOOKUP_SQL.docid, key),
+  };
+}
+
+function decodedKey(key: string): string {
+  try {
+    return decodeURIComponent(key);
+  } catch {
+    return key;
+  }
+}
+
+export async function probe(
+  keys: string[],
+  opts: { fetchApi?: CFApi } = {},
+  env: CfEnv,
+): Promise<Array<{ key: string; live: KeyLookups; dark: KeyLookups }>> {
+  const fetchApi = opts.fetchApi ?? makeFetchApi(env);
+  const { accountId } = resolveAccount(env);
+  const pair = await listPair(fetchApi, accountId);
+  const lane = laneOf(await getSettings(fetchApi, accountId), pair);
+  const results = [];
+  for (const key of keys.map(decodedKey)) {
+    results.push({
+      key,
+      live: await lookupsOn(fetchApi, accountId, { id: lane.live_id, name: lane.live_name }, key),
+      dark: await lookupsOn(fetchApi, accountId, { id: lane.dark_id, name: lane.dark_name }, key),
+    });
+  }
+  return results;
+}
+
 export async function arm(
   opts: WriteOpts & { requireArming?: boolean } = {},
   env: CfEnv,
@@ -386,27 +503,28 @@ export async function arm(
     );
   }
 
-  const shadow = pair.find((db) => db.name.endsWith("-shadow"))!;
-  const live = pair.find((db) => !db.name.endsWith("-shadow"))!;
-  const countSql =
-    "SELECT flavor, COUNT(*) AS n FROM documents_v2 GROUP BY flavor ORDER BY flavor";
-  const shadowRows = await queryDb(fetchApi, accountId, shadow.uuid, countSql);
-  const liveRows = await queryDb(fetchApi, accountId, live.uuid, countSql);
+  const live = await countTables(fetchApi, accountId, lane.live_id);
+  const dark = await countTables(fetchApi, accountId, lane.dark_id);
 
-  const shadowBy = new Map(shadowRows.map((r) => [String(r.flavor), Number(r.n)]));
-  const missing = liveRows.map((r) => String(r.flavor)).filter((f) => !shadowBy.has(f));
+  const missing = [...live.documents_v2.keys()].filter((f) => !dark.documents_v2.has(f));
   if (missing.length) {
-    throw new Error(`shadow database is missing flavors live holds: ${missing.join(", ")}`);
+    throw new Error(`dark database is missing flavors live holds: ${missing.join(", ")}`);
   }
-  const shadowTotal = shadowRows.reduce((acc, r) => acc + Number(r.n), 0);
-  const liveTotal = liveRows.reduce((acc, r) => acc + Number(r.n), 0);
-  if (shadowTotal < liveTotal * 0.95) {
-    throw new Error(
-      `shadow holds ${shadowTotal} records vs live ${liveTotal} — partial shadow, refusing to arm`,
-    );
+  const short = driftOf(live, dark).filter(
+    (d) => d.dark < d.live * ARM_COVERAGE && d.live - d.dark > ARM_SHORTFALL_TOLERANCE,
+  );
+  if (short.length) {
+    const detail = short.map((d) => `${d.table} ${d.flavor} ${d.dark}/${d.live}`).join(", ");
+    throw new Error(`partial shadow, refusing to arm: ${detail}`);
   }
+  const total = (counts: Map<string, number>) => [...counts.values()].reduce((acc, n) => acc + n, 0);
   await mutateViaDeploy({ dbId: lane.live_id, bluegreen: "armed" }, opts, env);
-  return { armed: true, flavors: shadowRows.length, shadow_total: shadowTotal, live_total: liveTotal };
+  return {
+    armed: true,
+    flavors: dark.documents_v2.size,
+    shadow_total: total(dark.documents_v2),
+    live_total: total(live.documents_v2),
+  };
 }
 
 export async function setState(

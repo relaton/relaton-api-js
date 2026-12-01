@@ -2,7 +2,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
 import { getDocument, getDocumentByDocid, getDocumentByLookupKey, pageSummaries, searchDocumentPages, type StorageV2Doc } from "../lib/storage2";
-import { IMPORT_RETRY_AFTER_SECONDS, importProblem, isImportError } from "../lib/import_status";
+import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "../lib/import_status";
 // Deep path: self-contained and extension-free, loadable under plain node
 // as well as the bundler (same import discipline produce.ts uses).
 import { normKey } from "../pubid/keys.ts";
@@ -461,8 +461,8 @@ v3Routes.openapi(statusRoute, async (c) => {
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (isImportError(message)) {
-      return c.json(importProblem(), 503, { "Retry-After": String(IMPORT_RETRY_AFTER_SECONDS) });
+    if (isRetryableReadError(message)) {
+      return c.json(retryableReadProblem(message), 503, { "Retry-After": String(RETRY_AFTER_SECONDS) });
     }
     throw err;
   }

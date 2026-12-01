@@ -4,7 +4,6 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-07-01",
   "rules": [{ "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false }],
-  "migrations_dir": "packages/relaton-api/migrations",
   "workers_dev": true,
   "vars": {
     "API_VERSION": "3.0.0",

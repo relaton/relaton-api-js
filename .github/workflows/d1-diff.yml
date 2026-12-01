@@ -7,7 +7,7 @@ on:
         description: "Keys to probe, separated by |"
         type: string
         required: false
-        default: "ISO/IEC 27001|IANA rpki-signed-objects"
+        default: "ISO/IEC 27001|iana RPKI/signed-objects"
 
 permissions:
   contents: read

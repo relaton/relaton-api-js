@@ -77,7 +77,7 @@ jobs:
             f="$1"
             for attempt in 1 2 3; do
               echo "importing $f (attempt $attempt)"
-              if npx wrangler@4 d1 execute "$TARGET" --remote --file="$f" --yes; then
+              if npx wrangler d1 execute "$TARGET" --remote --file="$f" --yes; then
                 return 0
               fi
               echo "import of $f failed, waiting 60s before retry"
@@ -106,7 +106,7 @@ jobs:
           rec="bulk-sql/${{ inputs.flavor }}-reconcile.sql"
           for attempt in 1 2 3; do
             echo "importing $rec (attempt $attempt)"
-            if npx wrangler@4 d1 execute "$TARGET" --remote --file="$rec" --yes; then
+            if npx wrangler d1 execute "$TARGET" --remote --file="$rec" --yes; then
               exit 0
             fi
             echo "import of $rec failed, waiting 60s before retry"
@@ -129,7 +129,7 @@ jobs:
           set -e
           flavor="${{ inputs.flavor }}"
           before="${{ steps.dump.outputs.before }}"
-          indexed=$(npx wrangler@4 d1 execute "$TARGET" --remote \
+          indexed=$(npx wrangler d1 execute "$TARGET" --remote \
             --command "SELECT indexed_at FROM flavors_v2 WHERE flavor='${flavor}'" \
             --json | jq -r '.[0].results[0].indexed_at')
           # Normalize for string compare: 2026-...T18:58:42.698Z sorts
@@ -172,7 +172,7 @@ jobs:
             f="$1"
             for attempt in 1 2 3; do
               echo "catch-up: importing $f into $prev (attempt $attempt)"
-              if npx wrangler@4 d1 execute "$prev" --remote --file="$f" --yes; then
+              if npx wrangler d1 execute "$prev" --remote --file="$f" --yes; then
                 return 0
               fi
               echo "catch-up import of $f failed, waiting 60s before retry"

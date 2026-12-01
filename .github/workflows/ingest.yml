@@ -152,7 +152,7 @@ jobs:
           # pollution tripping jq, a transient D1 error) must yield "no
           # skip" and let the wave run - it must never fail a flavor.
           sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty' || true)
-          stored=$(npx wrangler@4 d1 execute "$TARGET" --remote \
+          stored=$(npx wrangler d1 execute "$TARGET" --remote \
             --command "SELECT value FROM meta WHERE key='index_sha256:${FLAVOR}'" \
             --json 2>/dev/null | jq -r '.[0].results[0].value // empty' 2>/dev/null || true)
           echo "manifest sha=${sha:0:12} stored=${stored:0:12}"
@@ -195,7 +195,7 @@ jobs:
             f="$1"
             for attempt in 1 2 3; do
               echo "importing $f (attempt $attempt)"
-              if npx wrangler@4 d1 execute "$TARGET" --remote --file="$f" --yes; then
+              if npx wrangler d1 execute "$TARGET" --remote --file="$f" --yes; then
                 return 0
               fi
               echo "import of $f failed, waiting 60s before retry"
@@ -220,7 +220,7 @@ jobs:
           set -e
           flavor="${{ matrix.flavor }}"
           before="${{ steps.dump.outputs.before }}"
-          indexed=$(npx wrangler@4 d1 execute "$TARGET" --remote \
+          indexed=$(npx wrangler d1 execute "$TARGET" --remote \
             --command "SELECT indexed_at FROM flavors_v2 WHERE flavor='${flavor}'" \
             --json | jq -r '.[0].results[0].indexed_at')
           indexed_norm="${indexed%%.*}"
@@ -244,7 +244,7 @@ jobs:
           rec="bulk-sql/${{ matrix.flavor }}-reconcile.sql"
           for attempt in 1 2 3; do
             echo "importing $rec (attempt $attempt)"
-            if npx wrangler@4 d1 execute "$TARGET" --remote --file="$rec" --yes; then
+            if npx wrangler d1 execute "$TARGET" --remote --file="$rec" --yes; then
               exit 0
             fi
             echo "import of $rec failed, waiting 60s before retry"
@@ -266,7 +266,7 @@ jobs:
           sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty')
           if [ -z "$sha" ]; then echo "manifest carries no sha256 - not stamping"; exit 0; fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          npx wrangler@4 d1 execute "$TARGET" --remote \
+          npx wrangler d1 execute "$TARGET" --remote \
             --command "INSERT INTO meta (key, value) VALUES ('index_sha256:${FLAVOR}', '${sha}') ON CONFLICT (key) DO UPDATE SET value=excluded.value" \
             --yes
       - name: Promote the wave to readers
@@ -306,7 +306,7 @@ jobs:
             f="$1"
             for attempt in 1 2 3; do
               echo "catch-up: importing $f into $prev (attempt $attempt)"
-              if npx wrangler@4 d1 execute "$prev" --remote --file="$f" --yes; then
+              if npx wrangler d1 execute "$prev" --remote --file="$f" --yes; then
                 return 0
               fi
               echo "catch-up import of $f failed, waiting 60s before retry"
@@ -324,7 +324,7 @@ jobs:
             import_one "bulk-sql/${flavor}-reconcile.sql" || ok=0
           fi
           if [ "$ok" = "1" ] && [ -n "$SHA_STAMP" ]; then
-            npx wrangler@4 d1 execute "$prev" --remote \
+            npx wrangler d1 execute "$prev" --remote \
               --command "INSERT INTO meta (key, value) VALUES ('index_sha256:${flavor}', '${SHA_STAMP}') ON CONFLICT (key) DO UPDATE SET value=excluded.value" \
               --yes || ok=0
           fi
@@ -386,7 +386,7 @@ jobs:
           # pollution tripping jq, a transient D1 error) must yield "no
           # skip" and let the wave run - it must never fail a flavor.
           sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty' || true)
-          stored=$(npx wrangler@4 d1 execute "$TARGET" --remote \
+          stored=$(npx wrangler d1 execute "$TARGET" --remote \
             --command "SELECT value FROM meta WHERE key='index_sha256:${FLAVOR}'" \
             --json 2>/dev/null | jq -r '.[0].results[0].value // empty' 2>/dev/null || true)
           echo "manifest sha=${sha:0:12} stored=${stored:0:12}"
@@ -424,7 +424,7 @@ jobs:
             f="$1"
             for attempt in 1 2 3; do
               echo "importing $f (attempt $attempt)"
-              if npx wrangler@4 d1 execute "$TARGET" --remote --file="$f" --yes; then
+              if npx wrangler d1 execute "$TARGET" --remote --file="$f" --yes; then
                 return 0
               fi
               echo "import of $f failed, waiting 60s before retry"
@@ -450,7 +450,7 @@ jobs:
           set -e
           flavor="$FLAVOR"
           before="${{ steps.dump.outputs.before }}"
-          indexed=$(npx wrangler@4 d1 execute "$TARGET" --remote \
+          indexed=$(npx wrangler d1 execute "$TARGET" --remote \
             --command "SELECT indexed_at FROM flavors_v2 WHERE flavor='${flavor}'" \
             --json | jq -r '.[0].results[0].indexed_at')
           indexed_norm="${indexed%%.*}"
@@ -472,7 +472,7 @@ jobs:
           rec="bulk-sql/$FLAVOR-reconcile.sql"
           for attempt in 1 2 3; do
             echo "importing $rec (attempt $attempt)"
-            if npx wrangler@4 d1 execute "$TARGET" --remote --file="$rec" --yes; then
+            if npx wrangler d1 execute "$TARGET" --remote --file="$rec" --yes; then
               exit 0
             fi
             echo "import of $rec failed, waiting 60s before retry"
@@ -492,7 +492,7 @@ jobs:
           sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty')
           if [ -z "$sha" ]; then echo "manifest carries no sha256 - not stamping"; exit 0; fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          npx wrangler@4 d1 execute "$TARGET" --remote \
+          npx wrangler d1 execute "$TARGET" --remote \
             --command "INSERT INTO meta (key, value) VALUES ('index_sha256:${FLAVOR}', '${sha}') ON CONFLICT (key) DO UPDATE SET value=excluded.value" \
             --yes
       - name: Promote the wave to readers
@@ -532,7 +532,7 @@ jobs:
             f="$1"
             for attempt in 1 2 3; do
               echo "catch-up: importing $f into $prev (attempt $attempt)"
-              if npx wrangler@4 d1 execute "$prev" --remote --file="$f" --yes; then
+              if npx wrangler d1 execute "$prev" --remote --file="$f" --yes; then
                 return 0
               fi
               echo "catch-up import of $f failed, waiting 60s before retry"
@@ -550,7 +550,7 @@ jobs:
             import_one "bulk-sql/${flavor}-reconcile.sql" || ok=0
           fi
           if [ "$ok" = "1" ] && [ -n "$SHA_STAMP" ]; then
-            npx wrangler@4 d1 execute "$prev" --remote \
+            npx wrangler d1 execute "$prev" --remote \
               --command "INSERT INTO meta (key, value) VALUES ('index_sha256:${flavor}', '${SHA_STAMP}') ON CONFLICT (key) DO UPDATE SET value=excluded.value" \
               --yes || ok=0
           fi
@@ -561,3 +561,20 @@ jobs:
           fi
           echo "previous live caught up"
 
+  # The blue-green pair grows with every sweep (re-keyed flavors churn
+  # rows); D1 ceilings at 10 GB per database, so the trend is worth a line
+  # in every sweep's log before it becomes an incident.
+  sizes:
+    needs: [matrix, ingest-v2]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report blue-green database sizes
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -e
+          curl -sf -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?per_page=50" \
+            | jq -r '.result[] | select(.name | test("api-relaton-org")) | "\(.name): \( (.file_size / 1073741824 * 100 | round) / 100 ) GB"'

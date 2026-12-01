@@ -6,13 +6,15 @@ import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import { splitSqlStatements } from "./split-sql";
-import { IMPORT_PROBLEM_TYPE, IMPORT_RETRY_AFTER_SECONDS, isImportError } from "../src/lib/import_status";
+import { IMPORT_PROBLEM_TYPE, IMPORT_RETRY_AFTER_SECONDS, isImportError, isOverloadError, isRetryableReadError, overloadProblem, retryableReadProblem } from "../src/lib/import_status";
 
 // relaton-api-js#190: during a D1 import window every read route fails
 // with the import marker. The stopgap contract: /v3/status reports the
 // state, and the error path answers 503 + Retry-After with a problem
 // document — consumers (the MCP server, the site islands) back off
-// instead of reading the window as an outage.
+// instead of reading the window as an outage. Burst overloads (the
+// 10-second CPU budget) read the same to consumers, so they share the
+// classification with their own problem type.
 
 beforeAll(async () => {
   const statements = [
@@ -38,6 +40,28 @@ describe("import-error classifier", () => {
     expect(isImportError("no such table: documents_search")).toBe(false);
     expect(isImportError("Network connection lost")).toBe(false);
     expect(isImportError("")).toBe(false);
+  });
+});
+
+describe("overload classifier", () => {
+  it("recognizes the live burst wording", () => {
+    expect(isOverloadError("Internal server error: D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.")).toBe(true);
+  });
+
+  it("recognizes the budget wording alone", () => {
+    expect(isOverloadError("D1_ERROR: Too many resources consumed within a 10 second window")).toBe(true);
+  });
+
+  it("keeps imports and overloads distinct but both retryable", () => {
+    const imp = "D1_ERROR: Currently processing a long-running import.";
+    const over = "D1_ERROR: D1 DB is overloaded";
+    expect(isRetryableReadError(imp)).toBe(true);
+    expect(isRetryableReadError(over)).toBe(true);
+    expect(isRetryableReadError("no such table")).toBe(false);
+    // Each carries its own problem type.
+    expect(retryableReadProblem(imp).type).toBe(IMPORT_PROBLEM_TYPE);
+    expect(retryableReadProblem(over).type).not.toBe(IMPORT_PROBLEM_TYPE);
+    expect(overloadProblem().type).toContain("/problems/overloaded");
   });
 });
 

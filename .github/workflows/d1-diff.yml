@@ -1,0 +1,51 @@
+name: d1-diff
+
+on:
+  workflow_dispatch:
+    inputs:
+      keys:
+        description: "Keys to probe, separated by |"
+        type: string
+        required: false
+        default: "ISO/IEC 27001|IANA rpki-signed-objects"
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compare the lookup tables of live and dark
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eo pipefail
+          node --experimental-strip-types scripts/d1_flip.ts diff | tee diff.json
+          {
+            echo "## Lookup-table drift (live vs dark)"
+            echo '````json'
+            cat diff.json
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Probe the keys on live and dark
+        if: ${{ !cancelled() }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          KEYS: ${{ inputs.keys }}
+        run: |
+          set -eo pipefail
+          IFS='|' read -r -a keys <<< "$KEYS"
+          node --experimental-strip-types scripts/d1_flip.ts probe "${keys[@]}" | tee probe.json
+          {
+            echo "## Key probe"
+            echo '````json'
+            cat probe.json
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"

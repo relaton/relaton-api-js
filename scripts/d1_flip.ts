@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import {
   arm,
+  diff,
   getStatus,
+  probe,
   promote,
   renderConfig,
   setState,
@@ -45,6 +47,16 @@ async function main(argv: string[]): Promise<void> {
   switch (mode) {
     case "status": {
       console.log(JSON.stringify(await getStatus({}, env), null, 2));
+      break;
+    }
+    case "diff": {
+      console.log(JSON.stringify(await diff({}, env), null, 2));
+      break;
+    }
+    case "probe": {
+      const keys = rest.map((k) => k.trim()).filter(Boolean);
+      if (!keys.length) throw new Error("usage: probe <key>...");
+      console.log(JSON.stringify(await probe(keys, {}, env), null, 2));
       break;
     }
     case "promote": {

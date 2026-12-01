@@ -1,16 +1,6 @@
-const SCOPE_WRAPPER = /^([A-Za-z0-9]{1,8})\((.+)\)$/;
+import { normalizeCode, normKey } from "./norm_key.ts";
 
-export function normalizeCode(input: string): string {
-  return input
-    .replace(/[—–]/g, "-")
-    .replace(/[\p{Z} ]+/gu, " ")
-    .trim()
-    .replace(SCOPE_WRAPPER, (_m, _scope: string, inner: string) => inner);
-}
-
-export function normKey(input: string): string {
-  return normalizeCode(input).toUpperCase().replace(/\s+/g, "");
-}
+export { normalizeCode, normKey } from "./norm_key.ts";
 
 // "ISO/IEC 31010" → "IEC31010" (primary publisher is the last segment)
 export function lastPublisherKey(norm: string): string {

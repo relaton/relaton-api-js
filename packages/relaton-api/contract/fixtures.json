@@ -1,6 +1,6 @@
 {
  "name": "relaton-api contract fixtures",
- "version": "2.2.2",
+ "version": "2.2.3",
  "description": "Executable contract (TODO.api/12), v3-only since the /api/v1 cutover: every fixture is a GET against a base URL, unless it names a `method` (a `body` is sent as JSON). Assertions are the stable contract surface only \u2014 status, headers, and pinned identifiers \u2014 never titles or dates, which drift with the datasets.",
  "baseUrlEnv": "RELATON_API_BASE_URL",
  "fixtures": [
@@ -35,13 +35,13 @@
    }
   },
   {
-   "name": "document: the dataset alias spelling of an iana registry resolves",
-   "path": "/v3/documents/IANA%20rpki-signed-objects",
+   "name": "document: an iana registry key resolves in another letter case",
+   "path": "/v3/documents/iana%20RPKI%2Fsigned-objects",
    "expect": {
     "status": 200,
     "contentType": "application/json",
     "bodyContains": [
-     "RPKI Signed Objects"
+     "IANA rpki/signed-objects"
     ]
    }
   },

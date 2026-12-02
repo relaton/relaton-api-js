@@ -31,6 +31,19 @@ export const MAX_REFERENCES = 50;
 const CONCURRENCY = 10;
 const MAX_ALTERNATIVES = 10;
 
+// Edition ordering cannot use documents_search.year: the ingest leaves it
+// NULL across the corpus (production 2026-12-02: every ISO 9001 edition
+// row has year NULL), which silently disabled the current-edition check
+// and made `ORDER BY year DESC` arbitrary. The edition year is reliably
+// the trailing four digits of the corpus key ("ISO 9001:2015" → 2015), so
+// ordering and comparisons derive it from the key instead.
+const KEY_YEAR = "CASE WHEN key GLOB '*[0-9][0-9][0-9][0-9]' THEN CAST(substr(key, -4) AS INTEGER) ELSE -1 END";
+
+function keyYearOf(key: string): number {
+  const m = key.match(/(\d{4})\D*$/);
+  return m ? Number(m[1]) : -1;
+}
+
 export type Verdict = "ok" | "warning" | "error";
 
 export interface SupersessionEdge {
@@ -49,7 +62,7 @@ export interface ValidationResult {
     parsed: { ok: boolean; canonical: string | null };
     resolved: { ok: boolean; key: string | null; docid: string | null; flavor: string | null; tier: ResolveTier | null; alternatives: string[] };
     dated: boolean | null;
-    current: { ok: boolean | null; latest: { key: string; docid: string | null; year: number } | null };
+    current: { ok: boolean | null; latest: { key: string; docid: string | null } | null };
     superseded: { ok: boolean | null; by: SupersessionEdge[] };
     cited: { ok: boolean | null; expected: string | null };
   };
@@ -157,7 +170,7 @@ async function validateOne(
   let undatedAlternatives: string[] = [];
   if (checks.dated === false) {
     const { results } = await db
-      .prepare("SELECT key FROM documents_search WHERE undated_norm = ? ORDER BY year DESC LIMIT ?")
+      .prepare(`SELECT key FROM documents_search WHERE undated_norm = ? ORDER BY ${KEY_YEAR} DESC LIMIT ?`)
       .bind(deriveKeys(reference).undated, MAX_ALTERNATIVES)
       .all<{ key: string }>();
     undatedAlternatives = (results ?? []).map((r) => r.key);
@@ -207,17 +220,18 @@ async function validateOne(
        LEFT JOIN documents_search s ON s.key = r.document WHERE r.target IN (?, ?)`,
     ).bind(docid ?? doc.key, doc.key),
   ];
-  if (row && row.year != null) {
+  const thisYear = keyYearOf(doc.key);
+  if (row && thisYear >= 0) {
     statements.push(db.prepare(
-      "SELECT key, docid, year FROM documents_search WHERE undated_norm = ? AND year > ? ORDER BY year DESC LIMIT 1",
-    ).bind(row.undated_norm, row.year));
+      `SELECT key, docid FROM documents_search WHERE undated_norm = ? AND ${KEY_YEAR} > ? ORDER BY ${KEY_YEAR} DESC LIMIT 1`,
+    ).bind(row.undated_norm, thisYear));
   }
   const [out, inc, newerRes] = await db.batch(statements);
 
-  const newer = (newerRes?.results?.[0] ?? null) as { key: string; docid: string | null; year: number } | null;
+  const newer = (newerRes?.results?.[0] ?? null) as { key: string; docid: string | null } | null;
   if (newerRes) {
     checks.current = { ok: !newer, latest: newer };
-    if (newer) warn(`a newer edition exists: ${newer.docid ?? newer.key} (${newer.year})`);
+    if (newer) warn(`a newer edition exists: ${newer.docid ?? newer.key}`);
   }
 
   const by: SupersessionEdge[] = [];

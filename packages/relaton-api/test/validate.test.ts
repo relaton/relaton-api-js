@@ -50,6 +50,11 @@ async function seed(): Promise<Response> {
         row("ISO 9001:2008", "2008", "Quality management systems - Requirements"),
         row("ISO 9001:2015", "2015", "Quality management systems - Requirements", [rel("obsoletes", "ISO 9001:2008")]),
         row("ISO 14001:2004", "2004", "Environmental management systems", [rel("supersededBy", "ISO 14001:2015")]),
+        // Production-shaped: no published date -> documents_search.year is
+        // NULL (the corpus-wide state); edition order must come from the
+        // key's trailing year, not the column.
+        row("ISO 99999:2018", "", "Yearless edition"),
+        row("ISO 99999:2021", "", "Yearless edition, newer"),
       ],
       blobs: {},
     }),
@@ -120,7 +125,7 @@ describe("POST /v3/validate", () => {
     const r = await one("ISO 9001:2008");
     expect(r.verdict).toBe("error");
     expect(r.checks.current.ok).toBe(false);
-    expect(r.checks.current.latest).toMatchObject({ key: "ISO 9001:2015", year: 2015 });
+    expect(r.checks.current.latest).toMatchObject({ key: "ISO 9001:2015" });
     expect(r.checks.superseded.ok).toBe(false);
     expect(r.checks.superseded.by).toEqual([
       { relation: "obsoletes", direction: "in", key: "ISO 9001:2015", docid: "ISO 9001:2015" },
@@ -171,10 +176,18 @@ describe("POST /v3/validate", () => {
   });
 
   it("fails an undated reference with no edition in the Index", async () => {
-    const r = await one("ISO 99999");
+    const r = await one("ISO 98888");
     expect(r.verdict).toBe("error");
     expect(r.checks.dated).toBe(false);
     expect(r.checks.resolved.alternatives).toEqual([]);
+  });
+
+  it("orders yearless editions by the key's trailing year", async () => {
+    const r = await one("ISO 99999");
+    expect(r.verdict).toBe("ok");
+    expect(r.checks.resolved.key).toBe("ISO 99999:2021");
+    expect(r.checks.resolved.alternatives).toEqual(["ISO 99999:2021", "ISO 99999:2018"]);
+    expect(r.messages.join(" ")).toMatch(/the current edition is ISO 99999:2021/);
   });
 
   it("fails a line that is only a list marker", async () => {

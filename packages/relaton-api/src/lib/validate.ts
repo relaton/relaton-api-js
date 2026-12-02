@@ -8,9 +8,13 @@
 //   superseded — does a stored relation say it was replaced?
 //   cited      — is the form the record's own identifier?
 //
-// Discovery, never authority (relaton#535, decision D1): an undated
-// reference is a warning. It never resolves to an edition — its editions
-// come back as `alternatives` only, and no edition check runs on it.
+// Undated references (owner decision 2026-12-02, superseding D1's
+// default-no for validation): an undated reference MEANS the current
+// edition — it is legitimate citation practice, not a deficiency. The
+// check validates the newest edition the Index holds on the reference's
+// behalf (all editions come back as `alternatives`); an undated
+// reference with no held editions is an error. The resolve endpoint
+// stays discovery-only — this applies to the validator.
 // Identifier work goes through the pubid path (parse, deriveKeys) and the
 // resolve lanes — there is no identifier regex here. The only text
 // handling is the line split and the list-marker strip of a bibliography.
@@ -123,7 +127,7 @@ async function validateOne(
   input: string,
   opts: { style?: CiteStyle; lang?: string },
 ): Promise<ValidationResult> {
-  const reference = referenceId(input);
+  let reference = referenceId(input);
   const result = emptyResult(input, reference);
   const { checks, messages } = result;
   const warn = (m: string) => { messages.push(m); if (result.verdict === "ok") result.verdict = "warning"; };
@@ -146,19 +150,26 @@ async function validateOne(
   checks.parsed = { ok: parse.ok, canonical };
   checks.dated = parse.ok ? year != null : null;
 
-  // Undated: list the editions the Index holds (newest first) and stop.
+  // Undated: validate the current edition on the reference's behalf.
+  // All held editions stay in `alternatives`; the newest becomes the
+  // effective reference for every check below. Only an undated reference
+  // with no held edition fails — nothing to validate against.
+  let undatedAlternatives: string[] = [];
   if (checks.dated === false) {
     const { results } = await db
       .prepare("SELECT key FROM documents_search WHERE undated_norm = ? ORDER BY year DESC LIMIT ?")
       .bind(deriveKeys(reference).undated, MAX_ALTERNATIVES)
       .all<{ key: string }>();
-    checks.resolved.alternatives = (results ?? []).map((r) => r.key);
-    if (checks.resolved.alternatives.length) {
-      warn("undated reference: cite a dated edition (the API does not pick one; see alternatives)");
-    } else {
+    undatedAlternatives = (results ?? []).map((r) => r.key);
+    checks.resolved.alternatives = undatedAlternatives;
+    const currentEdition = undatedAlternatives[0];
+    if (!currentEdition) {
       fail("undated reference, and no edition of it is in the Index");
+      return result;
     }
-    return result;
+    checks.dated = null;
+    messages.push(`undated reference: the current edition is ${currentEdition}`);
+    reference = currentEdition;
   }
 
   const hit = await resolveIdentity(db, reference);
@@ -167,7 +178,9 @@ async function validateOne(
     return result;
   }
   const { doc, tier } = hit;
-  checks.resolved = { ok: true, key: doc.key, docid: null, flavor: doc.flavor, tier, alternatives: [] };
+  // The undated rewrite's editions survive the identity resolution: they
+  // are the "show all editions" list the caller asked about.
+  checks.resolved = { ok: true, key: doc.key, docid: null, flavor: doc.flavor, tier, alternatives: undatedAlternatives };
   if (!parse.ok) messages.push("no pubid grammar parsed this form; it resolved by its identifier");
 
   const row = await db

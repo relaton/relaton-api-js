@@ -151,20 +151,23 @@ describe("POST /v3/validate", () => {
     expect(r.checks.resolved.ok).toBe(false);
   });
 
-  it("warns on an undated reference and does not pick an edition", async () => {
+  // Undated references are legitimate citation practice: they mean the
+  // current edition, so the validator checks the newest held edition and
+  // stays ok unless that edition itself has a problem.
+  it("validates the current edition for an undated reference", async () => {
     const r = await one("ISO 9001");
-    expect(r.verdict).toBe("warning");
-    expect(r.checks.dated).toBe(false);
-    expect(r.checks.resolved).toMatchObject({ ok: false, key: null, alternatives: ["ISO 9001:2015", "ISO 9001:2008"] });
-    expect(r.checks.current.ok).toBeNull();
-    expect(r.checks.superseded.ok).toBeNull();
-    expect(r.checks.cited.ok).toBeNull();
-    expect(r.messages.join(" ")).toMatch(/undated/i);
+    expect(r.verdict).toBe("ok");
+    expect(r.checks.dated).toBeNull();
+    expect(r.checks.resolved).toMatchObject({ ok: true, key: "ISO 9001:2015", alternatives: ["ISO 9001:2015", "ISO 9001:2008"] });
+    expect(r.checks.current).toMatchObject({ ok: true, latest: null });
+    expect(r.checks.cited).toMatchObject({ ok: true, expected: "ISO 9001:2015" });
+    expect(r.messages.join(" ")).toMatch(/undated reference: the current edition is ISO 9001:2015/);
   });
 
-  it("does not render a citation for an undated reference", async () => {
+  it("renders the current edition's citation for an undated reference", async () => {
     const r = await one("ISO 9001", { style: "bibtex" });
-    expect(r.citation).toBeUndefined();
+    expect(r.citation).toMatch(/^@/);
+    expect(r.citation).toContain("9001");
   });
 
   it("fails an undated reference with no edition in the Index", async () => {
@@ -209,7 +212,8 @@ describe("POST /v3/validate", () => {
       "[2] ISO 9001:2008, Quality",
       "[3] ISO 9001",
     ]);
-    expect(body.summary).toEqual({ total: 3, ok: 1, warning: 1, error: 1 });
+    // [3] ISO 9001 is undated: it validates as the current edition → ok.
+    expect(body.summary).toEqual({ total: 3, ok: 2, warning: 0, error: 1 });
   });
 
   it("returns a markdown report on format=markdown", async () => {

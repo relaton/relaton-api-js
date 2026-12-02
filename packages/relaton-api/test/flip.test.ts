@@ -323,6 +323,26 @@ describe("renderConfig", () => {
     expect(out.vars.BLUEGREEN).toBe("armed");
     expect(out.vars.API_VERSION).toBe("3.0.0");
   });
+
+  it("targets the dark member with shadow after a promotion", async () => {
+    const writes = new Map<string, string>();
+    const io: FlipIo = {
+      readFileSync: () =>
+        `{ "d1_databases": [{ "binding": "DB", "database_name": "api-relaton-org", "database_id": "committed" }] }`,
+      writeFileSync: (p: string, data: string) => void writes.set(p, data),
+    };
+    const { api } = fakeApi(settingsWith(SHADOW.uuid, "armed"));
+    const lane = await renderConfig(
+      "wrangler.jsonc",
+      "wrangler.deploy.jsonc",
+      { shadow: true, io, fetchApi: api },
+      env,
+    );
+    expect(lane.config_target).toBe(LIVE.name);
+    const out = JSON.parse(writes.get("wrangler.deploy.jsonc")!);
+    expect(out.d1_databases.find((b: { binding: string }) => b.binding === "DB").database_id).toBe(LIVE.uuid);
+    expect(out.vars.LIVE_DB_ID).toBe(SHADOW.uuid);
+  });
 });
 
 type TableCounts = Record<string, Record<string, number>>;

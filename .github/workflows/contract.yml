@@ -46,7 +46,8 @@ jobs:
         id: run
         env:
           RELATON_API_BASE_URL: ${{ inputs.base_url || 'https://api.relaton.org' }}
-        run: node packages/relaton-api/contract/run.mjs | tee contract-output.txt
+        shell: bash
+        run: node packages/relaton-api/contract/run.mjs 2>&1 | tee contract-output.txt
       # The alerting layer (relaton-api-js#166): a red run opens/updates one
       # tracking issue - GitHub issues are the incident log, no external
       # dashboard - and a green run closes it.
@@ -58,13 +59,13 @@ jobs:
         run: |
           fails=$(grep -E "^FAIL " contract-output.txt | head -20 || true)
           [ -n "$fails" ] || fails="(fixtures runner failed - see the run log)"
-          body=$(jq -n --arg run "$RUN_URL" --arg fails "$fails" '
-            {title: "fleet contract: red", body: ("The hourly contract run against api.relaton.org is failing.\n\nRun: " + $run + "\n\nFailing fixtures:\n\n" + $fails + "\n\nThis issue is maintained by the hourly contract run - it closes itself when the suite goes green.")}')
+          body=$(jq -rn --arg run "$RUN_URL" --arg fails "$fails" '
+            "The hourly contract run against api.relaton.org is failing.\n\nRun: " + $run + "\n\nFailing fixtures:\n\n" + $fails + "\n\nThis issue is maintained by the hourly contract run - it closes itself when the suite goes green."')
           existing=$(gh issue list -R relaton/relaton-api-js --search "fleet contract: red in:title" --state open --json number --jq '.[0].number' 2>/dev/null || true)
           if [ -n "$existing" ]; then
             gh issue comment "$existing" -R relaton/relaton-api-js --body "$body" >/dev/null
           else
-            jq -r '.title' <<< "$body" | gh issue create -R relaton/relaton-api-js --title-file - --body-file <(jq -r '.body' <<< "$body") >/dev/null
+            gh issue create -R relaton/relaton-api-js --title "fleet contract: red" --body "$body" >/dev/null
           fi
       - name: Close the red-contract tracking issue
         if: success() && inputs.base_url == '' && github.event_name == 'schedule'

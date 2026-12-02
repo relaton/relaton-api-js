@@ -24,8 +24,10 @@
 //   off      single-database mode; promote refuses
 //   arming   the shadow database is being populated by full sweeps;
 //            promote refuses
-//   armed    the shadow covers live's corpus (arm verifies: every flavor
-//            present, >=95% of records); waves promote + catch up
+//   armed    the shadow covers live's corpus (arm verifies, for each
+//            flavor and each of documents_v2, doc_keys and identifiers:
+//            >=95% of live's rows, or at most 10 rows short); waves
+//            promote + catch up
 //   degraded a catch-up replay failed after the last promotion; promote
 //            refuses (promoting again would regress readers to a stale
 //            database). Recover by converging the dark side and running
@@ -42,7 +44,7 @@
 //   config <src> <dst> [--shadow]
 //                              emit a wrangler config whose D1 binding
 //                              and state vars match live settings; with
-//                              --shadow, the entry targets the shadow
+//                              --shadow, the entry targets the dark
 //                              database instead (for its migrations)
 //
 // All HTTP goes through a CFApi fetcher the entry points accept, and the
@@ -541,7 +543,7 @@ export async function setState(
 /**
  * Emit a wrangler config whose D1 binding and state vars match the live
  * settings, so deploys never revert a promotion. With --shadow the entry
- * targets the shadow database member instead (used to apply its
+ * targets the dark database member instead (used to apply its
  * migrations). Missing vars are added if the source config does not
  * declare them yet.
  */
@@ -558,7 +560,7 @@ export async function renderConfig(
   const lane = laneOf(settings, pair);
 
   const target = opts.shadow
-    ? pair.find((db) => db.name.endsWith("-shadow"))
+    ? pair.find((db) => db.uuid === lane.dark_id)
     : pair.find((db) => db.uuid === lane.live_id);
   if (!target) throw new Error("could not resolve the config target database");
 

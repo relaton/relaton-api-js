@@ -173,7 +173,8 @@ gh variable set RELATON_GEM --repo <org>/<repo> --body "git:https://github.com/r
 
 Every served response writes one Analytics Engine datapoint (dataset
 `relaton_api_requests`): index = collapsed route label, blobs = method /
-key / flavor, doubles = status and duration in ms. Query it with
+key / flavor, doubles = status and duration in ms (the `grammar_miss`
+datapoints below use other fields). Query it with
 [Workers Analytics SQL](https://developers.cloudflare.com/analytics/analytics-engine/sql-reference/)
 — p50/p95 latency per route:
 
@@ -183,7 +184,7 @@ SELECT index1 AS route,
        quantileWeighted(0.95, double2, _sample_interval) AS p95,
        SUM(_sample_interval) AS requests
 FROM relaton_api_requests
-WHERE timestamp > NOW() - INTERVAL '1' DAY
+WHERE timestamp > NOW() - INTERVAL '1' DAY AND index1 != 'grammar_miss'
 GROUP BY route ORDER BY requests DESC;
 ```
 
@@ -206,7 +207,15 @@ send `X-Relaton-Probe`, are skipped) (blob1 = input, capped at
 `.github/workflows/grammar-misses.yml` ranks them and posts the top 100 to
 the "grammar misses: weekly" issue — the pubid-grammar rounds backlog. Run
 it on demand with a `days` input. Its `CLOUDFLARE_API_TOKEN` needs the
-"Account Analytics: Read" permission. The same query by hand:
+"Account Analytics: Read" permission. The same run uploads every datapoint
+of the window (the newest 10,000) as a `pubid-grammar-miss/v1` JSONL
+artifact (`tools/grammar_miss_jsonl.mjs`, format in pubid-grammar
+`docs/TELEMETRY-INTAKE.md`). Feed it to `rake telemetry:triage[<file>]` in
+pubid-grammar. The datapoint's double2 is the full input length. The
+export leaves out a capped input, because the intake needs each input
+exactly as received. The repository is public, so any GitHub user can
+download the artifact. It holds the raw inputs and expires after 14 days.
+The ranking query by hand:
 
 ```sql
 SELECT blob1 AS input, blob2 AS reason, SUM(_sample_interval) AS misses

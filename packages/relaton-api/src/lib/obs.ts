@@ -54,7 +54,7 @@ export function recordGrammarMiss(env: Env, input: string, reason: string, flavo
     dataset.writeDataPoint({
       indexes: ["grammar_miss"],
       blobs: [sample, reason, flavorHint ?? ""],
-      doubles: [1],
+      doubles: [1, input.length],
     });
   } catch (e) {
     console.error(JSON.stringify({ event: "ae_write_failed", route: "grammar_miss", error: String(e) }));

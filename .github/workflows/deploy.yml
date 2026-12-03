@@ -30,6 +30,7 @@ jobs:
       # The @pubid/pubid engine cross-check runs under node --test (its
       # parsanol runtime needs a real filesystem at import time).
       - run: npm run test:engine
+      - run: npm run test:tools
       - name: Dry-run the worker bundle
         run: npx wrangler deploy --dry-run --outdir dist-dry
 

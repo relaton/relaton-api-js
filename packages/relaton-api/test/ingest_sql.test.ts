@@ -55,8 +55,19 @@ describe("buildIngestStatements", () => {
 
   it("emits the final-chunk flavor row and meta once", () => {
     const stmts = buildIngestStatements(chunk([row("ISO 1")]), "2026-11-12T00:00:00Z");
-    expect(stmts.filter((s) => s.sql.includes("flavors_v2"))).toHaveLength(1);
+    expect(stmts.filter((s) => s.sql.includes("INSERT INTO flavors_v2"))).toHaveLength(1);
     expect(stmts.filter((s) => s.sql.includes("relaton_version"))).toHaveLength(0);
+  });
+
+  it("takes the rows it is about to move off the other flavors' doc_count, before the upsert", () => {
+    const keys = Array.from({ length: 100 }, (_, i) => `ISO ${i}`);
+    const stmts = buildIngestStatements(chunk(keys.map((k) => row(k))), "2026-11-12T00:00:00Z");
+    const releases = stmts.filter((s) => s.sql.includes("doc_count = doc_count -"));
+    expect(releases).toHaveLength(2);
+    expect(releases.flatMap((s) => s.binds.slice(1))).toEqual(keys);
+    for (const s of releases) expect(s.binds[0]).toBe("iso");
+    const firstUpsert = stmts.findIndex((s) => s.sql.includes("INSERT INTO documents_v2"));
+    expect(stmts.indexOf(releases.at(-1)!)).toBeLessThan(firstUpsert);
   });
 });
 

@@ -127,6 +127,22 @@ function deleteByDocuments(table: string, keys: string[]): SqlStatement[] {
   return out;
 }
 
+function decrementLosingFlavorCounts(flavor: string, keys: string[]): SqlStatement[] {
+  const out: SqlStatement[] = [];
+  const groupSize = BIND_CAP - 1;
+  for (let i = 0; i < keys.length; i += groupSize) {
+    const group = keys.slice(i, i + groupSize);
+    const list = group.map((_, j) => `?${j + 2}`).join(", ");
+    out.push({
+      sql: `UPDATE flavors_v2 SET doc_count = doc_count -
+         (SELECT COUNT(*) FROM documents_v2 d WHERE d.flavor = flavors_v2.flavor AND d.key IN (${list}))
+       WHERE flavor <> ?1 AND flavor IN (SELECT flavor FROM documents_v2 WHERE key IN (${list}))`,
+      binds: [flavor, ...group],
+    });
+  }
+  return out;
+}
+
 // The complete statement sequence for one ingest chunk: the document
 // upserts, the query-side projection (migration 0009; FTS rows ride the
 // table's triggers), the lookup tokens, and the per-chunk projection
@@ -135,7 +151,7 @@ function deleteByDocuments(table: string, keys: string[]): SqlStatement[] {
 export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string): SqlStatement[] {
   const flavor = chunk.flavor;
   const chunkKeys = chunk.rows.map((r) => r.key);
-  const stmts: SqlStatement[] = [];
+  const stmts: SqlStatement[] = [...decrementLosingFlavorCounts(flavor, chunkKeys)];
 
   {
     const columns = ["key", "flavor", "file", "data", "indexed_at"];

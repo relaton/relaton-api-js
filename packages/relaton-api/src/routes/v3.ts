@@ -1,7 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
-import { getDocument, getDocumentByDocid, getDocumentByLookupKey, pageSummaries, searchDocumentPages, type StorageV2Doc } from "../lib/storage2";
+import { getDocument, getDocumentByDocid, getDocumentByLookupKey, listFlavorKeys, pageSummaries, searchDocumentPages, type StorageV2Doc } from "../lib/storage2";
 import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "../lib/import_status";
 // Deep path: self-contained and extension-free, loadable under plain node
 // as well as the bundler (same import discipline produce.ts uses).
@@ -60,7 +60,8 @@ async function etagOf(body: string): Promise<string> {
 }
 
 function ifNoneMatchSatisfied(header: string | undefined, etag: string): boolean {
-  return (header ?? "").split(",").map((t) => t.trim()).includes(etag);
+  const opaque = (tag: string) => tag.replace(/^W\//, "");
+  return (header ?? "").split(",").map((t) => t.trim()).some((t) => t === "*" || opaque(t) === opaque(etag));
 }
 
 function yamlOf(data: Record<string, unknown>): string {
@@ -107,6 +108,28 @@ const collectionRoute = createRoute({
       description: "A page of documents, key-ordered, with a Link header when more remain",
       content: { "application/json": { schema: z.any() } },
     },
+  },
+});
+
+const flavorKeysRoute = createRoute({
+  method: "get",
+  path: "/v3/documents/keys",
+  request: {
+    query: z.object({
+      flavor: z.string().min(1),
+      limit: z.coerce.number().int().min(1).max(50_000).optional(),
+      cursor: z.string().optional(),
+    }),
+  },
+  responses: {
+    200: {
+      description: "Every document key of a flavor, key-ordered, in large pages, with the live total (relaton-api-js#215). Each key resolves at /v3/documents/{key}.",
+      content: { "application/json": { schema: z.any() } },
+    },
+    304: { description: "Not modified (ETag match)" },
+    400: { description: "Missing flavor or limit out of range", content: { "application/problem+json": { schema: z.any() } } },
+    404: { description: "Unknown flavor", content: { "application/problem+json": { schema: z.any() } } },
+    422: { description: "Invalid cursor", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
 
@@ -178,14 +201,24 @@ export const v3Routes = new OpenAPIHono<AppEnv>();
 function decodeCursor(raw: string | undefined): string | null {
   if (!raw) return null;
   try {
-    return atob(raw.replace(/-/g, "+").replace(/_/g, "/"));
+    const binary = atob(raw.replace(/-/g, "+").replace(/_/g, "/"));
+    return utf8Of(binary) ?? binary;
   } catch {
     return undefined as unknown as string;
   }
 }
 
+function utf8Of(binary: string): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(binary, (ch) => ch.charCodeAt(0)));
+  } catch {
+    return null;
+  }
+}
+
 function encodeCursor(key: string): string {
-  return btoa(key).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const binary = Array.from(new TextEncoder().encode(key), (byte) => String.fromCharCode(byte)).join("");
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 const resolveRoute = createRoute({
@@ -256,6 +289,44 @@ v3Routes.openapi(facetsRoute, async (c) => {
     facets: { publisher, doctype, flavor, year: years },
   });
 });
+
+v3Routes.openapi(
+  flavorKeysRoute,
+  async (c) => {
+    const q = c.req.valid("query");
+    const limit = q.limit ?? 10_000;
+    const cursor = decodeCursor(q.cursor);
+    if (cursor === (undefined as unknown as string)) {
+      return problem(c, 422, "Unprocessable Content", "cursor is not a valid token");
+    }
+
+    const listing = await listFlavorKeys(c.env.DB, { flavor: q.flavor, cursor, limit });
+    if (!listing) return problem(c, 404, "Not Found", `unknown flavor: ${q.flavor}`);
+    const { keys, total } = listing;
+
+    const hasMore = keys.length > limit;
+    const page = keys.slice(0, limit);
+    const nextCursor = hasMore && page.length ? encodeCursor(page[page.length - 1]!) : null;
+    const body = JSON.stringify({ keys: page, next_cursor: nextCursor, total });
+    const etag = await etagOf(body);
+    const headers: Record<string, string> = { ETag: etag, "Cache-Control": RESOLVE_CACHE };
+    if (nextCursor) {
+      const next = new URL(c.req.url);
+      next.searchParams.set("cursor", nextCursor);
+      next.searchParams.set("limit", String(limit));
+      headers.Link = `<${next.pathname}${next.search}>; rel="next"`;
+    }
+    if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) {
+      return c.body(null, 304, headers);
+    }
+    return c.body(body, 200, { ...headers, "content-type": JSON_TYPE });
+  },
+  (result, c) => {
+    if (!result.success) {
+      return problem(c, 400, "Bad Request", result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
+    }
+  },
+);
 
 v3Routes.openapi(keyRoute, async (c) => {
   const { key } = c.req.valid("param");

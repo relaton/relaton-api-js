@@ -146,14 +146,14 @@ describe("parseId (worker-side @pubid/pubid grammars)", { timeout: 120_000 }, ()
 });
 
 describe("recordGrammarMiss", () => {
-  it("writes one grammar_miss datapoint with the input, reason and hint", () => {
+  it("writes one grammar_miss datapoint with the input, reason, hint and input length", () => {
     const points: AnalyticsEngineDataPoint[] = [];
     const fake = { AE: { writeDataPoint: (p: AnalyticsEngineDataPoint) => points.push(p) } } as unknown as Env;
     recordGrammarMiss(fake, "x".repeat(400), "no_grammar", "iso");
     expect(points).toHaveLength(1);
     expect(points[0]!.indexes).toEqual(["grammar_miss"]);
     expect(points[0]!.blobs).toEqual(["x".repeat(256), "no_grammar", "iso"]);
-    expect(points[0]!.doubles).toEqual([1]);
+    expect(points[0]!.doubles).toEqual([1, 400]);
   });
 
   it("is a no-op without the binding", () => {

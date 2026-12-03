@@ -27,6 +27,7 @@ IHO, OGC, …) with identifier parsing that matches the pubid gem.
 ## HTTP API (read-only, no auth)
 - GET /v3/documents/{key} — one record by key; Accept: application/json | application/relaton+xml | application/yaml
 - GET /v3/documents?q=…&flavor=…&doctype=…&status=…&year=…&cursor=…&limit=… — key-ordered search, Link-header paging
+- GET /v3/documents/keys?flavor=…&cursor=…&limit=… — every document key of a flavor, key-ordered, up to 50000 a page → {keys, next_cursor, total}
 - GET /v3/search?q=…&flavor=…&doctype=…&status=…&year=…&cursor=…&limit=… — relevance-ranked hybrid search (identifier pin, then keyword + trigram + semantic lanes fused; per-lane ranks in "lanes"; rank contract version in "rank_contract")
 - POST /v3/validate {"references": ["ISO 9001:2008", …]} or {"text": "one reference per line"} (+ "style" for a citation) — citation validation: per reference, parsed? resolved? current edition? superseded? correctly cited? (max 50; an undated reference is a warning that lists its editions, never resolved to one; ?format=markdown for a report table)
 - GET /v3/resolve?q=…&flavor=…&limit=… — any identifier string → pubid parse + ranked candidate record keys, one per record at its best tier (exact > lookup/slug/docid > dated > undated > subset > supplement > substring > fuzzy); candidates, never authority

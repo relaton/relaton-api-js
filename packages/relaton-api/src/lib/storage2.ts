@@ -230,6 +230,20 @@ export interface SearchRow {
   file: string;
 }
 
+export async function listFlavorKeys(
+  db: D1Database,
+  opts: { flavor: string; cursor: string | null; limit: number },
+): Promise<{ keys: string[]; total: number } | null> {
+  const [page, flavor] = await db.batch([
+    db.prepare("SELECT key FROM documents_v2 WHERE flavor = ?1 AND key > ?2 ORDER BY key LIMIT ?3")
+      .bind(opts.flavor, opts.cursor ?? "", opts.limit + 1),
+    db.prepare("SELECT doc_count FROM flavors_v2 WHERE flavor = ?1").bind(opts.flavor),
+  ]);
+  const row = (flavor!.results ?? [])[0] as { doc_count: number } | undefined;
+  if (!row) return null;
+  return { keys: ((page!.results ?? []) as { key: string }[]).map((r) => r.key), total: row.doc_count };
+}
+
 // One key-ordered page over documents_v2, filters hitting the projection
 // tables — the single SQL the v3 REST collection and the GraphQL
 // connection share. `cursor` is the last key served (inclusive-exclusive

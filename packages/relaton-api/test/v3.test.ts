@@ -220,6 +220,76 @@ describe("GET /v3/documents", () => {
   });
 });
 
+describe("GET /v3/documents/keys", () => {
+  type KeyPage = { keys: string[]; next_cursor: string | null; total: number };
+
+  it("lists every key of a flavor, key-ordered, with the live total", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents/keys?flavor=iso");
+    expect(res.status).toBe(200);
+    const body = await res.json<KeyPage>();
+    expect(body).toEqual({
+      keys: ["ISO 19115-1:2014", "ISO 19115-1:2018", "ISO 99999:2999"],
+      next_cursor: null,
+      total: 3,
+    });
+    expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
+  });
+
+  it("pages through the cursor and serves each key once", async () => {
+    const seen: string[] = [];
+    let cursor = "";
+    for (let page = 0; page < 5; page++) {
+      const res = await SELF.fetch(`http://localhost/v3/documents/keys?flavor=iso&limit=2&cursor=${cursor}`);
+      const body = await res.json<KeyPage>();
+      seen.push(...body.keys);
+      if (!body.next_cursor) break;
+      expect(res.headers.get("Link")).toContain('rel="next"');
+      cursor = body.next_cursor;
+    }
+    expect(seen).toEqual(["ISO 19115-1:2014", "ISO 19115-1:2018", "ISO 99999:2999"]);
+  });
+
+  it("lists keys that the resolve endpoint serves", async () => {
+    const body = await (await SELF.fetch("http://localhost/v3/documents/keys?flavor=iso")).json<KeyPage>();
+    for (const key of body.keys) {
+      const res = await SELF.fetch(`http://localhost/v3/documents/${encodeURIComponent(key)}`);
+      expect(res.status).toBe(200);
+      await res.text();
+    }
+  });
+
+  it("matches the doc_count of /v3/flavors", async () => {
+    const body = await (await SELF.fetch("http://localhost/v3/documents/keys?flavor=iso")).json<KeyPage>();
+    const flavors = await (await SELF.fetch("http://localhost/v3/flavors")).json<{ flavors: { flavor: string; doc_count: number }[] }>();
+    expect(flavors.flavors.find((f) => f.flavor === "iso")!.doc_count).toBe(body.total);
+  });
+
+  it("answers a matching If-None-Match with 304", async () => {
+    const first = await SELF.fetch("http://localhost/v3/documents/keys?flavor=iso");
+    const etag = first.headers.get("ETag");
+    expect(etag).toMatch(/^"[0-9a-f]{64}"$/);
+    await first.text();
+    const again = await SELF.fetch("http://localhost/v3/documents/keys?flavor=iso", { headers: { "If-None-Match": etag! } });
+    expect(again.status).toBe(304);
+    const weak = await SELF.fetch("http://localhost/v3/documents/keys?flavor=iso", { headers: { "If-None-Match": `W/${etag}` } });
+    expect(weak.status).toBe(304);
+  });
+
+  it("rejects a missing flavor, an unknown flavor and a bad cursor as problem+json", async () => {
+    for (const [query, status] of [
+      ["", 400],
+      ["?flavor=nosuch", 404],
+      ["?flavor=iso&cursor=%21%21not-base64%21%21", 422],
+      ["?flavor=iso&limit=50001", 400],
+    ] as [string, number][]) {
+      const res = await SELF.fetch(`http://localhost/v3/documents/keys${query}`);
+      expect(res.status).toBe(status);
+      expect(res.headers.get("content-type")).toContain("application/problem+json");
+      await res.text();
+    }
+  });
+});
+
 describe("GET /v3/flavors and /v3/version", () => {
   it("reports coverage and versions", async () => {
     const flavors = await SELF.fetch("http://localhost/v3/flavors");

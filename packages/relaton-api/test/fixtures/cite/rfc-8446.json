@@ -1,0 +1,195 @@
+{
+  "id": "RFC8446",
+  "schema_version": "v1.5.6",
+  "type": "standard",
+  "title": [
+    {
+      "content": "The Transport Layer Security (TLS) Protocol Version 1.3",
+      "type": "main"
+    }
+  ],
+  "source": [
+    {
+      "type": "src",
+      "content": "https://www.rfc-editor.org/info/rfc8446"
+    }
+  ],
+  "docidentifier": [
+    {
+      "content": "RFC 8446",
+      "type": "IETF",
+      "primary": true
+    },
+    {
+      "content": "10.17487/RFC8446",
+      "type": "DOI"
+    }
+  ],
+  "docnumber": "RFC8446",
+  "date": [
+    {
+      "type": "published",
+      "at": "2018-08"
+    }
+  ],
+  "contributor": [
+    {
+      "role": [
+        {
+          "type": "author"
+        }
+      ],
+      "person": {
+        "name": {
+          "forename": [
+            {
+              "language": "en",
+              "script": "Latn",
+              "initial": "E"
+            }
+          ],
+          "formatted_initials": {
+            "language": "en",
+            "script": "Latn",
+            "content": "E."
+          },
+          "surname": {
+            "language": "en",
+            "script": "Latn",
+            "content": "Rescorla"
+          },
+          "completename": {
+            "language": "en",
+            "script": "Latn",
+            "content": "E. Rescorla"
+          }
+        }
+      }
+    },
+    {
+      "role": [
+        {
+          "type": "publisher"
+        }
+      ],
+      "organization": {
+        "name": [
+          {
+            "language": "en",
+            "content": "RFC Publisher"
+          }
+        ]
+      }
+    },
+    {
+      "role": [
+        {
+          "type": "authorizer"
+        }
+      ],
+      "organization": {
+        "name": [
+          {
+            "language": "en",
+            "content": "RFC Series"
+          }
+        ]
+      }
+    },
+    {
+      "role": [
+        {
+          "type": "author",
+          "description": [
+            {
+              "content": "committee"
+            }
+          ]
+        }
+      ],
+      "organization": {
+        "name": [
+          {
+            "language": "en",
+            "content": "Internet Engineering Task Force"
+          }
+        ],
+        "subdivision": [
+          {
+            "name": [
+              {
+                "content": "Transport Layer Security"
+              }
+            ],
+            "identifier": [
+              {
+                "content": "tls"
+              }
+            ],
+            "type": "workgroup"
+          }
+        ],
+        "abbreviation": {
+          "language": "en",
+          "content": "IETF"
+        }
+      }
+    }
+  ],
+  "language": [
+    "en"
+  ],
+  "script": [
+    "Latn"
+  ],
+  "status": {
+    "stage": {
+      "content": "PROPOSED STANDARD"
+    }
+  },
+  "series": [
+    {
+      "title": [
+        {
+          "content": "RFC"
+        }
+      ],
+      "number": "8446"
+    }
+  ],
+  "keyword": [
+    {
+      "vocab": {
+        "content": "international data algorithm"
+      }
+    },
+    {
+      "vocab": {
+        "content": "symmetric"
+      }
+    },
+    {
+      "vocab": {
+        "content": "transport protocol layer"
+      }
+    },
+    {
+      "vocab": {
+        "content": "authentication"
+      }
+    },
+    {
+      "vocab": {
+        "content": "privacy"
+      }
+    }
+  ],
+  "ext": {
+    "schema_version": "v1.1.2",
+    "doctype": {
+      "content": "rfc"
+    },
+    "flavor": "ietf",
+    "stream": "IETF"
+  }
+}

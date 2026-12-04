@@ -549,26 +549,71 @@ const STRUCTURAL_TYPES = ["amends", "updates", "corrigends", "adoptedFrom", "der
 type GraphNode = { key: string; flavor: string; docid: string; title: string | null; year: number | null };
 type GraphEdge = { from: string; type: string; to: string; external?: boolean };
 
-async function resolveDocids(db: D1Database, keys: string[], docids: string[]): Promise<Map<string, GraphNode>> {
+const LOOKUP_BIND_CHUNK = 90;
+
+type SearchRow = { key: string; flavor: string; docid: string | null; title: string | null; year: number | null };
+
+function graphNode(row: SearchRow): GraphNode {
+  return { key: row.key, flavor: row.flavor, docid: row.docid ?? "", title: row.title, year: row.year };
+}
+
+function lookupForms(reference: string): string[] {
+  const norm = normKey(reference);
+  return [...new Set([norm, norm.replace(/-/g, "")])].filter((form) => form.length > 0);
+}
+
+async function resolveByLookupKeys(db: D1Database, references: string[]): Promise<Map<string, GraphNode>> {
   const out = new Map<string, GraphNode>();
-  const keyList = keys.filter((k) => k.length > 0);
-  const docidList = docids.filter((d) => d.length > 0);
-  if (!keyList.length && !docidList.length) return out;
-  const keyBind = keyList.map(() => "?").join(",");
-  const docidBind = docidList.map(() => "?").join(",");
-  const where = [
-    ...keyList.map(() => "key = ?"),
-    ...docidList.map(() => "docid = ?"),
-  ].join(" OR ");
-  const binds = [...keyList, ...docidList];
-  const res = await db.prepare(`SELECT key, flavor, docid, title, year FROM documents_search WHERE ${where}`).bind(...binds).all<{
-    key: string; flavor: string; docid: string; title: string; year: number | null;
-  }>();
-  for (const r of res.results ?? []) {
-    out.set(r.key, { key: r.key, flavor: r.flavor, docid: r.docid ?? "", title: r.title, year: r.year });
-    if (r.docid) out.set(r.docid, out.get(r.key)!);
+  const forms = [...new Set(references.flatMap(lookupForms))];
+  if (!forms.length) return out;
+  const byLookup = new Map<string, GraphNode>();
+  for (let i = 0; i < forms.length; i += LOOKUP_BIND_CHUNK) {
+    const chunk = forms.slice(i, i + LOOKUP_BIND_CHUNK);
+    const res = await db.prepare(
+      `SELECT k.key AS lookup, s.key, s.flavor, s.docid, s.title, s.year
+       FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
+       WHERE k.key IN (${chunk.map(() => "?").join(",")}) ORDER BY s.key`,
+    ).bind(...chunk).all<SearchRow & { lookup: string }>();
+    for (const row of res.results ?? []) {
+      if (!byLookup.has(row.lookup)) byLookup.set(row.lookup, graphNode(row));
+    }
+  }
+  for (const reference of references) {
+    const node = lookupForms(reference).map((form) => byLookup.get(form)).find(Boolean);
+    if (node) out.set(reference, node);
   }
   return out;
+}
+
+async function resolveDocids(db: D1Database, keys: string[], docids: string[]): Promise<Map<string, GraphNode>> {
+  const out = new Map<string, GraphNode>();
+  const keyList = [...new Set(keys.filter((k) => k.length > 0))];
+  const docidList = [...new Set(docids.filter((d) => d.length > 0))];
+  if (!keyList.length && !docidList.length) return out;
+  const conditions = [
+    ...keyList.map((key) => ({ clause: "key = ?", bind: key })),
+    ...docidList.map((docid) => ({ clause: "docid = ?", bind: docid })),
+  ];
+  for (let i = 0; i < conditions.length; i += LOOKUP_BIND_CHUNK) {
+    const chunk = conditions.slice(i, i + LOOKUP_BIND_CHUNK);
+    const res = await db.prepare(
+      `SELECT key, flavor, docid, title, year FROM documents_search WHERE ${chunk.map((c) => c.clause).join(" OR ")}`,
+    ).bind(...chunk.map((c) => c.bind)).all<SearchRow>();
+    for (const row of res.results ?? []) {
+      const node = graphNode(row);
+      out.set(row.key, node);
+      if (row.docid) out.set(row.docid, node);
+    }
+  }
+  const unresolved = [...new Set([...keyList, ...docidList])].filter((reference) => !out.has(reference));
+  for (const [reference, node] of await resolveByLookupKeys(db, unresolved)) out.set(reference, node);
+  return out;
+}
+
+function incomingRelations(db: D1Database, key: string, docid: string): D1PreparedStatement {
+  return db.prepare(
+    "SELECT document, type FROM relations WHERE target = ?1 OR target IN (SELECT key FROM doc_keys WHERE document = ?2)",
+  ).bind(docid, key);
 }
 
 async function walkGraph(
@@ -583,58 +628,53 @@ async function walkGraph(
   const externals = new Set<string>();
   const visited = new Set<string>([rootKey]);
   let frontier: { key: string; docid: string }[] = [{ key: rootKey, docid: rootDocid }];
+  const isWanted = (type: string) => !types || types.includes(type);
 
   for (let level = 0; level < depth && frontier.length; level++) {
-    const statements = frontier.map((f) => {
-      const stmts = [
-        db.prepare("SELECT type, target FROM relations WHERE document = ?").bind(f.key),
-      ];
-      if (f.docid) stmts.push(db.prepare("SELECT document, type FROM relations WHERE target = ?").bind(f.docid));
-      return stmts;
-    }).flat();
-    const results = await db.batch(statements);
+    const results = await db.batch(frontier.flatMap((f) => [
+      db.prepare("SELECT type, target FROM relations WHERE document = ?").bind(f.key),
+      incomingRelations(db, f.key, f.docid),
+    ]));
 
-    const nextKeys: string[] = [];
-    const nextDocids: string[] = [];
+    const outgoing: GraphEdge[] = [];
+    const incoming: GraphEdge[] = [];
     frontier.forEach((f, i) => {
-      const out = results[i * 2]?.results as { type: string; target: string }[] | undefined;
-      const inc = results[i * 2 + 1]?.results as { document: string; type: string }[] | undefined;
-      for (const r of out ?? []) {
-        if (types && !types.includes(r.type)) continue;
-        if (!r.target) continue;
-        const edgeKey = `${f.key}|${r.type}|${r.target}`;
-        if (!edges.has(edgeKey)) edges.set(edgeKey, { from: f.key, type: r.type, to: r.target });
-        nextKeys.push(r.target);
-        nextDocids.push(r.target);
+      const out = (results[i * 2]?.results ?? []) as { type: string; target: string }[];
+      const inc = (results[i * 2 + 1]?.results ?? []) as { document: string; type: string }[];
+      for (const r of out) {
+        if (r.target && isWanted(r.type)) outgoing.push({ from: f.key, type: r.type, to: r.target });
       }
-      for (const r of inc ?? []) {
-        if (types && !types.includes(r.type)) continue;
-        const edgeKey = `${r.document}|${r.type}|${f.key}`;
-        if (!edges.has(edgeKey)) edges.set(edgeKey, { from: r.document, type: r.type, to: f.key });
-        nextKeys.push(r.document);
+      for (const r of inc) {
+        if (isWanted(r.type)) incoming.push({ from: r.document, type: r.type, to: f.key });
       }
     });
 
-    const fresh = nextKeys.filter((k) => !visited.has(k));
-    const resolved = await resolveDocids(db, [...new Set([...fresh, ...nextDocids])], [...new Set(nextDocids)]);
-    for (const [anchor, node] of resolved) {
-      if (!nodes.has(anchor)) nodes.set(anchor, node);
-      if (!nodes.has(node.key)) nodes.set(node.key, node);
+    const references = [
+      ...outgoing.map((e) => e.to),
+      ...incoming.map((e) => e.from).filter((key) => !visited.has(key)),
+    ];
+    const resolved = await resolveDocids(db, references, outgoing.map((e) => e.to));
+    const recordKey = (reference: string) => resolved.get(reference)?.key ?? reference;
+    for (const edge of [...outgoing, ...incoming]) {
+      const placed = { from: recordKey(edge.from), type: edge.type, to: recordKey(edge.to) };
+      const edgeKey = `${placed.from}|${placed.type}|${placed.to}`;
+      if (!edges.has(edgeKey)) edges.set(edgeKey, placed);
     }
+
     frontier = [];
-    for (const k of fresh) {
-      const node = resolved.get(k) ?? resolved.get([...resolved.keys()].find((a) => resolved.get(a)!.key === k) ?? "");
+    for (const reference of new Set(references)) {
+      const node = resolved.get(reference);
       if (!node) {
-        // a target that resolves to no stored document: an external reference
-        externals.add(k);
+        if (!visited.has(reference)) externals.add(reference);
         continue;
       }
+      if (!nodes.has(node.key)) nodes.set(node.key, node);
       if (visited.has(node.key)) continue;
       visited.add(node.key);
       frontier.push({ key: node.key, docid: node.docid });
     }
   }
-  return { nodes: [...nodes.values()].filter((n, i, all) => all.findIndex((m) => m.key === n.key) === i), edges: [...edges.values()], externals: [...externals] };
+  return { nodes: [...nodes.values()], edges: [...edges.values()], externals: [...externals] };
 }
 
 v3Routes.openapi(graphRoute, async (c) => {
@@ -803,7 +843,7 @@ v3Routes.openapi(timelineRoute, async (c) => {
 
   const [out, inc] = await c.env.DB.batch([
     c.env.DB.prepare("SELECT type, target FROM relations WHERE document = ?").bind(doc.key),
-    c.env.DB.prepare("SELECT document, type FROM relations WHERE target = ?").bind(docid),
+    incomingRelations(c.env.DB, doc.key, docid),
   ]);
   const outRel = (out?.results ?? []) as { type: string; target: string }[];
   const incRel = (inc?.results ?? []) as { document: string; type: string }[];

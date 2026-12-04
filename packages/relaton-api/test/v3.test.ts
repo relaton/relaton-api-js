@@ -371,6 +371,106 @@ describe("GET /v3/documents/{key}/graph and /v3/citations/{key}/chain", () => {
     expect(keys).toContain("ISO 19115-1 A1:2020");
     expect(keys).toContain("ISO 19115-1:2014");
     expect(keys.indexOf("ISO 19115-1:2014")).toBeLessThan(keys.indexOf("ISO 19115-1 A1:2020"));
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("does not list the root among the nodes of its own graph", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1%20A1%3A2020/graph?depth=2");
+    const body = await res.json() as any;
+    expect(body.nodes.map((n: any) => n.key)).not.toContain("ISO 19115-1 A1:2020");
+  });
+});
+
+describe("GET /v3/documents/{key}/graph resolves relation targets through doc_keys", () => {
+  const RFC = (key: string, relation: { type: string; target: string }[] = []) => ({
+    doctype: "rfc",
+    docidentifier: [{ content: key, type: "IETF", primary: true }],
+    title: [{ content: `${key} title`, type: "main", language: ["en"] }],
+    date: [{ type: "published", on: "2018-08-01" }],
+    relation: relation.map((r) => ({ type: r.type, bibitem: { docidentifier: [{ content: r.target, type: "IETF" }] } })),
+  });
+
+  beforeAll(async () => {
+    await SELF.fetch("http://localhost/admin/ingest-v2/ietf", auth({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        flavor: "ietf",
+        repo: "relaton/relaton-data-ietf",
+        final: true,
+        relatonVersion: "3.0.4",
+        rows: [
+          {
+            key: "RFC 8446",
+            file: "data/RFC8446.yaml",
+            data: RFC("RFC 8446", [
+              { type: "updates", target: "RFC5705" },
+              { type: "obsoletedBy", target: "RFC9846" },
+              { type: "updates", target: "RFC7777" },
+            ]),
+            keys: ["RFC8446"],
+          },
+          { key: "RFC 5705", file: "data/RFC5705.yaml", data: RFC("RFC 5705"), keys: ["RFC5705"] },
+          { key: "RFC 9846", file: "data/RFC9846.yaml", data: RFC("RFC 9846"), keys: ["RFC9846"] },
+          {
+            key: "RFC 9999",
+            file: "data/RFC9999.yaml",
+            data: RFC("RFC 9999", [{ type: "updates", target: "RFC8446" }]),
+            keys: ["RFC9999"],
+          },
+        ],
+        blobs: {},
+      }),
+    }));
+  });
+
+  async function rfc8446Graph() {
+    const res = await SELF.fetch("http://localhost/v3/documents/RFC%208446/graph?depth=1");
+    expect(res.status).toBe(200);
+    return await res.json() as {
+      root: { key: string };
+      nodes: { key: string }[];
+      edges: { from: string; type: string; to: string }[];
+      external: string[];
+    };
+  }
+
+  it("resolves targets written without the space into record nodes", async () => {
+    const body = await rfc8446Graph();
+    const nodeKeys = body.nodes.map((n) => n.key);
+    expect(nodeKeys).toContain("RFC 5705");
+    expect(nodeKeys).toContain("RFC 9846");
+    expect(body.edges).toContainEqual({ from: "RFC 8446", type: "updates", to: "RFC 5705" });
+    expect(body.edges).toContainEqual({ from: "RFC 8446", type: "obsoletedBy", to: "RFC 9846" });
+  });
+
+  it("keeps a target that is not in the index as external", async () => {
+    const body = await rfc8446Graph();
+    expect(body.external).toEqual(["RFC7777"]);
+    expect(body.edges).toContainEqual({ from: "RFC 8446", type: "updates", to: "RFC7777" });
+  });
+
+  it("finds incoming relations that point to a lookup key of the record", async () => {
+    const body = await rfc8446Graph();
+    expect(body.edges).toContainEqual({ from: "RFC 9999", type: "updates", to: "RFC 8446" });
+    expect(body.nodes.map((n) => n.key)).toContain("RFC 9999");
+  });
+
+  it("uses only node keys, the root key or externals as edge endpoints", async () => {
+    const body = await rfc8446Graph();
+    const placed = new Set([body.root.key, ...body.nodes.map((n) => n.key), ...body.external]);
+    for (const edge of body.edges) {
+      expect(placed.has(edge.from)).toBe(true);
+      expect(placed.has(edge.to)).toBe(true);
+    }
+  });
+
+  it("lists the incoming lookup-key relation in the timeline", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents/RFC%208446/timeline");
+    expect(res.status).toBe(200);
+    const body = await res.json() as { events: { direction: string; key?: string }[] };
+    expect(body.events.some((e) => e.direction === "in" && e.key === "RFC 9999")).toBe(true);
+    expect(body.events.some((e) => e.direction === "out" && e.key === "RFC 5705")).toBe(true);
   });
 });
 

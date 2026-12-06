@@ -256,6 +256,8 @@ export type DeployFn = (configPath: string) => Promise<void>;
 
 export interface WriteOpts {
   fetchApi?: CFApi;
+  /** Backoff schedule for D1 burst (429) retries on the query lane. */
+  retryDelaysMs?: number[];
   /**
    * Ships a mutation by deploying the patched config. Required for state
    * changes: the standalone script-settings PUT is 10405-blocked for API
@@ -356,18 +358,39 @@ export async function promote(
   return { promoted: lane.dark_name, previous_live: lane.live_name, bluegreen: lane.bluegreen };
 }
 
+// The REST query lane trips D1's 10-second CPU window under load — the
+// d1-diff probe died on exactly that (relaton-api-js#213). A busy database
+// is transient; wait and ask again instead of failing the report.
+const QUERY_RETRY_DELAYS_MS = [5000, 10_000, 20_000];
+
+function isBurstError(err: unknown): boolean {
+  return /429|D1 DB is overloaded|too many resources consumed/i.test(
+    err instanceof Error ? err.message : String(err),
+  );
+}
+
 async function queryDb(
   fetchApi: CFApi,
   accountId: string,
   dbId: string,
   sql: string,
   params?: string[],
+  delays: number[] = QUERY_RETRY_DELAYS_MS,
 ): Promise<Array<Record<string, unknown>>> {
-  const res = (await fetchApi(`/accounts/${accountId}/d1/database/${dbId}/query`, {
-    method: "POST",
-    body: params ? { sql, params } : { sql },
-  })) as Array<{ results?: Array<Record<string, unknown>> }>;
-  return res[0]?.results ?? [];
+  const call = () =>
+    fetchApi(`/accounts/${accountId}/d1/database/${dbId}/query`, {
+      method: "POST",
+      body: params ? { sql, params } : { sql },
+    }) as Promise<Array<{ results?: Array<Record<string, unknown>> }>>;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const res = await call();
+      return res[0]?.results ?? [];
+    } catch (err) {
+      if (attempt >= delays.length || !isBurstError(err)) throw err;
+      await new Promise((r) => setTimeout(r, delays[attempt]));
+    }
+  }
 }
 
 const COUNT_SQL = {
@@ -388,10 +411,15 @@ export interface TableDrift {
   dark: number;
 }
 
-async function countTables(fetchApi: CFApi, accountId: string, dbId: string): Promise<FlavorCounts> {
+async function countTables(
+  fetchApi: CFApi,
+  accountId: string,
+  dbId: string,
+  delays?: number[],
+): Promise<FlavorCounts> {
   const counts = {} as FlavorCounts;
   for (const table of Object.keys(COUNT_SQL) as CountedTable[]) {
-    const rows = await queryDb(fetchApi, accountId, dbId, COUNT_SQL[table]);
+    const rows = await queryDb(fetchApi, accountId, dbId, COUNT_SQL[table], undefined, delays);
     counts[table] = new Map(rows.map((r) => [String(r.flavor), Number(r.n)]));
   }
   return counts;
@@ -410,13 +438,13 @@ function driftOf(live: FlavorCounts, dark: FlavorCounts): TableDrift[] {
   return drift;
 }
 
-async function laneCounts(opts: { fetchApi?: CFApi }, env: CfEnv) {
+async function laneCounts(opts: WriteOpts, env: CfEnv) {
   const fetchApi = opts.fetchApi ?? makeFetchApi(env);
   const { accountId } = resolveAccount(env);
   const pair = await listPair(fetchApi, accountId);
   const lane = laneOf(await getSettings(fetchApi, accountId), pair);
-  const live = await countTables(fetchApi, accountId, lane.live_id);
-  const dark = await countTables(fetchApi, accountId, lane.dark_id);
+  const live = await countTables(fetchApi, accountId, lane.live_id, opts.retryDelaysMs);
+  const dark = await countTables(fetchApi, accountId, lane.dark_id, opts.retryDelaysMs);
   return { fetchApi, accountId, lane, live, dark };
 }
 
@@ -505,8 +533,8 @@ export async function arm(
     );
   }
 
-  const live = await countTables(fetchApi, accountId, lane.live_id);
-  const dark = await countTables(fetchApi, accountId, lane.dark_id);
+  const live = await countTables(fetchApi, accountId, lane.live_id, opts.retryDelaysMs);
+  const dark = await countTables(fetchApi, accountId, lane.dark_id, opts.retryDelaysMs);
 
   const missing = [...live.documents_v2.keys()].filter((f) => !dark.documents_v2.has(f));
   if (missing.length) {

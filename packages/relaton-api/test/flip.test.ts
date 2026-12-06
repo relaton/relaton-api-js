@@ -262,6 +262,52 @@ describe("arm", () => {
     expect(deployed).toHaveLength(0);
   });
 
+  // A busy database is transient (relaton-api-js#213: the d1-diff probe
+  // died on a 429): the query lane retries the burst and succeeds.
+  it("retries a D1 burst and converges", async () => {
+    const { api, settings } = fakeApi(settingsWith(LIVE.uuid, "arming"));
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    let bursts = 0;
+    api.mockImplementation(async (path: string) => {
+      if (path === "/accounts/acct/d1/database") return [LIVE, SHADOW];
+      if (path.endsWith("/settings")) return settings.current;
+      if (path.includes("/query")) {
+        if (bursts < 2) {
+          bursts++;
+          throw new Error(
+            "CF API request failed (429): [{\"code\":7429,\"message\":\"D1 DB is overloaded. Too many resources consumed within a 10 second window.\"}]",
+          );
+        }
+        return [{ results: [{ flavor: "iso", n: 10 }] }];
+      }
+      throw new Error(`unexpected path: ${path}`);
+    });
+    const r = await arm(
+      { requireArming: true, fetchApi: api, retryDelaysMs: [0, 0], ...writeOpts },
+      env,
+    );
+    expect(r.armed).toBe(true);
+    expect(bursts).toBe(2);
+    expect(deployed).toEqual(["wrangler.flip.jsonc"]);
+  });
+
+  it("propagates non-burst query errors immediately", async () => {
+    const { api, settings } = fakeApi(settingsWith(LIVE.uuid, "arming"));
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    api.mockImplementation(async (path: string) => {
+      if (path === "/accounts/acct/d1/database") return [LIVE, SHADOW];
+      if (path.endsWith("/settings")) return settings.current;
+      if (path.includes("/query")) {
+        throw new Error("CF API request failed (400): [{\"message\":\"bad sql\"}]");
+      }
+      throw new Error(`unexpected path: ${path}`);
+    });
+    await expect(arm({ requireArming: true, fetchApi: api, ...writeOpts }, env)).rejects.toThrow(
+      /bad sql/,
+    );
+    expect(deployed).toHaveLength(0);
+  });
+
   it("refuses a catastrophically partial shadow, without a deploy", async () => {
     const { api, settings } = fakeApi(settingsWith(LIVE.uuid, "arming"));
     const { writeOpts, deployed } = fakeDeploy(settings);

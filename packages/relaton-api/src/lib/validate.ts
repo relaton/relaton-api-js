@@ -15,13 +15,14 @@
 // behalf (all editions come back as `alternatives`); an undated
 // reference with no held editions is an error. The resolve endpoint
 // stays discovery-only — this applies to the validator.
-// Identifier work goes through the pubid path (parse, deriveKeys) and the
+// Identifier work goes through the pubid path (parse, lane keys) and the
 // resolve lanes — there is no identifier regex here. The only text
 // handling is the line split and the list-marker strip of a bibliography.
 import { getDocumentBySlug, type ResolveTier } from "./resolve";
 import { parseId } from "../pubid/engine";
 import { getDocument, getDocumentByDocid, getDocumentByLookupKey, type StorageV2Doc } from "./storage2";
-import { deriveKeys, normalizeCode, normKey } from "../pubid/keys.ts";
+import { normalizeCode, normKey } from "../pubid/keys.ts";
+import { lanesFromParse, placeholders } from "../pubid/lanes.ts";
 import { renderCitation, type CiteStyle } from "./cite";
 
 /** References per request. Each costs about 5–8 D1 queries (identity lanes
@@ -169,9 +170,13 @@ async function validateOne(
   // with no held edition fails — nothing to validate against.
   let undatedAlternatives: string[] = [];
   if (checks.dated === false) {
+    const undatedKeys = lanesFromParse(reference, parse).undated;
     const { results } = await db
-      .prepare(`SELECT key FROM documents_search WHERE undated_norm = ? ORDER BY ${KEY_YEAR} DESC LIMIT ?`)
-      .bind(deriveKeys(reference).undated, MAX_ALTERNATIVES)
+      .prepare(
+        `SELECT key FROM documents_search WHERE undated_norm IN (${placeholders(undatedKeys)})
+         ORDER BY ${KEY_YEAR} DESC LIMIT ?${undatedKeys.length + 1}`,
+      )
+      .bind(...undatedKeys, MAX_ALTERNATIVES)
       .all<{ key: string }>();
     undatedAlternatives = (results ?? []).map((r) => r.key);
     checks.resolved.alternatives = undatedAlternatives;

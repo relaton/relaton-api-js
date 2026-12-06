@@ -4,6 +4,7 @@
 // collection/entry/home reads the cloud store needs.
 import { canonicalize, yearOf } from "../pubid/index.ts";
 import { lastPublisherKey, normKey, undatedKey } from "../pubid/keys.ts";
+import { lanesFor, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import { fuseLanes, RANK_CONTRACT, type RankedLanes } from "./rank";
 import { identifierCandidates } from "./resolve";
 
@@ -451,7 +452,59 @@ export async function findDocument(
     if (row) return row;
   }
 
-  return null;
+  return matchByLanes(db, await lanesFor(opts.code), opts, refYear);
+}
+
+async function matchByLanes(
+  db: D1Database,
+  lanes: LaneProbe,
+  opts: LookupOptionsV2,
+  refYear: number | null,
+): Promise<SearchRowV2 | null> {
+  if (lanes.dated.length) {
+    const r = await db
+      .prepare(
+        `SELECT * FROM documents_search WHERE norm IN (${placeholders(lanes.dated)})
+         ORDER BY year DESC, key ASC LIMIT 1`,
+      )
+      .bind(...lanes.dated)
+      .first<SearchRowV2>();
+    if (r) return r;
+  }
+  if (opts.allParts && lanes.allParts.length) {
+    const r = await db
+      .prepare(
+        `SELECT * FROM documents_search WHERE allparts_norm IN (${placeholders(lanes.allParts)})
+         ORDER BY year DESC, key ASC LIMIT 1`,
+      )
+      .bind(...lanes.allParts)
+      .first<SearchRowV2>();
+    if (r) return r;
+  }
+  if (!lanes.undated.length) return null;
+
+  const year = refYear ?? opts.year ?? null;
+  const undated = placeholders(lanes.undated);
+  if (year) {
+    const dated = placeholders(lanes.dated, lanes.undated.length + 2);
+    const r = await db
+      .prepare(
+        `SELECT * FROM documents_search AS s WHERE s.undated_norm IN (${undated})
+         AND (s.year = ?${lanes.undated.length + 1}${lanes.dated.length ? ` OR s.norm IN (${dated})` : ""})
+         ORDER BY s.year DESC, s.key ASC LIMIT 1`,
+      )
+      .bind(...lanes.undated, year, ...lanes.dated)
+      .first<SearchRowV2>();
+    if (r) return r;
+  }
+
+  return db
+    .prepare(
+      `SELECT * FROM documents_search AS s WHERE s.undated_norm IN (${undated})
+       ORDER BY s.year DESC, s.key ASC LIMIT 1`,
+    )
+    .bind(...lanes.undated)
+    .first<SearchRowV2>();
 }
 
 async function matchByNorm(

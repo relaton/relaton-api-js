@@ -1,48 +1,45 @@
-// The @pubid/pubid grammar engines the worker can run at request time
-// (relaton-api-js#176). Every flavor here parses on the pure-TS parslet
-// engine (dist/grammar/engine.js) - no filesystem access - so each deep
-// import bundles into the worker. Deep imports only: the package root and
-// the flavor barrel drag node:fs (the corpus loader, the parg runtime).
-//
-// nist and ieee run the PARG wasm engine through pubid's worker entries
-// (0.1.70): the wasm compiles at deploy (CompiledWasm rule over the
-// vendored parsanol build, MIT, Ribose) and initializes lazily on the
-// first parse of those flavors; oiml's worker engine is pure TS.
+// Deep imports only: the package root and the flavor barrels drag node:fs
+// (the corpus loader, the node parg runtime).
 //
 // This module never parses an identifier itself: it only routes the
 // input to the flavor grammars and reads the model the grammar returns.
 import { amcaGrammarImplementation } from "@pubid/pubid/dist/flavors/amca/index.js";
-import { apiGrammarImplementation } from "@pubid/pubid/dist/flavors/api/index.js";
-import { ashraeGrammarImplementation } from "@pubid/pubid/dist/flavors/ashrae/index.js";
-import { asmeGrammarImplementation } from "@pubid/pubid/dist/flavors/asme/index.js";
-import { astmGrammarImplementation } from "@pubid/pubid/dist/flavors/astm/index.js";
-import { bipmGrammarImplementation } from "@pubid/pubid/dist/flavors/bipm/index.js";
-import { cieGrammarImplementation } from "@pubid/pubid/dist/flavors/cie/index.js";
-import { eascGrammarImplementation } from "@pubid/pubid/dist/flavors/easc/index.js";
-import { ecmaGrammarImplementation } from "@pubid/pubid/dist/flavors/ecma/index.js";
-import { gbGrammarImplementation } from "@pubid/pubid/dist/flavors/gb/index.js";
-import { ialaGrammarImplementation } from "@pubid/pubid/dist/flavors/iala/index.js";
-import { ianaGrammarImplementation } from "@pubid/pubid/dist/flavors/iana/index.js";
-import { idfGrammarImplementation } from "@pubid/pubid/dist/flavors/idf/index.js";
-import { iecGrammarImplementation } from "@pubid/pubid/dist/flavors/iec/index.js";
-import { ietfGrammarImplementation } from "@pubid/pubid/dist/flavors/ietf/index.js";
-import { ihoGrammarImplementation } from "@pubid/pubid/dist/flavors/iho/index.js";
 import { isbnGrammarImplementation } from "@pubid/pubid/dist/flavors/isbn/index.js";
-import { isoGrammarImplementation } from "@pubid/pubid/dist/flavors/iso/index.js";
-import { ituGrammarImplementation } from "@pubid/pubid/dist/flavors/itu/index.js";
-import { jcgmGrammarImplementation } from "@pubid/pubid/dist/flavors/jcgm/index.js";
-import { jisGrammarImplementation } from "@pubid/pubid/dist/flavors/jis/index.js";
-import { oasisGrammarImplementation } from "@pubid/pubid/dist/flavors/oasis/index.js";
-import { ogcGrammarImplementation } from "@pubid/pubid/dist/flavors/ogc/index.js";
-import { omgGrammarImplementation } from "@pubid/pubid/dist/flavors/omg/index.js";
-import { plateauGrammarImplementation } from "@pubid/pubid/dist/flavors/plateau/index.js";
-import { tgppGrammarImplementation } from "@pubid/pubid/dist/flavors/tgpp/index.js";
 import { unGrammarImplementation } from "@pubid/pubid/dist/flavors/un/index.js";
-import { w3cGrammarImplementation } from "@pubid/pubid/dist/flavors/w3c/index.js";
-import { xsfGrammarImplementation } from "@pubid/pubid/dist/flavors/xsf/index.js";
+import { bipmWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/bipm/worker.js";
+import { iecWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/iec/worker.js";
+import { isoWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/iso/worker.js";
+import { ituWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/itu/worker.js";
+import { jisWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/jis/worker.js";
+import { oimlWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/oiml/worker.js";
+import { bsiWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/bsi/worker.js";
+import { gostWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/gost/worker.js";
+import { csaWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/csa/worker.js";
+import { evsWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/evs/worker.js";
+import { cenCenelecWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/cen_cenelec/worker.js";
+import { ietfWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/ietf/worker.js";
+import { jcgmWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/jcgm/worker.js";
+import { ogcWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/ogc/worker.js";
+import { w3cWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/w3c/worker.js";
+import { oasisWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/oasis/worker.js";
+import { tgppWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/tgpp/worker.js";
+import { ecmaWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/ecma/worker.js";
+import { ianaWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/iana/worker.js";
+import { cieWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/cie/worker.js";
+import { gbWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/gb/worker.js";
+import { eascWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/easc/worker.js";
+import { ialaWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/iala/worker.js";
+import { ihoWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/iho/worker.js";
+import { plateauWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/plateau/worker.js";
+import { xsfWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/xsf/worker.js";
+import { apiWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/api/worker.js";
+import { ashraeWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/ashrae/worker.js";
+import { asmeWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/asme/worker.js";
+import { astmWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/astm/worker.js";
+import { idfWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/idf/worker.js";
+import { omgWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/omg/worker.js";
 import { nistWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/nist/worker.js";
 import { ieeeWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/ieee/worker.js";
-import { oimlWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/oiml/worker.js";
 import { initWorkerEngine } from "@pubid/pubid/dist/parg/worker.js";
 import { wrappedDocument } from "@pubid/pubid/dist/model/identifier.js";
 import { normKey } from "./keys.ts";
@@ -68,34 +65,52 @@ interface GrammarImpl {
 // order (the node-side walk that fills the component columns), so the
 // worker and the backfill attribute an id to the same grammar.
 const FACTORIES: [string, () => unknown][] = [
-  ["iso", isoGrammarImplementation], ["iec", iecGrammarImplementation],
-  ["ietf", ietfGrammarImplementation], ["itu", ituGrammarImplementation],
-  ["bipm", bipmGrammarImplementation],
-  ["jcgm", jcgmGrammarImplementation], ["jis", jisGrammarImplementation],
-  ["ogc", ogcGrammarImplementation],
-  ["w3c", w3cGrammarImplementation], ["oasis", oasisGrammarImplementation],
-  ["tgpp", tgppGrammarImplementation], ["ecma", ecmaGrammarImplementation],
-  ["iana", ianaGrammarImplementation], ["cie", cieGrammarImplementation], ["gb", gbGrammarImplementation],
-  ["easc", eascGrammarImplementation], ["iala", ialaGrammarImplementation],
-  ["iho", ihoGrammarImplementation], ["plateau", plateauGrammarImplementation],
-  ["un", unGrammarImplementation], ["xsf", xsfGrammarImplementation],
-  ["amca", amcaGrammarImplementation],
-  ["api", apiGrammarImplementation],
-  ["ashrae", ashraeGrammarImplementation], ["asme", asmeGrammarImplementation],
-  ["astm", astmGrammarImplementation],
-  ["idf", idfGrammarImplementation], ["isbn", isbnGrammarImplementation],
-  ["omg", omgGrammarImplementation],
-  ["oiml", () => oimlWorkerGrammarImplementation()],
+  ["iso", isoWorkerGrammarImplementation], ["iec", iecWorkerGrammarImplementation],
+  ["bsi", () => bsiWorkerGrammarImplementation()],
+  ["bipm", bipmWorkerGrammarImplementation], ["jis", jisWorkerGrammarImplementation],
+  ["gost", () => gostWorkerGrammarImplementation()],
+  ["un", unGrammarImplementation], ["amca", amcaGrammarImplementation],
+  ["csa", () => csaWorkerGrammarImplementation()], ["evs", () => evsWorkerGrammarImplementation()],
+  ["isbn", isbnGrammarImplementation],
+  ["cen_cenelec", () => cenCenelecWorkerGrammarImplementation()],
+  ["oiml", oimlWorkerGrammarImplementation],
 ];
 
+type WasmWorkerFactory = (wasm: never) => Promise<unknown>;
+
 // The parg-backed flavors: their engines come from the wasm runtime, so
-// `engineFor` awaits the shared lazy init before the first parse. oiml's
-// worker engine is pure TS and rides the sync factories above.
+// `engineFor` awaits the shared lazy init before the first parse.
 const PARG_FACTORIES: [string, () => Promise<unknown>][] = [
-  ["nist", () => nistWorkerGrammarImplementation(parsanolWasm as unknown as never)],
+  ...([
+  ["ietf", ietfWorkerGrammarImplementation],
+  ["itu", ituWorkerGrammarImplementation],
+  ["jcgm", jcgmWorkerGrammarImplementation],
+  ["ogc", ogcWorkerGrammarImplementation],
+  ["w3c", w3cWorkerGrammarImplementation],
+  ["oasis", oasisWorkerGrammarImplementation],
+  ["tgpp", tgppWorkerGrammarImplementation],
+  ["ecma", ecmaWorkerGrammarImplementation],
+  ["iana", ianaWorkerGrammarImplementation],
+  ["cie", cieWorkerGrammarImplementation],
+  ["gb", gbWorkerGrammarImplementation],
+  ["easc", eascWorkerGrammarImplementation],
+  ["iala", ialaWorkerGrammarImplementation],
+  ["iho", ihoWorkerGrammarImplementation],
+  ["plateau", plateauWorkerGrammarImplementation],
+  ["xsf", xsfWorkerGrammarImplementation],
+  ["api", apiWorkerGrammarImplementation],
+  ["ashrae", ashraeWorkerGrammarImplementation],
+  ["asme", asmeWorkerGrammarImplementation],
+  ["astm", astmWorkerGrammarImplementation],
+  ["idf", idfWorkerGrammarImplementation],
+  ["omg", omgWorkerGrammarImplementation],
+  ["nist", nistWorkerGrammarImplementation],
+  ] as [string, WasmWorkerFactory][]).map(([flavor, make]): [string, () => Promise<unknown>] =>
+    [flavor, () => make(parsanolWasm as unknown as never)]),
   ["ieee", () => ieeeWorkerGrammarImplementation({ wasm: parsanolWasm as unknown as never })],
 ];
 
+const readyPargEngines = new Map<string, GrammarImpl>();
 let pargEngines: Map<string, Promise<unknown>> | null = null;
 function pargEngineFor(flavor: string): Promise<unknown> | null {
   if (!PARG_FACTORIES.some(([f]) => f === flavor)) return null;
@@ -103,10 +118,13 @@ function pargEngineFor(flavor: string): Promise<unknown> | null {
   let p = pargEngines.get(flavor);
   if (!p) {
     // One shared wasm init; the worker entries memoize per isolate after it.
-    p = initWorkerEngine(parsanolWasm as unknown as never).then(() => {
+    p = initWorkerEngine(parsanolWasm as unknown as never).then(async () => {
       const make = PARG_FACTORIES.find(([f]) => f === flavor)![1];
-      return make();
+      const impl = (await make()) as GrammarImpl | undefined;
+      if (impl) readyPargEngines.set(flavor, impl);
+      return impl;
     });
+    p.catch(() => pargEngines?.delete(flavor));
     pargEngines.set(flavor, p);
   }
   return p;
@@ -171,13 +189,10 @@ function leadingToken(key: string): string {
 //   pass 1: the render normalizes back to the input;
 //   pass 2: the render starts with the input's publisher spelling
 //           (e.g. a `/Amd.1` input whose render is `/Amd 1`).
-// The sync slice for hot paths (page summaries): the pure-TS grammar map
-// only. Flavors without a sync engine answer no-grammar here — their
-// canonical keys come from ingest, not request-time parsing.
 export function parseIdSync(input: string, flavor?: string | null): ParseResult {
   const all = engines();
   if (flavor) {
-    const impl = all.get(flavor);
+    const impl = all.get(flavor) ?? readyPargEngines.get(flavor);
     const id = impl ? tryParse(impl, input) : null;
     return id ? { ok: true, flavor, id } : { ok: false, reason: "no_grammar" };
   }
@@ -205,7 +220,7 @@ export async function parseId(input: string, flavor?: string | null): Promise<Pa
   const all = engines();
   if (flavor) {
     const parg = pargEngineFor(flavor);
-    const impl = (parg ? ((await parg) as GrammarImpl | undefined) : all.get(flavor));
+    const impl = (parg ? ((await parg.catch(() => undefined)) as GrammarImpl | undefined) : all.get(flavor));
     const id = impl ? tryParse(impl, input) : null;
     return id ? { ok: true, flavor, id } : { ok: false, reason: "no_grammar" };
   }
@@ -231,7 +246,7 @@ export async function parseId(input: string, flavor?: string | null): Promise<Pa
     if (r) return r;
   }
   for (const [f] of PARG_FACTORIES) {
-    const impl = (await pargEngineFor(f)) as GrammarImpl | undefined;
+    const impl = (await pargEngineFor(f)?.catch(() => undefined)) as GrammarImpl | undefined;
     if (!impl) continue;
     const r = accepted(f, impl);
     if (r) return r;

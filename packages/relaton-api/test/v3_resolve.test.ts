@@ -6,6 +6,7 @@ import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import { splitSqlStatements } from "./split-sql";
+import { insertLaneRow } from "./lane-rows";
 import { parseId } from "../src/pubid/engine";
 import { recordGrammarMiss } from "../src/lib/obs";
 import type { Env } from "../src/env";
@@ -121,6 +122,26 @@ describe("parseId (worker-side @pubid/pubid grammars)", { timeout: 120_000 }, ()
     }
   });
 
+  it("parses the national adoptions through the sync worker entries", async () => {
+    const adoptions = [
+      ["GOST R ISO 9001-2015", "gost"],
+      ["EVS-EN ISO 9001:2015", "evs"],
+      ["BS EN ISO 9001:2015", "bsi"],
+      ["CSA Z299.1-85", "csa"],
+    ] as const;
+    for (const [q, flavor] of adoptions) {
+      const r = await parseId(q);
+      expect(r.ok, q).toBe(true);
+      if (r.ok) expect(r.flavor, q).toBe(flavor);
+    }
+  });
+
+  it("parses a CEN adoption with the cen_cenelec hint", async () => {
+    const r = await parseId("EN ISO 9001:2015", "cen_cenelec");
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.flavor).toBe("cen_cenelec");
+  });
+
   it("reports a failed parse without throwing", async () => {
     expect(await parseId("zzz nonsense")).toMatchObject({ ok: false, reason: "no_grammar" });
   });
@@ -162,6 +183,17 @@ describe("recordGrammarMiss", () => {
 });
 
 describe("GET /v3/resolve", { timeout: 60_000 }, () => {
+  it("finds an edition stored under the legacy undated key (#188 dual read)", async () => {
+    await insertLaneRow(env.DB, {
+      key: "JIS B 0001:2019/AMENDMENT 1:2021", flavor: "jis", year: 2021,
+      norm: "JISB0001:2019/AMENDMENT1:2021", undated: "JISB0001/AMENDMENT1", allParts: "JISB0001/AMENDMENT1",
+    });
+    const { body } = await resolve("q=JIS%20B%200001%2FAMENDMENT%201");
+    expect(body.parse_ok).toBe(true);
+    const hit = body.candidates.find((c) => c.key === "JIS B 0001:2019/AMENDMENT 1:2021");
+    expect(hit?.match).toBe("undated");
+  });
+
   it("resolves a dated id: parse + exact candidate first", async () => {
     const { status, body } = await resolve("q=ISO%209001%3A2015");
     expect(status).toBe(200);
@@ -268,21 +300,15 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
 
   it("resolves an adoption (BS EN ISO) to its own record", async () => {
     const { body } = await resolve("q=BS%20EN%20ISO%209001%3A2015");
-    // The bsi grammar rides the shared central builder, which is
-    // node-bound in @pubid/pubid 0.1.70 (worker entries: pubid/pubid-ts
-    // — bsi/cen_cenelec/csa/gost/evs track there), so the parse is
-    // unavailable; the identity lanes still name the record.
-    expect(body.parse_ok).toBe(false);
+    expect(body.parse_ok).toBe(true);
     expect(body.candidates[0]).toMatchObject({ key: "BS EN ISO 9001:2015", match: "exact" });
   });
 
-  it("parses a lowercase spelling and keeps the lookup lane's candidate (#187)", async () => {
+  it("parses a lowercase spelling and confirms the row with the loaded nist engine (#187, #188)", async () => {
     const { body } = await resolve("q=nist%20sp%20800-53r5");
-    // The nist grammar renders the lowercase spelling back normalized, so
-    // the parse now succeeds; the candidate tier is unchanged.
     expect(body.parse_ok).toBe(true);
     expect(body.canonical).toBe("NIST SP 800-53r5");
-    expect(body.candidates[0]).toMatchObject({ key: "NIST SP 800-53r5", match: "lookup", score: 0.95 });
+    expect(body.candidates[0]).toMatchObject({ key: "NIST SP 800-53r5", match: "exact", score: 1 });
   });
 
   it("keeps the substring lane above the trigram lane on a fragment query", async () => {

@@ -19,6 +19,7 @@
 // record.
 import { exactMatch, subsetMatch } from "@pubid/pubid/dist/model/subset-match.js";
 import { normKey } from "../pubid/keys.ts";
+import { lanesFromParse, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import {
   componentsOf,
   parseId,
@@ -163,19 +164,24 @@ async function rowsByKey(db: D1Database, keys: string[]): Promise<Map<string, Ro
 
 // --- engine lanes -----------------------------------------------------------
 
-// The prefilter lanes, likeliest first, each on an index:
-//   1. norm = the input's render                     (idx_ds_norm)
-//   2. undated_norm = its undated render             (idx_ds_undated)
-//   3. supplements / editions: a norm range right
-//      after the render - `<dated>/…` or `<undated>:…` (idx_ds_norm)
-//   4. the engine-fed components of the base document (idx_ds_pubnum)
-async function prefilter(db: D1Database, ref: PubidId, refDated: boolean, max: number): Promise<Row[]> {
+async function prefilter(
+  db: D1Database,
+  ref: PubidId,
+  refDated: boolean,
+  max: number,
+  probe: LaneProbe,
+): Promise<Row[]> {
   const dated = safe(() => normKey(ref.toHuman())) ?? "";
   const undatedRender = safe(() => undatedHuman(ref));
   const undated = undatedRender ? normKey(undatedRender) : "";
+  const datedKeys = [...new Set([dated, ...probe.dated].filter(Boolean))];
+  const probeUndatedKeys = probe.undated.filter((key) => key !== undated);
   const root = safe(() => componentsOf(rootDocument(ref)));
   const stmts: D1PreparedStatement[] = [];
-  if (dated) stmts.push(db.prepare(`SELECT ${COLS} FROM documents_search WHERE norm = ? ${ORDER}`).bind(dated));
+  if (datedKeys.length) {
+    stmts.push(db.prepare(`SELECT ${COLS} FROM documents_search WHERE norm IN (${placeholders(datedKeys)}) ${ORDER}`)
+      .bind(...datedKeys));
+  }
   if (undated) stmts.push(db.prepare(`SELECT ${COLS} FROM documents_search WHERE undated_norm = ? ${ORDER}`).bind(undated));
   // "/" + 1 = "0", ":" + 1 = ";": the half-open range is exactly the keys
   // that continue the render with that separator.
@@ -187,6 +193,11 @@ async function prefilter(db: D1Database, ref: PubidId, refDated: boolean, max: n
   if (root?.publisher && root.number) {
     stmts.push(db.prepare(`SELECT ${COLS} FROM documents_search WHERE publisher = ? AND number = ? ${ORDER}`)
       .bind(root.publisher, root.number));
+  }
+  if (probeUndatedKeys.length) {
+    stmts.push(db.prepare(
+      `SELECT ${COLS} FROM documents_search WHERE undated_norm IN (${placeholders(probeUndatedKeys)}) ${ORDER}`,
+    ).bind(...probeUndatedKeys));
   }
   if (!stmts.length) return [];
   const lanes = await db.batch<Row>(stmts);
@@ -304,7 +315,7 @@ export async function resolveId(
     (async () => {
       if (!parsed.ok || !view) return [];
       const refDated = view.hash.year != null;
-      const rows = await prefilter(db, parsed.id, refDated, confirmMax(opts.limit));
+      const rows = await prefilter(db, parsed.id, refDated, confirmMax(opts.limit), lanesFromParse(input, parsed));
       return confirm(parsed.id, refDated, parsed.flavor, rows);
     })(),
   ]);

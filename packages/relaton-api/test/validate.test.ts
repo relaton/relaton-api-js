@@ -7,6 +7,7 @@ import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import relTargetSql from "../migrations/0014_relations_target_index.sql?raw";
 import { splitSqlStatements } from "./split-sql";
+import { insertLaneRow } from "./lane-rows";
 import { MAX_REFERENCES, referenceId, splitReferences } from "../src/lib/validate";
 
 // Citation validation (epic #175, issue #182). The seed holds two ISO 9001
@@ -159,6 +160,15 @@ describe("POST /v3/validate", () => {
   // Undated references are legitimate citation practice: they mean the
   // current edition, so the validator checks the newest held edition and
   // stays ok unless that edition itself has a problem.
+  it("lists the editions stored under the pubid undated key (#188)", async () => {
+    await insertLaneRow(env.DB, {
+      key: "JIS B 0001:2019/AMD 1:2021", flavor: "jis", year: 2021,
+      norm: "JISB0001:2019/AMD1:2021", undated: "JISB0001/AMD1", allParts: "JISB0001/AMD1",
+    });
+    const r = await one("JIS B 0001/AMENDMENT 1");
+    expect(r.checks.resolved.alternatives).toEqual(["JIS B 0001:2019/AMD 1:2021"]);
+  });
+
   it("validates the current edition for an undated reference", async () => {
     const r = await one("ISO 9001");
     expect(r.verdict).toBe("ok");

@@ -5,6 +5,8 @@ import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import { splitSqlStatements } from "./split-sql";
+import { deleteLaneRow, insertLaneRow } from "./lane-rows";
+import { findDocument } from "../src/lib/search2";
 
 // Storage unification (TODO.api/03 remaining): the search, collections,
 // and MCP surfaces served from documents_search — the v2 projection the
@@ -101,6 +103,41 @@ describe("search over documents_search", () => {
     const html = await res.text();
     expect(html).toContain("entries/iso-19115-1");
     expect(html).not.toContain("entries/iso-19115-2");
+  });
+});
+
+describe("findDocument over the pubid lane keys (#188)", { timeout: 60_000 }, () => {
+  it("finds an all-parts sibling through the pubid all_parts key", async () => {
+    await insertLaneRow(env.DB, {
+      key: "IEC 60601-1-8:2006", flavor: "iec", year: 2006,
+      norm: "IEC60601-1-8:2006", undated: "IEC60601-1-8", allParts: "IEC60601",
+    });
+    try {
+      const row = await findDocument(env.DB, { code: "IEC 60601-1-10", allParts: true });
+      expect(row?.key).toBe("IEC 60601-1-8:2006");
+    } finally {
+      await deleteLaneRow(env.DB, "IEC 60601-1-8:2006");
+    }
+  });
+});
+
+describe("findDocument keeps the legacy answer first (#188 review)", { timeout: 60_000 }, () => {
+  it("returns the exact document, not a sibling that shares an over-stripped undated key", async () => {
+    await insertLaneRow(env.DB, {
+      key: "ISO 19105:2022", flavor: "iso", year: 2022,
+      norm: "ISO19105:2022", undated: "ISO5", allParts: "ISO5",
+    });
+    try {
+      const row = await findDocument(env.DB, { code: "ISO 19115" });
+      expect(row?.key).toBe("ISO 19115");
+    } finally {
+      await deleteLaneRow(env.DB, "ISO 19105:2022");
+    }
+  });
+
+  it("keeps the asked part for an all-parts lookup of a part", async () => {
+    const row = await findDocument(env.DB, { code: "ISO 19115-1", allParts: true });
+    expect(row?.key).toBe("ISO 19115-1");
   });
 });
 

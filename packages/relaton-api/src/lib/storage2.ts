@@ -6,7 +6,7 @@
 // Deep paths: extension-free at the module level keeps plain node (CLI,
 // harness) able to load the derivation, while the worker bundle resolves
 // the same files.
-import { deriveKeys } from "../pubid/keys.ts";
+import { deriveLegacyKeys } from "../pubid/keys.ts";
 
 export interface StorageV2Doc {
   key: string;
@@ -343,7 +343,7 @@ export function deriveSearchRow(key: string, flavor: string, file: string, data:
   const ids = projectIdentifiers(data);
   const primary = ids.find((i) => i.isPrimary === 1) ?? ids[0];
   const docid = primary?.raw ?? null;
-  const keys = deriveKeys(docid ?? key);
+  const keys = deriveLegacyKeys(docid ?? key);
   const dates = projectDates(data);
   const published = dates.find((d) => d.type === "published" && d.onDate) ?? dates.find((d) => d.onDate);
   const year = published?.onDate?.match(/^(\d{4})/)?.[1];

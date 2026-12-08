@@ -127,6 +127,19 @@ function deleteByDocuments(table: string, keys: string[]): SqlStatement[] {
   return out;
 }
 
+const DATES_COLUMNS = ["document", "type", "on_date"];
+
+function datesTuples(rows: Pick<IngestRow, "key" | "data">[]): unknown[][] {
+  return rows.flatMap((r) => projectDates(r.data).map((d) => [r.key, d.type, d.onDate]));
+}
+
+export function buildDatesStatements(rows: Pick<IngestRow, "key" | "data">[]): SqlStatement[] {
+  return [
+    ...deleteByDocuments("dates", rows.map((r) => r.key)),
+    ...multiRowInsert("dates", DATES_COLUMNS, datesTuples(rows)),
+  ];
+}
+
 function decrementLosingFlavorCounts(flavor: string, keys: string[]): SqlStatement[] {
   const out: SqlStatement[] = [];
   const groupSize = BIND_CAP - 1;
@@ -196,8 +209,7 @@ export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string
       chunk.rows.flatMap((r) => projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
     ["identifiers", ["document", "raw", "type", "is_primary"],
       chunk.rows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
-    ["dates", ["document", "type", "on_date"],
-      chunk.rows.flatMap((r) => projectDates(r.data).map((d) => [r.key, d.type, d.onDate]))],
+    ["dates", DATES_COLUMNS, datesTuples(chunk.rows)],
     ["contributors", ["document", "role", "name", "org_abbrev"],
       chunk.rows.flatMap((r) => projectContributors(r.data).map((p) => [r.key, p.role, p.name, p.orgAbbrev]))],
     ["relations", ["document", "type", "target"],

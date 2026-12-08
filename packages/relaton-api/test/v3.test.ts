@@ -13,7 +13,7 @@ const DOC = (key: string, year: string, title: string) => ({
   doctype: "standard",
   docidentifier: [{ content: key, type: "ISO", primary: true }],
   title: [{ content: title, type: "main", language: ["en"] }],
-  date: [{ type: "published", on: `${year}-01-01` }],
+  date: [{ type: "published", at: `${year}-01-01` }],
 });
 
 const XML = (key: string) =>
@@ -386,7 +386,7 @@ describe("GET /v3/documents/{key}/graph resolves relation targets through doc_ke
     doctype: "rfc",
     docidentifier: [{ content: key, type: "IETF", primary: true }],
     title: [{ content: `${key} title`, type: "main", language: ["en"] }],
-    date: [{ type: "published", on: "2018-08-01" }],
+    date: [{ type: "published", at: "2018-08-01" }],
     relation: relation.map((r) => ({ type: r.type, bibitem: { docidentifier: [{ content: r.target, type: "IETF" }] } })),
   });
 
@@ -502,5 +502,12 @@ describe("GET /v3/documents (fuzzy lane) and /v3/documents/facets", () => {
     expect(res.status).toBe(200);
     const body = await res.json() as any;
     expect(body.facets.flavor.every((f: any) => f.value === "iso")).toBe(true);
+  });
+
+  it("filters documents by the published year", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents?flavor=iso&year=2014");
+    expect(res.status).toBe(200);
+    const body = await res.json() as any;
+    expect(body.items.map((i: any) => i.key)).toContain("ISO 19115-1:2014");
   });
 });

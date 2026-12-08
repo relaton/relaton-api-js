@@ -225,4 +225,54 @@ describe("POST /admin/ingest-v2/:flavor", () => {
       { role: "publisher", name: "Internet Assigned Numbers Authority", org_abbrev: "IANA" },
     ]);
   });
+
+  it("projects the published year from the `at` date field", async () => {
+    const res = await postChunk([{
+      key: "ISO 9001:2015",
+      file: "data/iso-9001-2015.yaml",
+      data: { ...DOC, docidentifier: [{ content: "ISO 9001:2015", type: "ISO", primary: true }], date: [{ type: "published", at: "2015-09-22" }] },
+      keys: ["ISO9001:2015"],
+    }]);
+    expect(res.status).toBe(200);
+
+    expect((await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = 'ISO 9001:2015'").all()).results)
+      .toEqual([{ type: "published", on_date: "2015-09-22" }]);
+    expect(await env.DB.prepare("SELECT year FROM documents_search WHERE key = 'ISO 9001:2015'").first("year"))
+      .toBe(2015);
+  });
+});
+
+describe("POST /admin/build-search", () => {
+  it("repairs the year and the dates projection from the stored JSON", async () => {
+    await env.DB.prepare("UPDATE documents_search SET year = NULL WHERE key = 'ISO 9001:2015'").run();
+    await env.DB.prepare("DELETE FROM dates WHERE document = 'ISO 9001:2015'").run();
+
+    const res = await SELF.fetch("http://localhost/admin/build-search?limit=500", auth({ method: "POST" }));
+    expect(res.status).toBe(200);
+
+    expect(await env.DB.prepare("SELECT year FROM documents_search WHERE key = 'ISO 9001:2015'").first("year"))
+      .toBe(2015);
+    expect((await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = 'ISO 9001:2015'").all()).results)
+      .toEqual([{ type: "published", on_date: "2015-09-22" }]);
+  });
+
+  it("does not duplicate dates rows on a second run", async () => {
+    const res = await SELF.fetch("http://localhost/admin/build-search?limit=500", auth({ method: "POST" }));
+    expect(res.status).toBe(200);
+
+    expect((await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = 'ISO 9001:2015'").all()).results)
+      .toEqual([{ type: "published", on_date: "2015-09-22" }]);
+  });
+
+  it("keeps the projections of a row whose stored JSON does not parse", async () => {
+    await env.DB.prepare("UPDATE documents_v2 SET data = 'not json' WHERE key = 'ISO 9001:2015'").run();
+
+    const res = await SELF.fetch("http://localhost/admin/build-search?limit=500", auth({ method: "POST" }));
+    expect(res.status).toBe(200);
+
+    expect(await env.DB.prepare("SELECT year FROM documents_search WHERE key = 'ISO 9001:2015'").first("year"))
+      .toBe(2015);
+    expect((await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = 'ISO 9001:2015'").all()).results)
+      .toEqual([{ type: "published", on_date: "2015-09-22" }]);
+  });
 });

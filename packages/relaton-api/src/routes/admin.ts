@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../env";
-import { buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, type SqlStatement } from "../lib/ingest_sql";
+import { buildDatesStatements, buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, type SqlStatement } from "../lib/ingest_sql";
 import {
   deriveSearchRow,
   projectClassifications,
@@ -132,8 +132,17 @@ adminRoutes.post("/admin/ingest-v2/:flavor", async (c) => {
   return c.json({ ok: true, rows: chunk.rows.length, blobs: Object.keys(chunk.blobs).length });
 });
 
+function parseRecord(json: string): Record<string, unknown> | null {
+  try {
+    const data: unknown = JSON.parse(json);
+    return data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
 // Query-projection backfill (migration 0009): walks documents_v2 in key
-// order and rebuilds documents_search rows from the stored JSON — the
+// order and rebuilds documents_search and dates rows from the stored JSON — the
 // same derivation the ingest uses, so existing production data needs no
 // re-crawl. Paged: pass ?cursor= (last key) to continue.
 adminRoutes.post("/admin/build-search", async (c) => {
@@ -147,14 +156,10 @@ adminRoutes.post("/admin/build-search", async (c) => {
     `SELECT key, flavor, file, data FROM documents_v2 WHERE key > ?1 ORDER BY key LIMIT ?2`,
   ).bind(cursor, limit).all<{ key: string; flavor: string; file: string; data: string }>();
 
-  const rows = (results ?? []).map((r) => {
-    let data: Record<string, unknown> = {};
-    try {
-      data = JSON.parse(r.data) as Record<string, unknown>;
-    } catch {
-      // A corrupt row is skipped, not fatal to the walk.
-    }
-    return { key: r.key, flavor: r.flavor, file: r.file, data };
+  const scanned = results ?? [];
+  const rows = scanned.flatMap((r) => {
+    const data = parseRecord(r.data);
+    return data ? [{ key: r.key, flavor: r.flavor, file: r.file, data }] : [];
   });
 
   const BIND_CAP = 90;
@@ -181,19 +186,21 @@ adminRoutes.post("/admin/build-search", async (c) => {
       ).bind(...tuples.slice(i, i + perStmt).flat()),
     );
   }
+  const datesStmts = buildDatesStatements(rows).map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));
   try {
     for (let i = 0; i < stmts.length; i += 90) {
       await c.env.DB.batch(stmts.slice(i, i + 90));
     }
+    if (datesStmts.length) await c.env.DB.batch(datesStmts);
   } catch (e) {
     console.error(`build-search batch failed at cursor ${cursor}: ${String(e)}`);
     return c.text(`build-search failed: ${String(e)}`, 500);
   }
 
-  const lastKey = rows.at(-1)?.key ?? cursor;
+  const lastKey = scanned.at(-1)?.key ?? cursor;
   return c.json({
-    scanned: rows.length, lastKey,
-    nextCursor: rows.length === limit ? lastKey : null,
+    scanned: scanned.length, lastKey,
+    nextCursor: scanned.length === limit ? lastKey : null,
   });
 });
 

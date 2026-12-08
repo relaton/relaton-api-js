@@ -30,6 +30,7 @@ interface DocidentifierEntry {
 
 interface DateEntry {
   type?: string;
+  at?: string;
   on?: string;
   from?: string;
   to?: string;
@@ -123,7 +124,7 @@ export function projectDates(data: Record<string, unknown>): { type: string | nu
   return arrayify(data.date as DateEntry | DateEntry[])
     .map((d) => ({
       type: scalarText(d.type),
-      onDate: scalarText(d.on) ?? scalarText(d.from) ?? scalarText(d.to)
+      onDate: scalarText(d.at) ?? scalarText(d.on) ?? scalarText(d.from) ?? scalarText(d.to)
         ?? scalarText((d as { value?: unknown }).value),
     }));
 }

@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:engine": "node --test packages/pubid-ts/test/engine.test.mjs",
     "test:tools": "node --test tools/*.test.mjs",
+    "check:bundle": "wrangler deploy --dry-run --outdir dist-dry && node tools/check_bundle.mjs dist-dry",
     "test:contract": "node packages/relaton-api/contract/run.mjs",
     "test:latency-budget": "node --test tools/latency_budget.test.mjs",
     "typecheck": "tsc --noEmit",
@@ -33,7 +34,7 @@
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.21.3",
     "@cloudflare/workers-types": "^5.20260816.1",
-    "@pubid/pubid": "^0.1.78",
+    "@pubid/pubid": "^0.1.80",
     "@types/js-yaml": "^4.0.9",
     "typescript": "^7.0.2",
     "vitest": "^4.1.10",

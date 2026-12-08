@@ -4,9 +4,6 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-07-01",
   "rules": [{ "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false }],
-  "build": {
-    "command": "node tools/unsafe_legal_comments.mjs node_modules/@pubid/pubid/dist"
-  },
   "workers_dev": true,
   "vars": {
     "API_VERSION": "3.0.0",

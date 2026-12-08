@@ -31,8 +31,11 @@ jobs:
       # parsanol runtime needs a real filesystem at import time).
       - run: npm run test:engine
       - run: npm run test:tools
-      - name: Dry-run the worker bundle
-        run: npx wrangler deploy --dry-run --outdir dist-dry
+      # The dry-run builds the bundle but does not parse it. check_bundle
+      # runs node --check on the output, so a bundle that Cloudflare would
+      # reject (relaton-api-js deploy run 47595994109) fails here.
+      - name: Dry-run and parse the worker bundle
+        run: npm run check:bundle
 
   deploy:
     if: github.event_name != 'pull_request'
@@ -46,6 +49,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Dry-run and parse the worker bundle
+        run: npm run check:bundle
       - name: Apply D1 migrations
         run: npx wrangler d1 migrations apply api-relaton-org --remote
         env:

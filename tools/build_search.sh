@@ -13,7 +13,7 @@ total=0
 while :; do
   url="$BASE_URL/admin/build-search?limit=$LIMIT"
   [ -n "$cursor" ] && url="$url&cursor=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$cursor")"
-  resp=$(curl -s -X POST "$url" -H "Authorization: Bearer $ADMIN_TOKEN")
+  resp=$(curl -sS --fail-with-body -X POST "$url" -H "Authorization: Bearer $ADMIN_TOKEN")
   next=$(python3 -c "import json,sys; print(json.load(sys.stdin).get('nextCursor') or '')" <<<"$resp" 2>/dev/null || true)
   scanned=$(python3 -c "import json,sys; print(json.load(sys.stdin).get('scanned', 0))" <<<"$resp" 2>/dev/null || echo 0)
   total=$((total + scanned))

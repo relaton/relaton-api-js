@@ -47,6 +47,25 @@ describe("undatedKey / allPartsKey", () => {
   });
 });
 
+describe("deriveKeys undated: a year needs a delimiter (pubid-ts lane-keys rule)", () => {
+  it.each([
+    ["ISO 19115", "ISO19115"],
+    ["ISO 19105:2022", "ISO19105"],
+    ["RFC 2045", "RFC2045"],
+    ["IEC 62019", "IEC62019"],
+    ["ISO 19115 (all parts)", "ISO19115(ALLPARTS)"],
+    ["ITU-T G.7710/Y.1705 (2001)", "ITU-TG.7710/Y.1705"],
+    ["IEEE Std 802.3-2015", "IEEESTD802.3"],
+    ["ISO 9001:2015/Amd 1:2018", "ISO9001/AMD1"],
+  ])("%s → %s", (input, undated) => {
+    expect(deriveKeys(input).undated).toBe(undated);
+  });
+
+  it("keeps a part that equals the year when a colon continues it", () => {
+    expect(deriveKeys("ISO 8000-2019:2019").undated).toBe("ISO8000-2019");
+  });
+});
+
 import corpus from "./corpus.json";
 
 interface KeyedEntry {

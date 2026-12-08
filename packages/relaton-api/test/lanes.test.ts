@@ -21,6 +21,14 @@ describe("lanesFor (#188 dual read)", { timeout: 60_000 }, () => {
     expect(lanes.dated).toContain(legacy.norm);
   });
 
+  it("probes the new undated key and the over-stripped key that stored rows carry", async () => {
+    const lanes = await lanesFor("ISO 19105:2022");
+    expect(lanes.undated).toContain("ISO19105");
+    expect(lanes.undated).toContain("ISO5");
+    expect(lanes.allParts).toContain("ISO19105");
+    expect(lanes.allParts).toContain("ISO5");
+  });
+
   it("reads the flavor hint: tgpp renders without the 3GPP prefix", async () => {
     const lanes = await lanesFor("3GPP TR 00.01U:UMTS/3.0.0", "tgpp");
     expect(lanes.dated).toContain("TR00.01U:UMTS/3.0.0");

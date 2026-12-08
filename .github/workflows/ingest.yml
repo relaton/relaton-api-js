@@ -151,6 +151,16 @@ jobs:
           # The skip is an optimization: any hiccup here (wrangler stdout
           # pollution tripping jq, a transient D1 error) must yield "no
           # skip" and let the wave run - it must never fail a flavor.
+          # A flavor with NO published index (wmo, relaton-api-js#222: the
+          # manifest 404s until the owner-gated population lands) is an
+          # expected skip, not a failure - a permanent red sweep hides the
+          # real ones.
+          code=$(curl -s -o /dev/null -w "%{http_code}" "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" || true)
+          if [ "$code" = "404" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "${FLAVOR}: no published machine index yet - skipping until it lands"
+            exit 0
+          fi
           sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty' || true)
           stored=$(npx wrangler d1 execute "$TARGET" --remote \
             --command "SELECT value FROM meta WHERE key='index_sha256:${FLAVOR}'" \
@@ -385,6 +395,16 @@ jobs:
           # The skip is an optimization: any hiccup here (wrangler stdout
           # pollution tripping jq, a transient D1 error) must yield "no
           # skip" and let the wave run - it must never fail a flavor.
+          # A flavor with NO published index (wmo, relaton-api-js#222: the
+          # manifest 404s until the owner-gated population lands) is an
+          # expected skip, not a failure - a permanent red sweep hides the
+          # real ones.
+          code=$(curl -s -o /dev/null -w "%{http_code}" "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" || true)
+          if [ "$code" = "404" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "${FLAVOR}: no published machine index yet - skipping until it lands"
+            exit 0
+          fi
           sha=$(curl -sf "https://relaton.github.io/relaton-data-${FLAVOR}/index/manifest.json" | jq -r '.sha256 // empty' || true)
           stored=$(npx wrangler d1 execute "$TARGET" --remote \
             --command "SELECT value FROM meta WHERE key='index_sha256:${FLAVOR}'" \

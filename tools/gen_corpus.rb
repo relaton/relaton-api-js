@@ -56,6 +56,25 @@ rescue StandardError
   nil
 end
 
+YEAR = /\A(?:19|20)\d{2}\z/.freeze
+DELIMITED_YEAR = %r{(?::(?:19|20)\d{2}|\((?:\d{1,2}/|R)?(?:19|20)\d{2}\))(?![0-9])(?=[^-]*$)}.freeze
+
+def parsed_years(id)
+  years = []
+  node = id
+  while node
+    year = node.respond_to?(:year) ? node.year&.to_s : nil
+    years << year if year&.match?(YEAR)
+    node = node.respond_to?(:base) ? node.base : nil
+  end
+  years
+end
+
+def undated_norm(norm, years)
+  stripped = years.reduce(norm) { |key, year| key.sub(/-#{year}(?![0-9:])/, "") }
+  stripped.gsub(DELIMITED_YEAR, "")
+end
+
 inputs = []
 REPOS.each do |flavor, repo|
   files = Dir[File.join(repo, "data", "*.yaml")].sort
@@ -103,7 +122,7 @@ corpus = inputs.filter_map do |s|
   end
   canonical = id.to_s
   norm = canonical.upcase.delete(" ")
-  undated = norm.gsub(/:?(?:19|20)\d{2}(?=[^-]*$)/, "")
+  undated = undated_norm(norm, parsed_years(id))
   raw_part = nil
   begin
     raw_part = id.part || (id.base && id.base.part)

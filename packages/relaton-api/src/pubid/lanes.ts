@@ -1,6 +1,6 @@
 import { laneKeysFrom, laneKeysOf, type LaneKeys } from "@pubid/pubid/dist/lane-keys.js";
 import { parseId, type ParseResult } from "./engine.ts";
-import { deriveKeys } from "./keys.ts";
+import { deriveKeys, deriveLegacyKeys, type DerivedKeys } from "./keys.ts";
 
 export interface LaneProbe {
   dated: string[];
@@ -18,9 +18,12 @@ function pubidLaneKeys(input: string, parsed: ParseResult): LaneKeys[] {
   }
 }
 
-function legacyLaneKeys(input: string): LaneKeys {
-  const legacy = deriveKeys(input);
-  return { dated: legacy.norm, undated: legacy.undated, all_parts: legacy.allparts };
+function laneKeysOfDerived(keys: DerivedKeys): LaneKeys {
+  return { dated: keys.norm, undated: keys.undated, all_parts: keys.allparts };
+}
+
+function derivedLaneKeys(input: string): LaneKeys[] {
+  return [laneKeysOfDerived(deriveKeys(input)), laneKeysOfDerived(deriveLegacyKeys(input))];
 }
 
 function distinct(keys: string[]): string[] {
@@ -30,7 +33,7 @@ function distinct(keys: string[]): string[] {
 export function lanesFromParse(input: string, parsed: ParseResult, extra: Partial<LaneProbe> = {}): LaneProbe {
   const trimmed = input.trim();
   if (!trimmed) return { dated: [], undated: [], allParts: [] };
-  const all = [...pubidLaneKeys(trimmed, parsed), legacyLaneKeys(trimmed)];
+  const all = [...pubidLaneKeys(trimmed, parsed), ...derivedLaneKeys(trimmed)];
   return {
     dated: distinct([...all.map((keys) => keys.dated), ...(extra.dated ?? [])]),
     undated: distinct([...all.map((keys) => keys.undated), ...(extra.undated ?? [])]),

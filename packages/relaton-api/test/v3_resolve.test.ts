@@ -159,6 +159,14 @@ describe("parseId (worker-side @pubid/pubid grammars)", { timeout: 120_000 }, ()
     if (r.ok) expect(r.flavor).toBe("ieee");
   });
 
+  it("parses a 3gpp id with no hint, with and without the 3GPP prefix (#188)", async () => {
+    for (const q of ["3GPP TR 21.905", "TR 21.905", "3GPP TR 21.905:REL-10/10.0.0"]) {
+      const r = await parseId(q);
+      expect(r.ok, q).toBe(true);
+      if (r.ok) expect(r.flavor, q).toBe("tgpp");
+    }
+  });
+
   it("parses an oiml id with the pure-TS worker engine", async () => {
     const r = await parseId("OIML V 002", "oiml");
     expect(r.ok).toBe(true);
@@ -283,6 +291,12 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     expect(body.parse_ok).toBe(true);
     expect(body.flavor).toBe("ieee");
     expect(body.candidates[0]).toMatchObject({ key: "IEEE 802.11-2020", match: "exact" });
+  });
+
+  it("parses a 3GPP-prefixed id with no flavor hint (#188)", async () => {
+    const { body } = await resolve("q=3GPP%20TR%2021.905");
+    expect(body.parse_ok).toBe(true);
+    expect(body.flavor).toBe("tgpp");
   });
 
   it("does not parse a single word (IANA grammar reads any word)", async () => {

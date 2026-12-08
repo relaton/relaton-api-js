@@ -2,5 +2,6 @@ node_modules/
 .wrangler/
 .dev.vars
 dist/
+dist-dry/
 coverage/
 tools/Gemfile.lock

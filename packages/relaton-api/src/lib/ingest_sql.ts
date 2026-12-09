@@ -9,14 +9,18 @@
 // The batching mirrors the worker's: one multi-row upsert per ~90 binds,
 // one delete per ~90 keys - statements stay far under D1's per-query CPU
 // and bind caps regardless of chunk size.
+import type { LaneKeysFor } from "../pubid/stored_lane_keys.ts";
 import {
-  deriveSearchRow,
+  primaryDocidOf,
   projectClassifications,
   projectContributors,
   projectDates,
   projectIdentifiers,
   projectRelations,
   projectTitles,
+  SEARCH_ROW_COLUMNS,
+  searchRowOf,
+  searchRowValues,
 } from "./storage2.ts";
 import { isSecondaryRealization } from "./realizations.ts";
 
@@ -170,11 +174,6 @@ function multiRowInsertIgnore(table: string, columns: string[], tuples: unknown[
   }));
 }
 
-function primaryDocidOf(data: Record<string, unknown>, fallback: string): string {
-  const ids = projectIdentifiers(data);
-  return (ids.find((i) => i.isPrimary === 1) ?? ids[0])?.raw ?? fallback;
-}
-
 // The complete statement sequence for one ingest chunk: every row lands in
 // document_realizations(key, flavor) losslessly (relaton-api-js#241), while
 // documents_v2 / documents_search hold the Work's primary publisher realization
@@ -182,12 +181,23 @@ function primaryDocidOf(data: Record<string, unknown>, fallback: string): string
 // publishing an ISO/IEC standard) populate documents_v2 only if the Work is not
 // yet present, union their lookup tokens and identifiers onto the Work, and
 // never steal ownership or delete the primary publisher's projections.
-export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string): SqlStatement[] {
+export async function buildIngestStatements(
+  chunk: IngestChunkLike,
+  ingestedAt: string,
+  laneKeysFor: LaneKeysFor,
+): Promise<SqlStatement[]> {
   const flavor = chunk.flavor;
   const primaryRows = chunk.rows.filter((r) => !isSecondaryRealization(r.key, flavor));
   const secondaryRows = chunk.rows.filter((r) => isSecondaryRealization(r.key, flavor));
   const primaryKeys = primaryRows.map((r) => r.key);
   const stmts: SqlStatement[] = [...decrementLosingFlavorCounts(flavor, primaryKeys)];
+
+  const primarySearchRows = await Promise.all(
+    primaryRows.map((r) => searchRowOf(r.key, flavor, r.file, r.data, laneKeysFor)),
+  );
+  const secondarySearchRows = await Promise.all(
+    secondaryRows.map((r) => searchRowOf(r.key, flavor, r.file, r.data, laneKeysFor)),
+  );
 
   // 1. Every row (primary or secondary) is stored losslessly as a manifestation
   //    in document_realizations(key, flavor).
@@ -196,7 +206,7 @@ export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string
     const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
     const rowSql = `(${columns.map(() => "?").join(", ")})`;
     const tuples = chunk.rows.map((r) => [
-      r.key, flavor, r.file, JSON.stringify(r.data), primaryDocidOf(r.data, r.key), ingestedAt,
+      r.key, flavor, r.file, JSON.stringify(r.data), primaryDocidOf(r.data) ?? r.key, ingestedAt,
     ]);
     for (const group of groupTuples(tuples, maxRows)) {
       stmts.push({
@@ -229,15 +239,10 @@ export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string
 
     stmts.push(...multiRowUpsert(
       "documents_search",
-      ["key", "flavor", "file", "docid", "title", "year", "doctype", "status", "abstract",
-        "norm", "undated_norm", "allparts_norm", "publisher", "number", "part", "edition"],
+      [...SEARCH_ROW_COLUMNS],
       "key",
       ["embedded_at", "publisher", "number", "part"],
-      primaryRows.map((r) => {
-        const s = deriveSearchRow(r.key, flavor, r.file, r.data);
-        return [s.key, s.flavor, s.file, s.docid, s.title, s.year, s.doctype, s.status, s.abstract,
-          s.norm, s.undated_norm, s.allparts_norm, s.publisher, s.number, s.part, s.edition];
-      }),
+      primarySearchRows.map(searchRowValues),
       [EMBED_FRESHNESS_SET],
     ));
   }
@@ -259,13 +264,8 @@ export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string
 
     stmts.push(...multiRowInsertIgnore(
       "documents_search",
-      ["key", "flavor", "file", "docid", "title", "year", "doctype", "status", "abstract",
-        "norm", "undated_norm", "allparts_norm", "publisher", "number", "part", "edition"],
-      secondaryRows.map((r) => {
-        const s = deriveSearchRow(r.key, flavor, r.file, r.data);
-        return [s.key, s.flavor, s.file, s.docid, s.title, s.year, s.doctype, s.status, s.abstract,
-          s.norm, s.undated_norm, s.allparts_norm, s.publisher, s.number, s.part, s.edition];
-      }),
+      [...SEARCH_ROW_COLUMNS],
+      secondarySearchRows.map(searchRowValues),
     ));
   }
 

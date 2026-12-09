@@ -8,12 +8,46 @@ on:
         type: string
         required: false
         default: "ISO/IEC 27001|iana RPKI/signed-objects"
+      mode:
+        description: "lookup: compare live and dark. lane-keys: count the stored lane keys that the branch would change (read-only)"
+        type: choice
+        required: false
+        default: lookup
+        options:
+          - lookup
+          - lane-keys
 
 permissions:
   contents: read
 
 jobs:
+  lane-keys:
+    if: ${{ inputs.mode == 'lane-keys' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Count the lane keys that the write paths would change
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eo pipefail
+          node --experimental-strip-types scripts/lane_keys_diff.ts > lane-keys.json
+          {
+            echo "## Lane keys that the write paths would change (node grammars, estimate)"
+            echo '````json'
+            cat lane-keys.json
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   diff:
+    if: ${{ inputs.mode != 'lane-keys' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

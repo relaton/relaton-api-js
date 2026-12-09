@@ -1,14 +1,19 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { buildDatesStatements, buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, type SqlStatement } from "../lib/ingest_sql";
+import { emptyTally, tallyRow, type StoredLaneKeys } from "../lib/lane_key_changes";
+import { workerLaneKeys } from "../pubid/lanes";
+import { laneKeysModeOf, type LaneKeysFor } from "../pubid/stored_lane_keys";
 import {
-  deriveSearchRow,
   projectClassifications,
   projectContributors,
   projectDates,
   projectIdentifiers,
   projectRelations,
   projectTitles,
+  SEARCH_ROW_COLUMNS,
+  searchRowOf,
+  searchRowValues,
 } from "../lib/storage2";
 
 
@@ -115,7 +120,7 @@ adminRoutes.post("/admin/ingest-v2/:flavor", async (c) => {
   // consumers: this route executes the statements through D1 batched
   // prepared statements, and the CLI's --dump-sql mode renders the same
   // statements as literals for `wrangler d1 execute --remote --file` (relaton-api-js#137).
-  const stmts: SqlStatement[] = buildIngestStatements(chunk, ingestedAt);
+  const stmts: SqlStatement[] = await buildIngestStatements(chunk, ingestedAt, laneKeysOfEnv(c.env));
   const d1Stmts = stmts.map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));
 
   try {
@@ -141,6 +146,38 @@ function parseRecord(json: string): Record<string, unknown> | null {
   }
 }
 
+function laneKeysOfEnv(env: AppEnv["Bindings"]): LaneKeysFor {
+  return workerLaneKeys(laneKeysModeOf(env.LANE_KEYS));
+}
+
+interface BuildSearchSource {
+  key: string;
+  flavor: string;
+  file: string;
+  data: string;
+}
+
+interface BuildSearchRecord {
+  key: string;
+  flavor: string;
+  file: string;
+  data: Record<string, unknown>;
+}
+
+const DRY_RUN_SAMPLES = 5;
+
+function parsedRecords<T extends BuildSearchSource>(scanned: T[]): (T & { record: BuildSearchRecord })[] {
+  return scanned.flatMap((r) => {
+    const data = parseRecord(r.data);
+    return data ? [{ ...r, record: { key: r.key, flavor: r.flavor, file: r.file, data } }] : [];
+  });
+}
+
+function pageOf(scanned: BuildSearchSource[], cursor: string, limit: number) {
+  const lastKey = scanned.at(-1)?.key ?? cursor;
+  return { scanned: scanned.length, lastKey, nextCursor: scanned.length === limit ? lastKey : null };
+}
+
 // Query-projection backfill (migration 0009): walks documents_v2 in key
 // order and rebuilds documents_search and dates rows from the stored JSON — the
 // same derivation the ingest uses, so existing production data needs no
@@ -151,20 +188,35 @@ adminRoutes.post("/admin/build-search", async (c) => {
   }
   const limit = Math.min(500, Number(c.req.query("limit") ?? "300") || 300);
   const cursor = c.req.query("cursor") ?? "";
+  const laneKeysFor = laneKeysOfEnv(c.env);
+
+  if (c.req.query("dry_run") === "1") {
+    const { results } = await c.env.DB.prepare(
+      `SELECT d.key, d.flavor, d.file, d.data,
+         s.key AS stored_key, s.norm, s.undated_norm, s.allparts_norm
+       FROM documents_v2 AS d LEFT JOIN documents_search AS s ON s.key = d.key
+       WHERE d.key > ?1 ORDER BY d.key LIMIT ?2`,
+    ).bind(cursor, limit).all<BuildSearchSource & StoredLaneKeys & { stored_key: string | null }>();
+    const scanned = results ?? [];
+    const tally = emptyTally();
+    for (const r of parsedRecords(scanned)) {
+      const row = await searchRowOf(r.key, r.flavor, r.file, r.record.data, laneKeysFor);
+      const stored = r.stored_key === null ? null : { norm: r.norm, undated_norm: r.undated_norm, allparts_norm: r.allparts_norm };
+      tallyRow(tally, r.key, r.flavor, stored,
+        { dated: row.norm, undated: row.undated_norm, all_parts: row.allparts_norm }, DRY_RUN_SAMPLES);
+    }
+    return c.json({ dryRun: true, ...pageOf(scanned, cursor, limit), ...tally });
+  }
 
   const { results } = await c.env.DB.prepare(
     `SELECT key, flavor, file, data FROM documents_v2 WHERE key > ?1 ORDER BY key LIMIT ?2`,
-  ).bind(cursor, limit).all<{ key: string; flavor: string; file: string; data: string }>();
+  ).bind(cursor, limit).all<BuildSearchSource>();
 
   const scanned = results ?? [];
-  const rows = scanned.flatMap((r) => {
-    const data = parseRecord(r.data);
-    return data ? [{ key: r.key, flavor: r.flavor, file: r.file, data }] : [];
-  });
+  const rows = parsedRecords(scanned).map((r) => r.record);
 
   const BIND_CAP = 90;
-  const columns = ["key", "flavor", "file", "docid", "title", "year", "doctype", "status", "abstract",
-    "norm", "undated_norm", "allparts_norm", "publisher", "number", "part", "edition"];
+  const columns: readonly string[] = SEARCH_ROW_COLUMNS;
   const perStmt = Math.max(1, Math.floor(BIND_CAP / columns.length));
   const rowSql = `(${columns.map(() => "?").join(", ")})`;
   const updateSet = [
@@ -173,11 +225,10 @@ adminRoutes.post("/admin/build-search", async (c) => {
     EMBED_FRESHNESS_SET,
   ].join(", ");
   const stmts: D1PreparedStatement[] = [];
-  const tuples = rows.map((r) => {
-    const s = deriveSearchRow(r.key, r.flavor, r.file, r.data);
-    return [s.key, s.flavor, s.file, s.docid, s.title, s.year, s.doctype, s.status, s.abstract,
-      s.norm, s.undated_norm, s.allparts_norm, s.publisher, s.number, s.part, s.edition];
-  });
+  const tuples: (string | number | null)[][] = [];
+  for (const r of rows) {
+    tuples.push(searchRowValues(await searchRowOf(r.key, r.flavor, r.file, r.data, laneKeysFor)));
+  }
   for (let i = 0; i < tuples.length; i += perStmt) {
     stmts.push(
       c.env.DB.prepare(
@@ -197,11 +248,7 @@ adminRoutes.post("/admin/build-search", async (c) => {
     return c.text(`build-search failed: ${String(e)}`, 500);
   }
 
-  const lastKey = scanned.at(-1)?.key ?? cursor;
-  return c.json({
-    scanned: scanned.length, lastKey,
-    nextCursor: scanned.length === limit ? lastKey : null,
-  });
+  return c.json(pageOf(scanned, cursor, limit));
 });
 
 // Embedding coverage (issue #179): how much of the census the semantic

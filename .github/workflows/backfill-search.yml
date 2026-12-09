@@ -12,6 +12,11 @@ on:
         description: "Start after this document key (empty: start at the first key)"
         required: false
         default: ""
+      dry_run:
+        description: "Count the lane keys that would change, and write nothing"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -22,8 +27,39 @@ jobs:
     timeout-minutes: 720
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: ${{ !inputs.dry_run }}
+        with:
+          node-version: 22
+      - name: Record the Time Travel bookmark to restore to
+        if: ${{ !inputs.dry_run }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eo pipefail
+          node --experimental-strip-types scripts/d1_flip.ts status > lane.json
+          live=$(jq -r .live_name lane.json)
+          npx --yes wrangler@4 d1 time-travel info "$live" | tee time-travel.txt
+          {
+            echo "## Time Travel bookmark of $live before the walk"
+            echo '```'
+            cat time-travel.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Run the projection backfill
         env:
           ADMIN_TOKEN: ${{ secrets.CLOUDFLARE_ADMIN_TOKEN }}
           START_CURSOR: ${{ inputs.cursor }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          DRY_RUN_REPORT: dry-run.json
         run: tools/build_search.sh
+      - name: Report the lane keys that would change
+        if: ${{ inputs.dry_run }}
+        run: |
+          {
+            echo "## Lane keys that would change"
+            echo '````json'
+            python3 -m json.tool dry-run.json
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"

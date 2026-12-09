@@ -139,6 +139,21 @@ test("DRY_RUN=1 asks for dry-run pages and sums the changed keys", async () => {
   });
 });
 
+test("DRY_RUN=1 keeps at most 5 samples for each flavor and column", async () => {
+  const samples = Array.from({ length: 4 }, (_, i) => undatedSample(`ISO ${i}`));
+  const otherFlavor = { ...undatedSample("RFC 1"), flavor: "ietf" };
+  const respond = (url) => (url.searchParams.get("cursor")
+    ? dryPage(null, 1, {}, [...samples, otherFlavor])
+    : dryPage("ISO 9", 300, {}, samples));
+  await withStubApi(respond, async (baseUrl) => {
+    const { code, output } = await runScript(baseUrl, { DRY_RUN: "1" });
+    assert.equal(code, 0, output);
+    const summary = JSON.parse(output.match(/^dry run summary: (.*)$/m)[1]);
+    assert.equal(summary.samples.filter((s) => s.flavor === "iso").length, 5);
+    assert.equal(summary.samples.filter((s) => s.flavor === "ietf").length, 1);
+  });
+});
+
 test("without DRY_RUN the walk does not ask for a dry run", async () => {
   const dryRuns = [];
   const respond = (url) => {

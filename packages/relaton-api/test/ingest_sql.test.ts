@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { laneKeysFrom } from "@pubid/pubid/dist/lane-keys.js";
 import { buildIngestStatements, buildReconcileStatements, type IngestChunkLike } from "../src/lib/ingest_sql";
 
 // D1 rejects any single SQL statement longer than 100KB, and wrangler's
@@ -19,23 +20,29 @@ function chunk(rows: IngestChunkLike["rows"]): IngestChunkLike {
   return { flavor: "iso", repo: "relaton/relaton-data-iso", rows, blobs: {}, final: true };
 }
 
+const typedLaneKeys = async (docid: string) => laneKeysFrom(docid, {});
+
+function build(rows: IngestChunkLike["rows"]) {
+  return buildIngestStatements(chunk(rows), "2026-11-12T00:00:00Z", typedLaneKeys);
+}
+
 const rendered = (s: { sql: string; binds: unknown[] }) =>
   s.sql.length + s.binds.reduce<number>((n, b) => n + String(b).length, 0);
 
 describe("buildIngestStatements", () => {
-  it("splits groups by the bind cap for small rows", () => {
-    const stmts = buildIngestStatements(chunk(Array.from({ length: 200 }, (_, i) => row(`ISO ${i}`))), "2026-11-12T00:00:00Z");
+  it("splits groups by the bind cap for small rows", async () => {
+    const stmts = await build(Array.from({ length: 200 }, (_, i) => row(`ISO ${i}`)));
     const docUpserts = stmts.filter((s) => s.sql.includes("INSERT INTO documents_v2"));
     // 5 columns x 90 binds = 18 rows per statement: 200 rows -> 12
     expect(docUpserts.length).toBe(12);
     for (const s of stmts) expect(rendered(s)).toBeLessThan(STMT_BYTE_CAP + 5000);
   });
 
-  it("flushes groups early when document JSON is large", () => {
+  it("flushes groups early when document JSON is large", async () => {
     // 200 rows of ~40KB each: bind cap would allow 18 per statement
     // (~720KB), but D1 rejects statements over 100KB — the byte cap must
     // win.
-    const stmts = buildIngestStatements(chunk(Array.from({ length: 200 }, (_, i) => row(`ISO ${i}`, 40_000))), "2026-11-12T00:00:00Z");
+    const stmts = await build(Array.from({ length: 200 }, (_, i) => row(`ISO ${i}`, 40_000)));
     const docUpserts = stmts.filter((s) => s.sql.includes("INSERT INTO documents_v2"));
     expect(docUpserts.length).toBeGreaterThan(18);
     for (const s of docUpserts) expect(rendered(s)).toBeLessThan(120_000);
@@ -44,8 +51,8 @@ describe("buildIngestStatements", () => {
     expect(inserted).toHaveLength(200);
   });
 
-  it("keeps projection and token statements under the cap with wide tables", () => {
-    const stmts = buildIngestStatements(chunk(Array.from({ length: 100 }, (_, i) => row(`ISO ${i}`, 30_000))), "2026-11-12T00:00:00Z");
+  it("keeps projection and token statements under the cap with wide tables", async () => {
+    const stmts = await build(Array.from({ length: 100 }, (_, i) => row(`ISO ${i}`, 30_000)));
     for (const s of stmts) {
       expect(s.sql.length).toBeLessThan(120_000);
       expect(s.binds.length).toBeLessThanOrEqual(90);
@@ -53,15 +60,15 @@ describe("buildIngestStatements", () => {
     expect(stmts.some((s) => s.sql.includes("flavors_v2"))).toBe(true);
   });
 
-  it("emits the final-chunk flavor row and meta once", () => {
-    const stmts = buildIngestStatements(chunk([row("ISO 1")]), "2026-11-12T00:00:00Z");
+  it("emits the final-chunk flavor row and meta once", async () => {
+    const stmts = await build([row("ISO 1")]);
     expect(stmts.filter((s) => s.sql.includes("INSERT INTO flavors_v2"))).toHaveLength(1);
     expect(stmts.filter((s) => s.sql.includes("relaton_version"))).toHaveLength(0);
   });
 
-  it("takes the rows it is about to move off the other flavors' doc_count, before the upsert", () => {
+  it("takes the rows it is about to move off the other flavors' doc_count, before the upsert", async () => {
     const keys = Array.from({ length: 100 }, (_, i) => `ISO ${i}`);
-    const stmts = buildIngestStatements(chunk(keys.map((k) => row(k))), "2026-11-12T00:00:00Z");
+    const stmts = await build(keys.map((k) => row(k)));
     const releases = stmts.filter((s) => s.sql.includes("doc_count = doc_count -"));
     expect(releases).toHaveLength(2);
     expect(releases.flatMap((s) => s.binds.slice(1))).toEqual(keys);

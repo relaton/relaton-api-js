@@ -9,14 +9,17 @@
 // The batching mirrors the worker's: one multi-row upsert per ~90 binds,
 // one delete per ~90 keys - statements stay far under D1's per-query CPU
 // and bind caps regardless of chunk size.
+import type { LaneKeysFor } from "../pubid/stored_lane_keys.ts";
 import {
-  deriveSearchRow,
   projectClassifications,
   projectContributors,
   projectDates,
   projectIdentifiers,
   projectRelations,
   projectTitles,
+  SEARCH_ROW_COLUMNS,
+  searchRowOf,
+  searchRowValues,
 } from "./storage2.ts";
 
 export interface IngestRow {
@@ -161,8 +164,15 @@ function decrementLosingFlavorCounts(flavor: string, keys: string[]): SqlStateme
 // table's triggers), the lookup tokens, and the per-chunk projection
 // deletes + inserts. Order matters: deletes before their table's inserts,
 // documents before anything referencing them.
-export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string): SqlStatement[] {
+export async function buildIngestStatements(
+  chunk: IngestChunkLike,
+  ingestedAt: string,
+  laneKeysFor: LaneKeysFor,
+): Promise<SqlStatement[]> {
   const flavor = chunk.flavor;
+  const searchRows = await Promise.all(
+    chunk.rows.map((r) => searchRowOf(r.key, flavor, r.file, r.data, laneKeysFor)),
+  );
   const chunkKeys = chunk.rows.map((r) => r.key);
   const stmts: SqlStatement[] = [...decrementLosingFlavorCounts(flavor, chunkKeys)];
 
@@ -185,15 +195,10 @@ export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string
 
   stmts.push(...multiRowUpsert(
     "documents_search",
-    ["key", "flavor", "file", "docid", "title", "year", "doctype", "status", "abstract",
-      "norm", "undated_norm", "allparts_norm", "publisher", "number", "part", "edition"],
+    [...SEARCH_ROW_COLUMNS],
     "key",
     ["embedded_at", "publisher", "number", "part"],
-    chunk.rows.map((r) => {
-      const s = deriveSearchRow(r.key, flavor, r.file, r.data);
-      return [s.key, s.flavor, s.file, s.docid, s.title, s.year, s.doctype, s.status, s.abstract,
-        s.norm, s.undated_norm, s.allparts_norm, s.publisher, s.number, s.part, s.edition];
-    }),
+    searchRows.map(searchRowValues),
     [EMBED_FRESHNESS_SET],
   ));
 

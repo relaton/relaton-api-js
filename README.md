@@ -46,6 +46,42 @@ The public API is read-only and requires no authentication.
   upserts, resumable via `.posted-*` markers). `tools/backfill.sh` runs all
   local clones; `.github/workflows/ingest.yml` keeps data fresh on a schedule.
 
+### Lane keys
+
+The `documents_search` columns `norm`, `undated_norm` and `allparts_norm` are
+the lane keys. Three paths write them: `POST /admin/ingest-v2/:flavor`,
+`POST /admin/build-search`, and the CLI bulk dump (`ingest --v2 --dump-sql`).
+All three use one derivation:
+
+- The record's primary docid is parsed with the pubid flavor of its collection
+  (`3gpp` → `tgpp`, `itu-r` → `itu`, `rfcs` and `rfcsubseries` → `ietf`).
+- A parsed docid gets `laneKeysOf(id)` from `@pubid/pubid/dist/lane-keys.js`.
+- A docid that does not parse, or a collection with no pubid grammar, gets
+  `laneKeysFrom(docid, {})`.
+
+The `LANE_KEYS` var in `wrangler.jsonc` selects the keys: `pubid` (the
+default) or `legacy` (the keys of the rows stored before #188). The CLI reads
+`LANE_KEYS` from its environment, and the `bulk-ingest` workflow copies the
+value from `wrangler.jsonc`.
+
+To count the stored keys that a change would rewrite, without a write:
+
+- Before a merge, run the `d1-diff` workflow on the branch with
+  `mode=lane-keys`. It reads `documents_search` and derives the keys with the
+  node grammars (an estimate).
+- After a deploy, run the `backfill-search` workflow with `dry_run`. It calls
+  `/admin/build-search?dry_run=1` on every page (the exact counts).
+
+To move the stored rows to the current keys, run `backfill-search` without
+`dry_run`. It first writes the D1 Time Travel bookmark to the job summary.
+
+To roll back the keys, do one of these:
+
+1. Set `LANE_KEYS` to `legacy`, deploy, and run `backfill-search`.
+2. Restore the database that the job summary names to the bookmark:
+   `wrangler d1 time-travel restore <database> --bookmark=<bookmark>`.
+   This restores every table, so it also removes each ingest after the bookmark.
+
 ## Development
 
 ```sh

@@ -369,7 +369,7 @@ function isBurstError(err: unknown): boolean {
   );
 }
 
-async function queryDb(
+export async function queryDb(
   fetchApi: CFApi,
   accountId: string,
   dbId: string,

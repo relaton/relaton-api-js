@@ -91,8 +91,8 @@ jobs:
           set -e
           cutoff=$(date -u -d "-8 days" +%Y-%m-%dT%H:%M:%SZ)
           stale=$(curl -sf "https://api.relaton.org/v3/flavors" | jq -r --arg cutoff "$cutoff" '
-            [.flavors[] | select((.indexed_at // "") < $cutoff) |
-             "\(.flavor): indexed \(.indexed_at // "never)"]' | sort)
+            .flavors[] | select((.indexed_at // "") < $cutoff) |
+            "\(.flavor): indexed \(.indexed_at // "never")"' | sort)
           existing=$(gh issue list -R relaton/relaton-api-js --search "fleet census: stale flavors in:title" --state open --json number --jq '.[0].number' 2>/dev/null || true)
           if [ -z "$stale" ]; then
             [ -n "$existing" ] && gh issue close "$existing" -R relaton/relaton-api-js --comment "Fleet fresh - every flavor indexed within the SLA. Closing." >/dev/null || true

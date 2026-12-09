@@ -10,6 +10,7 @@ import { resolveId, getDocumentBySlug } from "../lib/resolve";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
+import { ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
 import { recordGrammarMiss } from "../lib/obs";
 import { CITE_STYLES, isCiteStyle, renderCitation } from "../lib/cite";
 import { MAX_REFERENCES, reportMarkdown, splitReferences, validateReferences } from "../lib/validate";
@@ -272,7 +273,7 @@ v3Routes.openapi(facetsRoute, async (c) => {
   if (q.flavor) conditions.push(`flavor = ${bind(q.flavor)}`);
   if (q.year) conditions.push(`year = ${bind(q.year)}`);
   if (q.doctype) conditions.push(`doctype = ${bind(q.doctype)}`);
-  if (q.q) conditions.push(`(title LIKE ${bind(`%${q.q}%`)} OR docid LIKE ${bind(`%${q.q}%`)})`);
+  if (q.q) conditions.push(textCondition(q.q, bind, "documents_search"));
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
   const withWhere = conditions.length ? `${where} AND` : "WHERE";
   const facetOf = async (column: string) =>
@@ -426,11 +427,10 @@ v3Routes.openapi(collectionRoute, async (c) => {
     return problem(c, 422, "Unprocessable Content", "cursor is not a valid token");
   }
 
-  const rows = await searchDocumentPages(c.env.DB, {
-    cursor, limit,
-    flavor: q.flavor, year: q.year ?? null, doctype: q.doctype,
-    status: q.status, q: q.q,
-  });
+  const filters = { cursor, limit, flavor: q.flavor, year: q.year ?? null, doctype: q.doctype, status: q.status };
+  const rows = q.q
+    ? await searchCollectionByText(c.env.DB, { ...filters, q: q.q })
+    : await searchDocumentPages(c.env.DB, filters);
 
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
@@ -444,16 +444,12 @@ v3Routes.openapi(collectionRoute, async (c) => {
     api: `/v3/documents/${encodeURIComponent(r.key)}`,
   }));
 
-  // The identifier-grade fuzzy lane (#165): identifier queries are short,
-  // structured, and typo-prone. When the LIKE lanes come back sparse, the
-  // trigram index serves indexed substring/ranked hits (with match
-  // highlights) deduped below the exact hits, so it never pollutes them.
   let fuzzy: { key: string; flavor: string; docid: string; title: string | null; highlight: string }[] = [];
   if (q.q && q.q.length >= 3 && items.length < limit) {
     // Phrase-quoted (wave-1 follow-up): a bare `ISO 9001:2015` reads as an
     // FTS5 column filter and 500s the lane — the resolve endpoint already
     // quotes its MATCH input for the same reason.
-    const phrase = `"${q.q.replaceAll('"', '""')}"`;
+    const phrase = ftsPhrase(q.q);
     const matches = await c.env.DB.prepare(
       `SELECT s.key, s.flavor, s.docid, s.title,
               snippet(documents_search_trigram, -1, '<mark>', '</mark>', '…', 12) AS highlight

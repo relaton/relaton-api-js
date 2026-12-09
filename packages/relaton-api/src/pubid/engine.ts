@@ -42,6 +42,7 @@ import { nistWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/nist/
 import { ieeeWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/ieee/worker.js";
 import { initWorkerEngine } from "@pubid/pubid/dist/parg/worker.js";
 import { wrappedDocument } from "@pubid/pubid/dist/model/identifier.js";
+import { laneCanonicalOf } from "@pubid/pubid/dist/lane-keys.js";
 import { normKey } from "./keys.ts";
 // The vendored parsanol wasm (node_modules/parsanol/vendor, MIT): the
 // CompiledWasm rule compiles it at deploy; the module initializes the
@@ -53,6 +54,7 @@ import parsanolWasm from "./parsanol_bg.wasm";
 export interface PubidId {
   toHash(): Record<string, unknown>;
   toHuman(): string;
+  laneCanonical?(): string;
   publisher?: unknown;
   constructor: { fromHash?(h: Record<string, unknown>): PubidId | null };
 }
@@ -165,11 +167,11 @@ function tryParse(impl: GrammarImpl, input: string): PubidId | null {
   }
 }
 
-function renderKey(id: PubidId): string | null {
+function renderKeys(id: PubidId): string[] {
   try {
-    return normKey(id.toHuman());
+    return [...new Set([normKey(id.toHuman()), normKey(laneCanonicalOf(id))])];
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -178,6 +180,29 @@ function renderKey(id: PubidId): string | null {
 // identifier itself is never read from it.
 function leadingToken(key: string): string {
   return /^[A-Z]+/.exec(key)?.[0] ?? "";
+}
+
+type Accepted = { ok: true; flavor: string; id: PubidId };
+
+function renderAgreement(input: string) {
+  const inputKey = normKey(input);
+  const lead = leadingToken(inputKey);
+  let fallback: Accepted | null = null;
+  return {
+    accepted(flavor: string, impl: GrammarImpl): Accepted | null {
+      const id = tryParse(impl, input);
+      if (!id) return null;
+      const keys = renderKeys(id);
+      if (keys.includes(inputKey)) return { ok: true, flavor, id };
+      if (!fallback && lead.length >= 2 && keys.some((key) => key.startsWith(lead))) {
+        fallback = { ok: true, flavor, id };
+      }
+      return null;
+    },
+    result(): ParseResult {
+      return fallback ?? { ok: false, reason: "no_grammar" };
+    },
+  };
 }
 
 // Parse with the flavor's grammar when a flavor is named (the caller's
@@ -196,24 +221,12 @@ export function parseIdSync(input: string, flavor?: string | null): ParseResult 
     const id = impl ? tryParse(impl, input) : null;
     return id ? { ok: true, flavor, id } : { ok: false, reason: "no_grammar" };
   }
-  const inputKey = normKey(input);
-  const lead = leadingToken(inputKey);
-  let fallback: { flavor: string; id: PubidId } | null = null;
+  const gate = renderAgreement(input);
   for (const [f, impl] of all) {
-    const r = accepted(f, impl);
+    const r = gate.accepted(f, impl);
     if (r) return r;
   }
-  return fallback ? { ok: true, ...(fallback as { flavor: string; id: PubidId }) } : { ok: false, reason: "no_grammar" };
-
-  function accepted(f: string, impl: GrammarImpl): { ok: true; flavor: string; id: PubidId } | null {
-    const id = tryParse(impl, input) as PubidId | null;
-    if (!id) return null;
-    const key = renderKey(id);
-    if (key === null) return null;
-    if (key === inputKey) return { ok: true, flavor: f, id };
-    if (!fallback && lead.length >= 2 && key.startsWith(lead)) fallback = { flavor: f, id };
-    return null;
-  }
+  return gate.result();
 }
 
 export async function parseId(input: string, flavor?: string | null): Promise<ParseResult> {
@@ -224,34 +237,20 @@ export async function parseId(input: string, flavor?: string | null): Promise<Pa
     const id = impl ? tryParse(impl, input) : null;
     return id ? { ok: true, flavor, id } : { ok: false, reason: "no_grammar" };
   }
-  const inputKey = normKey(input);
-  const lead = leadingToken(inputKey);
-  let fallback: { flavor: string; id: PubidId } | null = null;
-  // A grammar's parse is accepted only when its own render agrees with the
-  // input (pass 1 exact, pass 2 publisher-prefix); a near miss is held as
-  // the fallback answer.
-  const accepted = (f: string, impl: GrammarImpl): { ok: true; flavor: string; id: PubidId } | null => {
-    const id = tryParse(impl, input) as PubidId | null;
-    if (!id) return null;
-    const key = renderKey(id);
-    if (key === null) return null;
-    if (key === inputKey) return { ok: true, flavor: f, id };
-    if (!fallback && lead.length >= 2 && key.startsWith(lead)) fallback = { flavor: f, id };
-    return null;
-  };
+  const gate = renderAgreement(input);
   // The pure-TS grammars first (no wasm cost on the common ids); the parg
   // flavors run only when none of them claimed the input.
   for (const [f, impl] of all) {
-    const r = accepted(f, impl);
+    const r = gate.accepted(f, impl);
     if (r) return r;
   }
   for (const [f] of PARG_FACTORIES) {
     const impl = (await pargEngineFor(f)?.catch(() => undefined)) as GrammarImpl | undefined;
     if (!impl) continue;
-    const r = accepted(f, impl);
+    const r = gate.accepted(f, impl);
     if (r) return r;
   }
-  return fallback ? { ok: true, ...(fallback as { flavor: string; id: PubidId }) } : { ok: false, reason: "no_grammar" };
+  return gate.result();
 }
 
 // The document a supplement or a view record wraps, to the root: the

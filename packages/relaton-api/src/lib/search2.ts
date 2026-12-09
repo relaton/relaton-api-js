@@ -7,6 +7,9 @@ import { lastPublisherKey, normKey, undatedKey } from "../pubid/keys.ts";
 import { lanesFor, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import { fuseLanes, RANK_CONTRACT, type RankedLanes } from "./rank";
 import { identifierCandidates } from "./resolve";
+import { ftsPhrase } from "./collection_search";
+
+const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
 // Build an FTS5 MATCH string from free text: alphanumeric tokens, prefix
 // matched, ANDed ("ISO 9001" → `iso* AND 9001*`). Returns "" when the
@@ -14,8 +17,9 @@ import { identifierCandidates } from "./resolve";
 // fallback (column-filtered prefixes match too narrowly here). An
 // unpopulated index yields zero rows, so ftsReady gates this path.
 export function ftsMatch(q: string, abstractOnly = false): string {
-  const tokens = q.match(/[A-Za-z0-9]+/g) ?? [];
-  const usable = tokens.filter((w) => w.length >= 2 || /\d/.test(w)).slice(0, 8);
+  if (UNSPACED_SCRIPT.test(q)) return "";
+  const tokens = q.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const usable = tokens.filter((w) => [...w].length >= 2 || /\d/.test(w)).slice(0, 8);
   if (!usable.length) return "";
   const expr = usable.map((w) => `${w.toLowerCase()}*`).join(" AND ");
   return abstractOnly ? `{abstract}: (${expr})` : expr;
@@ -278,7 +282,7 @@ export async function rankedSearch(
   const trigram: string[] = [];
   const highlights = new Map<string, string>();
   if (q.length >= 3) {
-    const phrase = `"${q.replaceAll('"', '""')}"`;
+    const phrase = ftsPhrase(q);
     const { results } = await db.prepare(
       // Highlights come from the display columns only (0 docid, 1 title):
       // column 2 is the internal normalized key, never shown to a reader.

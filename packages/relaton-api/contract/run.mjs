@@ -11,7 +11,41 @@ const dir = dirname(fileURLToPath(import.meta.url));
 const base = (process.env.RELATON_API_BASE_URL ?? "https://api.relaton.org").replace(/\/+$/, "");
 const only = process.argv[2];
 
-const { version, fixtures } = JSON.parse(await readFile(join(dir, "fixtures.json"), "utf8"));
+const fixturesPath = process.env.RELATON_CONTRACT_FIXTURES ?? join(dir, "fixtures.json");
+const { version, fixtures } = JSON.parse(await readFile(fixturesPath, "utf8"));
+
+const RETRYABLE_PROBLEMS = new Set([
+  "https://api.relaton.org/problems/overloaded",
+  "https://api.relaton.org/problems/importing",
+]);
+const MAX_RETRY_WAIT_SECONDS = 15;
+
+async function call(url, init) {
+  const started = performance.now();
+  const res = await fetch(url, init);
+  const body = await res.text();
+  const ms = Math.round(performance.now() - started);
+  return { res, body, ms, problemType: problemTypeOf(res, body) };
+}
+
+function problemTypeOf(res, body) {
+  if (!(res.headers.get("content-type") ?? "").includes("problem+json")) return null;
+  try {
+    return JSON.parse(body).type ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function retryWaitMs(res) {
+  const header = res.headers.get("retry-after");
+  const seconds = header === null ? Number.NaN : Number(header);
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds, MAX_RETRY_WAIT_SECONDS) * 1000 : MAX_RETRY_WAIT_SECONDS * 1000;
+}
+
+function isRetryable(answer) {
+  return answer.res.status === 503 && RETRYABLE_PROBLEMS.has(answer.problemType);
+}
 console.log(`relaton-api contract v${version}: ${fixtures.length} fixtures against ${base}\n`);
 
 let failed = 0;
@@ -27,18 +61,24 @@ for (const fixture of fixtures) {
         init.headers["content-type"] = "application/json";
       }
     }
-    const res = await fetch(url, init);
+    let answer = await call(url, init);
+    let retried = null;
+    if (isRetryable(answer) && answer.res.status !== fixture.expect?.status) {
+      retried = `retried after ${answer.res.status} ${answer.problemType}`;
+      await new Promise((resolve) => setTimeout(resolve, retryWaitMs(answer.res)));
+      answer = await call(url, init);
+    }
+    const { res, body, ms, problemType } = answer;
     const problems = [];
     const want = fixture.expect ?? {};
 
     if (want.status !== undefined && res.status !== want.status) {
-      problems.push(`status ${res.status} != ${want.status}`);
+      problems.push(`status ${res.status} != ${want.status} (${problemType ?? "no problem type"}, ${ms} ms)`);
     }
     const contentType = (res.headers.get("content-type") ?? "").split(";")[0].trim();
     if (want.contentType !== undefined && contentType !== want.contentType) {
       problems.push(`content-type ${contentType} != ${want.contentType}`);
     }
-    const body = await res.text();
     for (const needle of want.bodyContains ?? []) {
       if (!body.includes(needle)) problems.push(`body lacks ${JSON.stringify(needle)}`);
     }
@@ -54,7 +94,7 @@ for (const fixture of fixtures) {
       console.error(`FAIL ${fixture.name} (${url})`);
       for (const problem of problems) console.error(`     ${problem}`);
     } else {
-      console.log(`ok   ${fixture.name}`);
+      console.log(`ok   ${fixture.name} [${[res.status, `${ms} ms`, retried].filter(Boolean).join(", ")}]`);
     }
   } catch (error) {
     failed += 1;

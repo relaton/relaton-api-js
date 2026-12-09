@@ -6,7 +6,7 @@ import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { deleteLaneRow, insertLaneRow } from "./lane-rows";
-import { findDocument } from "../src/lib/search2";
+import { findDocument, ftsMatch } from "../src/lib/search2";
 
 // Storage unification (TODO.api/03 remaining): the search, collections,
 // and MCP surfaces served from documents_search — the v2 projection the
@@ -258,5 +258,21 @@ describe("v3 resolves a dated printed form via the identifiers projection", () =
     expect(res.status).toBe(200);
     const body = await res.json<{ docidentifier: { content: string }[] }>();
     expect(body.docidentifier[0]!.content).toBe("ISO 19115-1:2014");
+  });
+});
+
+describe("ftsMatch", () => {
+  it("keeps the tokens of every script, so non-Latin text uses the FTS index", () => {
+    expect(ftsMatch("ГОСТ Р 1.0-2012")).toBe("гост* AND 1* AND 0* AND 2012*");
+  });
+
+  it("leaves text of scripts without word spaces to the substring fallback", () => {
+    expect(ftsMatch("標準化")).toBe("");
+    expect(ftsMatch("ISO 標準")).toBe("");
+    expect(ftsMatch("มาตรฐาน")).toBe("");
+  });
+
+  it("keeps the Latin behaviour", () => {
+    expect(ftsMatch("ISO 9001")).toBe("iso* AND 9001*");
   });
 });

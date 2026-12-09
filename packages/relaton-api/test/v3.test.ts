@@ -475,10 +475,7 @@ describe("GET /v3/documents/{key}/graph resolves relation targets through doc_ke
 });
 
 describe("GET /v3/documents (fuzzy lane) and /v3/documents/facets", () => {
-  it("falls back to the trigram lane when the LIKE lanes miss the normalized form", async () => {
-    // "O19115" spans the space that normKey stripped — it lives only inside documents_search.norm (the normalized
-    // lookup token) - the title/identifier LIKE lanes miss it, so the
-    // trigram index serves the hit with its highlight.
+  it("falls back to the fuzzy lane when only the normalized form matches", async () => {
     const res = await SELF.fetch("http://localhost/v3/documents?q=O19115&limit=5");
     expect(res.status).toBe(200);
     const body = await res.json() as any;

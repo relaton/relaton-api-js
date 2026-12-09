@@ -11,11 +11,17 @@ describe("tallyRow", () => {
     expect(tally).toEqual(emptyTally());
   });
 
-  it("keeps at most the given number of samples", () => {
+  it("keeps at most the given number of samples for each flavor and column", () => {
     const tally = emptyTally();
-    for (const key of ["A 1", "A 2", "A 3"]) tallyRow(tally, key, "x", null, laneKeysFrom(key, {}), 4);
+    for (const key of ["A 1", "A 2", "A 3"]) tallyRow(tally, key, "x", null, laneKeysFrom(key, {}), 2);
+    tallyRow(tally, "B 1", "y", null, laneKeysFrom("B 1", {}), 2);
     expect(tally.changed.x).toEqual({ rows: 3, norm: 3, undated_norm: 3, allparts_norm: 3 });
-    expect(tally.samples).toHaveLength(4);
+    const count = (flavor: string, column: string) =>
+      tally.samples.filter((s) => s.flavor === flavor && s.column === column).length;
+    expect(count("x", "norm")).toBe(2);
+    expect(count("x", "undated_norm")).toBe(2);
+    expect(count("x", "allparts_norm")).toBe(2);
+    expect(count("y", "norm")).toBe(1);
   });
 });
 

@@ -67,7 +67,10 @@ for flavor, counts in (page.get('changed') or {}).items():
     total = tally['changed'].setdefault(flavor, {'rows': 0, 'norm': 0, 'undated_norm': 0, 'allparts_norm': 0})
     for column, n in counts.items():
         total[column] = total.get(column, 0) + int(n)
-tally['samples'] = (tally['samples'] + list(page.get('samples') or []))[:20]
+for sample in page.get('samples') or []:
+    same = [s for s in tally['samples'] if s['flavor'] == sample['flavor'] and s['column'] == sample['column']]
+    if len(same) < 5:
+        tally['samples'].append(sample)
 with open(tally_path, 'w') as f:
     json.dump(tally, f)
 " "$tally_file" "$resp"

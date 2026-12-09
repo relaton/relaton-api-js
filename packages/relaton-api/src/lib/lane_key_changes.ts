@@ -24,7 +24,11 @@ export interface LaneKeyTally {
   samples: LaneKeyChange[];
 }
 
-export const MAX_SAMPLES = 20;
+export const MAX_SAMPLES = 5;
+
+function samplesOf(tally: LaneKeyTally, flavor: string, column: LaneKeyColumn): number {
+  return tally.samples.filter((sample) => sample.flavor === flavor && sample.column === column).length;
+}
 
 function columnsOf(keys: LaneKeys): Record<LaneKeyColumn, string> {
   return { norm: keys.dated, undated_norm: keys.undated, allparts_norm: keys.all_parts };
@@ -54,7 +58,7 @@ export function tallyRow(
   counts.rows += 1;
   for (const column of columns) {
     counts[column] += 1;
-    if (tally.samples.length < maxSamples) {
+    if (samplesOf(tally, flavor, column) < maxSamples) {
       tally.samples.push({ key, flavor, column, stored: stored?.[column] ?? null, derived: next[column] });
     }
   }

@@ -38,7 +38,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -eo pipefail
-          node --experimental-strip-types scripts/lane_keys_diff.ts > lane-keys.json
+          node --experimental-strip-types scripts/lane_keys_diff.ts | tee lane-keys.json
           {
             echo "## Lane keys that the write paths would change (node grammars, estimate)"
             echo '````json'

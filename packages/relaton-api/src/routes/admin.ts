@@ -164,8 +164,6 @@ interface BuildSearchRecord {
   data: Record<string, unknown>;
 }
 
-const DRY_RUN_SAMPLES = 5;
-
 function parsedRecords<T extends BuildSearchSource>(scanned: T[]): (T & { record: BuildSearchRecord })[] {
   return scanned.flatMap((r) => {
     const data = parseRecord(r.data);
@@ -203,7 +201,7 @@ adminRoutes.post("/admin/build-search", async (c) => {
       const row = await searchRowOf(r.key, r.flavor, r.file, r.record.data, laneKeysFor);
       const stored = r.stored_key === null ? null : { norm: r.norm, undated_norm: r.undated_norm, allparts_norm: r.allparts_norm };
       tallyRow(tally, r.key, r.flavor, stored,
-        { dated: row.norm, undated: row.undated_norm, all_parts: row.allparts_norm }, DRY_RUN_SAMPLES);
+        { dated: row.norm, undated: row.undated_norm, all_parts: row.allparts_norm });
     }
     return c.json({ dryRun: true, ...pageOf(scanned, cursor, limit), ...tally });
   }

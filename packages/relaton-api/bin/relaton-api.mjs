@@ -174,6 +174,9 @@ function sqliteLiteral(v) {
 async function dumpSqlV2(flavor, values, outDir) {
   const { produceV2Chunks } = await import("../src/ingest/produce.ts");
   const { buildIngestStatements, buildReconcileStatements, bulkTriggerDropStatements, bulkTriggerRestoreStatements, bulkIndexRebuildStatements } = await import("../src/lib/ingest_sql.ts");
+  const { laneKeysModeOf } = await import("../src/pubid/stored_lane_keys.ts");
+  const { nodeLaneKeys } = await import("../src/pubid/node_lane_keys.ts");
+  const laneKeysFor = nodeLaneKeys(laneKeysModeOf(process.env.LANE_KEYS));
   const fs = await import("node:fs");
   fs.mkdirSync(outDir, { recursive: true });
   const before = new Date().toISOString();
@@ -266,7 +269,7 @@ async function dumpSqlV2(flavor, values, outDir) {
   })) {
     chunks += 1;
     try {
-      writeStmts(buildIngestStatements(chunk, before));
+      writeStmts(await buildIngestStatements(chunk, before, laneKeysFor));
       rows += chunk.rows.length;
       console.log(`${flavor}: chunk ${chunks} dumped (rows=${chunk.rows.length})`);
     } catch (e) {

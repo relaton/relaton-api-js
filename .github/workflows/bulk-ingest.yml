@@ -55,6 +55,13 @@ jobs:
         id: dump
         run: |
           echo "before=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          LANE_KEYS=$(node --experimental-strip-types --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { stripJsonc } from "./packages/relaton-api/src/lib/flip.ts";
+            console.log(JSON.parse(stripJsonc(readFileSync("wrangler.jsonc", "utf8"))).vars?.LANE_KEYS ?? "");
+          ')
+          echo "lane keys: ${LANE_KEYS:-pubid}"
+          export LANE_KEYS
           node packages/relaton-api/bin/relaton-api.mjs ingest "${{ inputs.flavor }}" \
             --v2 --dump-sql bulk-sql/ --data-clone data-clone
       - name: Import the data files

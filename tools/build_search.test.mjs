@@ -107,3 +107,48 @@ test("a page that keeps failing stops the walk with the error and the cursor", a
     assert.match(output, /RFC 8446/);
   });
 });
+
+const dryPage = (nextCursor, scanned, changed, samples = []) =>
+  ({ status: 200, body: JSON.stringify({ dryRun: true, scanned, nextCursor, changed, samples }) });
+
+const undatedSample = (key) => ({ key, flavor: "iso", column: "undated_norm", stored: "ISO5", derived: "ISO19115" });
+
+test("DRY_RUN=1 asks for dry-run pages and sums the changed keys", async () => {
+  const dryRuns = [];
+  const respond = (url) => {
+    dryRuns.push(url.searchParams.get("dry_run"));
+    return url.searchParams.get("cursor")
+      ? dryPage(null, 2, { iso: { rows: 1, norm: 0, undated_norm: 1, allparts_norm: 1 } }, [undatedSample("ISO 2")])
+      : dryPage("ISO 1", 300, {
+        iso: { rows: 2, norm: 0, undated_norm: 2, allparts_norm: 1 },
+        ietf: { rows: 1, norm: 0, undated_norm: 1, allparts_norm: 1 },
+      }, [undatedSample("ISO 1")]);
+  };
+  await withStubApi(respond, async (baseUrl) => {
+    const { code, output } = await runScript(baseUrl, { DRY_RUN: "1" });
+    assert.equal(code, 0, output);
+    assert.deepEqual(dryRuns, ["1", "1"]);
+    const summary = JSON.parse(output.match(/^dry run summary: (.*)$/m)[1]);
+    assert.deepEqual(summary.changed, {
+      iso: { rows: 3, norm: 0, undated_norm: 3, allparts_norm: 2 },
+      ietf: { rows: 1, norm: 0, undated_norm: 1, allparts_norm: 1 },
+    });
+    assert.equal(summary.scanned, 302);
+    assert.deepEqual(summary.samples.map((s) => s.key), ["ISO 1", "ISO 2"]);
+    assert.match(output, /build-search dry run complete: 302 rows/);
+  });
+});
+
+test("without DRY_RUN the walk does not ask for a dry run", async () => {
+  const dryRuns = [];
+  const respond = (url) => {
+    dryRuns.push(url.searchParams.get("dry_run"));
+    return page(null, 3);
+  };
+  await withStubApi(respond, async (baseUrl) => {
+    const { code, output } = await runScript(baseUrl);
+    assert.equal(code, 0, output);
+    assert.deepEqual(dryRuns, [null]);
+    assert.doesNotMatch(output, /dry run summary/);
+  });
+});

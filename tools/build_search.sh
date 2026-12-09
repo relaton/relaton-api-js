@@ -15,8 +15,11 @@ RETRY_DELAY="${RETRY_DELAY:-5}"
 [[ "$MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || { echo "MAX_ATTEMPTS must be a positive integer" >&2; exit 1; }
 [[ "$RETRY_DELAY" =~ ^[0-9]+$ ]] || { echo "RETRY_DELAY must be a whole number of seconds" >&2; exit 1; }
 
+DRY_RUN="${DRY_RUN:-}"
 body_file=$(mktemp)
-trap 'rm -f "$body_file"' EXIT
+tally_file=$(mktemp)
+trap 'rm -f "$body_file" "$tally_file"' EXIT
+echo '{"scanned": 0, "changed": {}, "samples": []}' >"$tally_file"
 
 fetch_page() {
   local url=$1 attempt=1 delay=$RETRY_DELAY status
@@ -53,10 +56,28 @@ else:
 " "$resp" "$1" 2>/dev/null
 }
 
+add_to_tally() {
+  python3 -c "
+import json, sys
+tally_path, page = sys.argv[1], json.loads(sys.argv[2])
+with open(tally_path) as f:
+    tally = json.load(f)
+tally['scanned'] += int(page.get('scanned') or 0)
+for flavor, counts in (page.get('changed') or {}).items():
+    total = tally['changed'].setdefault(flavor, {'rows': 0, 'norm': 0, 'undated_norm': 0, 'allparts_norm': 0})
+    for column, n in counts.items():
+        total[column] = total.get(column, 0) + int(n)
+tally['samples'] = (tally['samples'] + list(page.get('samples') or []))[:20]
+with open(tally_path, 'w') as f:
+    json.dump(tally, f)
+" "$tally_file" "$resp"
+}
+
 cursor="${START_CURSOR:-}"
 total=0
 while :; do
   url="$BASE_URL/admin/build-search?limit=$LIMIT"
+  if [ "$DRY_RUN" = "1" ]; then url="$url&dry_run=1"; fi
   [ -n "$cursor" ] && url="$url&cursor=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$cursor")"
   resp=$(fetch_page "$url")
   if ! scanned=$(page_field scanned) || ! next=$(page_field nextCursor); then
@@ -64,8 +85,15 @@ while :; do
     exit 1
   fi
   total=$((total + scanned))
+  if [ "$DRY_RUN" = "1" ]; then add_to_tally; fi
   echo "cursor=${cursor:0:30} scanned=$scanned total=$total"
   [ -n "$next" ] || break
   cursor=$next
 done
-echo "build-search complete: $total rows"
+if [ "$DRY_RUN" = "1" ]; then
+  echo "dry run summary: $(cat "$tally_file")"
+  if [ -n "${DRY_RUN_REPORT:-}" ]; then cp "$tally_file" "$DRY_RUN_REPORT"; fi
+  echo "build-search dry run complete: $total rows"
+else
+  echo "build-search complete: $total rows"
+fi

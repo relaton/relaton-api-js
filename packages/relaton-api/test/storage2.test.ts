@@ -5,7 +5,7 @@ import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import { splitSqlStatements } from "./split-sql";
-import { getDocument, getDocumentByLookupKey } from "../src/lib/storage2";
+import { getDocument, getDocumentByDocid, getDocumentByLookupKey, searchDocumentPages } from "../src/lib/storage2";
 
 const DOC = {
   schema_version: "v1.5.6",
@@ -239,6 +239,54 @@ describe("POST /admin/ingest-v2/:flavor", () => {
       .toEqual([{ type: "published", on_date: "2015-09-22" }]);
     expect(await env.DB.prepare("SELECT year FROM documents_search WHERE key = 'ISO 9001:2015'").first("year"))
       .toBe(2015);
+  });
+});
+
+describe("getDocumentByDocid", () => {
+  const edition = (key: string, identifiers: { content: string; type: string; primary?: boolean }[]) => ({
+    key,
+    file: `data/${key.replace(/[^A-Za-z0-9]+/g, "-").toLowerCase()}.yaml`,
+    data: { ...DOC, docidentifier: identifiers },
+    keys: [key.replace(/\s+/g, "")],
+  });
+
+  it("picks the newest key when several documents share a non-primary identifier", async () => {
+    const res = await postChunk([
+      edition("ISO 7777:1987", [{ content: "ISO 7777:1987", type: "ISO", primary: true }, { content: "ISO 7777", type: "iso-undated" }]),
+      edition("ISO 7777:2020", [{ content: "ISO 7777:2020", type: "ISO", primary: true }, { content: "ISO 7777", type: "iso-undated" }]),
+      edition("ISO 7777:2008", [{ content: "ISO 7777:2008", type: "ISO", primary: true }, { content: "ISO 7777", type: "iso-undated" }]),
+    ]);
+    expect(res.status).toBe(200);
+    expect((await getDocumentByDocid(env.DB, "ISO 7777"))?.key).toBe("ISO 7777:2020");
+  });
+
+  it("prefers a primary identifier match over a non-primary one", async () => {
+    const res = await postChunk([
+      edition("ISO 7778", [{ content: "ISO 7778:2014", type: "ISO", primary: true }]),
+      edition("ISO 7778:2020", [{ content: "ISO 7778:2020", type: "ISO", primary: true }, { content: "ISO 7778:2014", type: "iso-reference" }]),
+    ]);
+    expect(res.status).toBe(200);
+    expect((await getDocumentByDocid(env.DB, "ISO 7778:2014"))?.key).toBe("ISO 7778");
+  });
+});
+
+describe("searchDocumentPages", () => {
+  it("filters by the year of documents_search, not by a date of another type", async () => {
+    const res = await postChunk([{
+      key: "ISO 7780:2011",
+      file: "data/iso-7780-2011.yaml",
+      data: {
+        ...DOC,
+        docidentifier: [{ content: "ISO 7780:2011", type: "ISO", primary: true }],
+        date: [{ type: "updated", at: "2019-05-01" }, { type: "published", at: "2011-03-01" }],
+      },
+      keys: ["ISO7780:2011"],
+    }]);
+    expect(res.status).toBe(200);
+    const keysFor = async (year: number) =>
+      (await searchDocumentPages(env.DB, { flavor: "iso", year, limit: 50 })).map((r) => r.key);
+    expect(await keysFor(2011)).toContain("ISO 7780:2011");
+    expect(await keysFor(2019)).not.toContain("ISO 7780:2011");
   });
 });
 

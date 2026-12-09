@@ -32,12 +32,6 @@ export const MAX_REFERENCES = 50;
 const CONCURRENCY = 10;
 const MAX_ALTERNATIVES = 10;
 
-// Edition ordering cannot use documents_search.year: the ingest leaves it
-// NULL across the corpus (production 2026-12-02: every ISO 9001 edition
-// row has year NULL), which silently disabled the current-edition check
-// and made `ORDER BY year DESC` arbitrary. The edition year is reliably
-// the trailing four digits of the corpus key ("ISO 9001:2015" → 2015), so
-// ordering and comparisons derive it from the key instead.
 const KEY_YEAR = "CASE WHEN key GLOB '*[0-9][0-9][0-9][0-9]' THEN CAST(substr(key, -4) AS INTEGER) ELSE -1 END";
 
 function keyYearOf(key: string): number {

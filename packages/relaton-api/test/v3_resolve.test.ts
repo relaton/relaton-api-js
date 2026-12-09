@@ -14,9 +14,9 @@ import type { Env } from "../src/env";
 // GET /v3/resolve (relaton-api-js#176): an id string -> the @pubid/pubid
 // grammar parse + candidate keys confirmed by the engine's subset match.
 // Discovery, never authority.
-const DOC = (id: string, type: string, year: string, title: string) => ({
+const DOC = (id: string, type: string, year: string, title: string, aliases: { content: string; type: string }[] = []) => ({
   doctype: "standard",
-  docidentifier: [{ content: id, type, primary: true }],
+  docidentifier: [{ content: id, type, primary: true }, ...aliases],
   title: [{ content: title, type: "main", language: ["en"] }],
   date: [{ type: "published", on: `${year}-01-01` }],
 });
@@ -29,7 +29,9 @@ function auth(init: RequestInit = {}): RequestInit {
   };
 }
 
-async function ingest(flavor: string, rows: { key: string; type: string; year: string; title: string }[]) {
+type IngestRow = { key: string; type: string; year: string; title: string; aliases?: { content: string; type: string }[] };
+
+async function ingest(flavor: string, rows: IngestRow[]) {
   const res = await SELF.fetch(`http://localhost/admin/ingest-v2/${flavor}`, auth({
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -41,7 +43,7 @@ async function ingest(flavor: string, rows: { key: string; type: string; year: s
       rows: rows.map((r) => ({
         key: r.key,
         file: `data/${r.key.replace(/[^A-Za-z0-9]+/g, "-").toLowerCase()}.yaml`,
-        data: DOC(r.key, r.type, r.year, r.title),
+        data: DOC(r.key, r.type, r.year, r.title, r.aliases),
         keys: [r.key.toUpperCase().replace(/\s+/g, "")],
       })),
       blobs: {},
@@ -222,6 +224,17 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     expect(keys.slice(0, 2)).toEqual(["ISO 9001:2015", "ISO 9001:2008"]);
     expect(body.candidates[0]!.match).toBe("undated");
     expect(body.candidates[0]!.score).toBeGreaterThan(body.candidates[1]!.score);
+  });
+
+  it("keeps the editions newest first when each carries the undated id as an alias", async () => {
+    const undated = [{ content: "ISO 7779", type: "iso-undated" }];
+    await ingest("iso", [
+      { key: "ISO 7779:1987", type: "ISO", year: "1987", title: "Alias family", aliases: undated },
+      { key: "ISO 7779:2015", type: "ISO", year: "2015", title: "Alias family", aliases: undated },
+      { key: "ISO 7779:2008", type: "ISO", year: "2008", title: "Alias family", aliases: undated },
+    ]);
+    const { body } = await resolve("q=ISO%207779");
+    expect(body.candidates.map((c) => c.key).slice(0, 3)).toEqual(["ISO 7779:2015", "ISO 7779:2008", "ISO 7779:1987"]);
   });
 
   it("lists supplements of a matched edition below the edition", async () => {

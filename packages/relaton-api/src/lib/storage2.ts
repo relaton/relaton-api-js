@@ -198,7 +198,7 @@ export async function getDocumentByDocid(db: D1Database, docid: string): Promise
     .prepare(
       `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
        FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key
-       WHERE i.raw = ?1 ORDER BY d.key LIMIT 1`,
+       WHERE i.raw = ?1 ORDER BY i.is_primary DESC, d.key DESC LIMIT 1`,
     )
     .bind(docid)
     .first<{ key: string; flavor: string; file: string; data: string; indexed_at: string }>();
@@ -260,7 +260,7 @@ export async function searchDocumentPages(
 
   if (opts.cursor) conditions.push(`d.key > ${bind(opts.cursor)}`);
   if (opts.flavor) conditions.push(`d.flavor = ${bind(opts.flavor)}`);
-  if (opts.year) conditions.push(`EXISTS (SELECT 1 FROM dates t WHERE t.document = d.key AND t.on_date LIKE ${bind(`${opts.year}%`)})`);
+  if (opts.year) conditions.push(`EXISTS (SELECT 1 FROM documents_search s WHERE s.key = d.key AND s.year = ${bind(opts.year)})`);
   if (opts.doctype) conditions.push(`JSON_EXTRACT(d.data, '$.doctype') = ${bind(opts.doctype)}`);
   if (opts.status) conditions.push(`JSON_EXTRACT(d.data, '$.status.stage') = ${bind(opts.status)}`);
   if (opts.q) conditions.push(`(EXISTS (SELECT 1 FROM titles t WHERE t.document = d.key AND t.text LIKE ${bind(`%${opts.q}%`)})

@@ -289,6 +289,67 @@ describe("produceV2Chunks", { timeout: 60_000 }, () => {
     expect(logs.some((m) => m.includes("carries no structured id"))).toBe(true);
   });
 
+  it("skips a second re-key that lands on an already-taken structured id", async () => {
+    // A catalogue can list one document under several rows (BSI sells
+    // digital and hardcopy rows of a standard); both printed keys collide
+    // AND both structured ids render identically. A second row would push
+    // the same (key, document) pair twice and trip doc_keys' primary key
+    // mid-import (the bsi-10 leg, 2026-12-10). The first re-key wins the
+    // id; the duplicate row skips until folded upstream.
+    const engine = {
+      parse: (ref: string) => ({
+        render: () => ref,
+        constructor: {
+          fromHash: (_h: Record<string, unknown>) => ({
+            render: () => "BS EN 50054 1.1.0",
+          }),
+        },
+      }),
+    };
+    const opts = options({
+      flavor: "bsi",
+      chunkSize: 10,
+      engine,
+    });
+    opts.fetchImpl = stubFetch(
+      {
+        "shard-00000.json": [
+          {
+            r: "BS EN 50054",
+            file: "data/digital.yaml",
+            id: { _type: "pubid:bsi:standard", number: "50054", edition: "1" },
+          },
+          {
+            r: "BS EN 50054",
+            file: "data/hardcopy.yaml",
+            id: { _type: "pubid:bsi:standard", number: "50054", edition: "1" },
+          },
+          {
+            r: "BS EN 50054",
+            file: "data/audio.yaml",
+            id: { _type: "pubid:bsi:standard", number: "50054", edition: "1" },
+          },
+        ],
+      },
+      {
+        "data/digital.yaml": YAML_DOC("BS EN 50054"),
+        "data/hardcopy.yaml": YAML_DOC("BS EN 50054"),
+        "data/audio.yaml": YAML_DOC("BS EN 50054"),
+      },
+    );
+    const logs: string[] = [];
+    const chunks = await collect({ ...opts, onProgress: (m) => logs.push(m) });
+    const rows = chunks.flatMap((c) => c.rows);
+    // The printed key survives once and the id is taken once: emitting the
+    // pair twice is the PK crash this guards.
+    const keys = rows.map((r) => r.key);
+    expect(keys).toContain("BS EN 50054");
+    expect(keys.filter((k) => k === "BS EN 50054 1.1.0")).toHaveLength(1);
+    expect(rows).toHaveLength(2);
+    // The duplicate was surfaced, not silent.
+    expect(logs.some((m) => m.startsWith("skipped duplicate re-key: data/audio.yaml"))).toBe(true);
+  });
+
   it("fails loudly when a shard cannot be fetched after backoff", async () => {
     const opts = options({ chunkSize: 10, retryDelaysMs: [1, 1, 1] });
     opts.fetchImpl = (async (input: string | URL) => {

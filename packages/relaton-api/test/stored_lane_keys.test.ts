@@ -21,12 +21,14 @@ describe("pubidFlavorOf", () => {
     expect(pubidFlavorOf("rfcs")).toBe("ietf");
     expect(pubidFlavorOf("rfcsubseries")).toBe("ietf");
     expect(pubidFlavorOf("iso")).toBe("iso");
+    expect(pubidFlavorOf("ccsds")).toBe("ccsds");
+    expect(pubidFlavorOf("etsi")).toBe("etsi");
   });
 
   it("gives no flavor for a collection with no worker grammar", () => {
     expect(pubidFlavorOf("eu")).toBeNull();
     expect(pubidFlavorOf("sae")).toBeNull();
-    expect(pubidFlavorOf("etsi")).toBeNull();
+    expect(pubidFlavorOf("calconnect")).toBeNull();
   });
 
   it("lists the same flavors as the worker engine", () => {
@@ -53,10 +55,23 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
     ["rfcs", "ietf", "RFC 2045", { undated: "RFC2045" }],
     ["itu", "itu", "ITU-T G.989.3 (05/2015)", { dated: "ITU-TG.989.3(05/2015)", undated: "ITU-TG.989.3" }],
     ["itu-r", "itu", "ITU-R BT.709-6 (06/2015)", { dated: "ITU-RBT.709-6(06/2015)", undated: "ITU-RBT.709-6" }],
-    ["nist", "nist", "NIST SP 800-53r5", { dated: "NISTSP800-53R5" }],
-    ["ieee", "ieee", "IEEE Std 802.3-2015", { dated: "IEEESTD802.3-2015", undated: "IEEESTD802.3" }],
+    ["nist", "nist", "NIST SP 800-53r5", { dated: "NISTSP800-53R5", undated: "NISTSP800-53R5", all_parts: "NISTSP800-53" }],
+    ["ieee", "ieee", "IEEE Std 802.3-2015", { dated: "IEEESTD802.3-2015", undated: "IEEESTD802.3", all_parts: "IEEESTD802" }],
     ["gost", "gost", "GOST R 1.0-2012", { undated: "GOSTR1.0" }],
+    ["gost", "gost", "GOST 5724-75", { undated: "GOST5724", all_parts: "GOST5724" }],
     ["jis", "jis", "JIS X 0208:1997", { undated: "JISX0208" }],
+    ["jis", "jis", "JIS A 1016-1:2026", { undated: "JISA1016-1", all_parts: "JISA1016" }],
+    ["w3c", "w3c", "W3C CR-2dcontext-20121217", { undated: "W3CCR-2DCONTEXT", all_parts: "W3CCR-2DCONTEXT" }],
+    ["ietf", "ietf", "draft-richards-fake-draft-00", {
+      undated: "DRAFT-RICHARDS-FAKE-DRAFT-00", all_parts: "DRAFT-RICHARDS-FAKE-DRAFT",
+    }],
+    ["easc", "easc", "ПМГ 02-93", { undated: "ПМГ02", all_parts: "ПМГ02" }],
+    ["nist", "nist", "FIPS PUB 100-1e1991", { undated: "FIPSPUB100-1E1991", all_parts: "FIPSPUB100-1" }],
+    ["etsi", "etsi", "ETSI ETR 108/A1 ed.1 (1995-08)", { undated: "ETSIETR108/A1ED.1", all_parts: "ETSIETR108/A1" }],
+    ["ccsds", "ccsds", "CCSDS 350.9-G-2", { dated: "CCSDS350.9-G-2", undated: "CCSDS350.9-G-2", all_parts: "CCSDS350-G" }],
+    ["etsi", "etsi", "ETSI EN 300 386 V1.5.1 (2010-10)", {
+      dated: "ETSIEN300386V1.5.1(2010-10)", undated: "ETSIEN300386V1.5.1", all_parts: "ETSIEN300386",
+    }],
   ];
 
   for (const [collection, pubidFlavor, docid, pins] of cases) {
@@ -72,8 +87,8 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
     const keys = await pubidKeys(docid, "3gpp");
     expect(keys).toEqual(await parsedKeys(docid, "tgpp"));
     expect(keys.dated).toBe("3GPPTR21.905:REL-10/10.0.0");
-    expect(keys.undated.startsWith("3GPP")).toBe(true);
-    expect(keys.all_parts.startsWith("3GPP")).toBe(true);
+    expect(keys.undated).toBe("3GPPTR21.905:REL-10/10.0.0");
+    expect(keys.all_parts).toBe("3GPPTR21.905");
   });
 
   it("gives the laneKeysFrom keys of a docid that does not parse", async () => {

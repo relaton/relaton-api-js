@@ -40,6 +40,8 @@ import { idfWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/idf/wo
 import { omgWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/omg/worker.js";
 import { nistWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/nist/worker.js";
 import { ieeeWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/ieee/worker.js";
+import { etsiWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/etsi/worker.js";
+import { ccsdsWorkerGrammarImplementation } from "@pubid/pubid/dist/flavors/ccsds/worker.js";
 import { initWorkerEngine } from "@pubid/pubid/dist/parg/worker.js";
 import { wrappedDocument } from "@pubid/pubid/dist/model/identifier.js";
 import { laneCanonicalOf } from "@pubid/pubid/dist/lane-keys.js";
@@ -107,6 +109,8 @@ const PARG_FACTORIES: [string, () => Promise<unknown>][] = [
   ["idf", idfWorkerGrammarImplementation],
   ["omg", omgWorkerGrammarImplementation],
   ["nist", nistWorkerGrammarImplementation],
+  ["etsi", etsiWorkerGrammarImplementation],
+  ["ccsds", ccsdsWorkerGrammarImplementation],
   ] as [string, WasmWorkerFactory][]).map(([flavor, make]): [string, () => Promise<unknown>] =>
     [flavor, () => make(parsanolWasm as unknown as never)]),
   ["ieee", () => ieeeWorkerGrammarImplementation({ wasm: parsanolWasm as unknown as never })],

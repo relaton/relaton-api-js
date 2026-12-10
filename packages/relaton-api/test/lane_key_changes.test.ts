@@ -30,7 +30,7 @@ describe("tallyStoredRows", { timeout: 60_000 }, () => {
     { key: "ISO 19115:2003", flavor: "iso", docid: "ISO 19115:2003", norm: "ISO19115:2003", undated_norm: "ISO5", allparts_norm: "ISO5" },
     { key: "RFC 2045", flavor: "ietf", docid: "RFC 2045", norm: "RFC2045", undated_norm: "RFC", allparts_norm: "RFC" },
     { key: "3GPP TR 21.905:REL-10/10.0.0", flavor: "3gpp", docid: null,
-      norm: "3GPPTR21.905:REL-10/10.0.0", undated_norm: "3GPPTR21.905:REL-10/10.0.0", allparts_norm: "3GPPTR21.905:REL-10/10.0.0" },
+      norm: "3GPPTR21.905:REL-10/10.0.0", undated_norm: "3GPPTR21.905:REL-10/10.0.0", allparts_norm: "3GPPTR21.905" },
   ];
 
   it("walks the pages by key and counts the changed keys by flavor and column", async () => {

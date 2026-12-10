@@ -15,11 +15,15 @@ const PINS = [
   ["itu", "ITU-T G.989.3 (05/2015)", { dated: "ITU-TG.989.3(05/2015)", undated: "ITU-TG.989.3" }],
   ["itu-r", "ITU-R BT.709-6 (06/2015)", { dated: "ITU-RBT.709-6(06/2015)", undated: "ITU-RBT.709-6" }],
   ["nist", "NIST SP 800-53r5", { dated: "NISTSP800-53R5" }],
-  ["ieee", "IEEE Std 802.3-2015", { dated: "IEEESTD802.3-2015", undated: "IEEESTD802.3" }],
+  ["ieee", "IEEE Std 802.3-2015", { dated: "IEEESTD802.3-2015", undated: "IEEESTD802.3", all_parts: "IEEESTD802" }],
   ["gost", "GOST R 1.0-2012", { undated: "GOSTR1.0" }],
   ["jis", "JIS X 0208:1997", { undated: "JISX0208" }],
   ["3gpp", "3GPP TR 21.905:REL-10/10.0.0", {
-    dated: "3GPPTR21.905:REL-10/10.0.0", undated: "3GPPTR21.905:REL-10/10.0.0", all_parts: "3GPPTR21.905:REL-10/10.0.0",
+    dated: "3GPPTR21.905:REL-10/10.0.0", undated: "3GPPTR21.905:REL-10/10.0.0", all_parts: "3GPPTR21.905",
+  }],
+  ["ccsds", "CCSDS 350.9-G-2", { dated: "CCSDS350.9-G-2", undated: "CCSDS350.9-G-2", all_parts: "CCSDS350-G" }],
+  ["etsi", "ETSI EN 300 386 V1.5.1 (2010-10)", {
+    dated: "ETSIEN300386V1.5.1(2010-10)", undated: "ETSIEN300386V1.5.1", all_parts: "ETSIEN300386",
   }],
 ];
 

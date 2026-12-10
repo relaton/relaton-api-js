@@ -374,13 +374,24 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
 
   // The deferred collision rows, re-keyed edition-bearing from their
   // structured ids. Their documents are already fetched; they ride the
-  // same chunk machinery and inherit the final flag.
+  // same chunk machinery and inherit the final flag. A catalogue can list
+  // the same document under several rows (BSI sells digital and hardcopy
+  // rows of one standard) — those re-key to the SAME structured id, and a
+  // second row would emit its (key, document) pair twice and trip
+  // doc_keys' primary key; the first re-key wins the id, the rest skip
+  // until those rows are folded into their duplicates upstream.
+  const rekeyed = new Set<string>();
   for (const { row, data } of deferred) {
     const idKey = await keyFromIdHash(engine, row.idHash, row.r || keyFromDoc(data));
     if (!idKey) {
       log(`skipped: ${row.file} collided and carries no structured id to re-key from`);
       continue;
     }
+    if (rekeyed.has(normKey(idKey))) {
+      log(`skipped duplicate re-key: ${row.file} -> ${idKey} (already taken)`);
+      continue;
+    }
+    rekeyed.add(normKey(idKey));
     if (!chunk || chunk.rows.length >= chunkSize) {
       if (chunk) yield chunk;
       chunk = { flavor: opts.flavor, repo: `relaton/relaton-data-${opts.flavor}`, rows: [], blobs: {} };

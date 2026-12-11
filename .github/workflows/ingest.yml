@@ -176,9 +176,14 @@ jobs:
             # whose upstream has not moved (#234). A hiccup here is non-
             # fatal: the skip stands either way.
             now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-            npx wrangler d1 execute "$TARGET" --remote \
-              --command "UPDATE flavors_v2 SET indexed_at = '$now' WHERE flavor = '${FLAVOR}'" \
-              --yes 2>/dev/null || true
+            # Both lanes: the skip writes nothing else, so the reader lane
+            # (whichever database currently serves) must see the stamp
+            # without waiting for the next promotion.
+            for db in api-relaton-org api-relaton-org-shadow; do
+              npx wrangler d1 execute "$db" --remote \
+                --command "UPDATE flavors_v2 SET indexed_at = '$now' WHERE flavor = '${FLAVOR}'" \
+                --yes 2>/dev/null || true
+            done
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -430,9 +435,14 @@ jobs:
             # whose upstream has not moved (#234). A hiccup here is non-
             # fatal: the skip stands either way.
             now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-            npx wrangler d1 execute "$TARGET" --remote \
-              --command "UPDATE flavors_v2 SET indexed_at = '$now' WHERE flavor = '${FLAVOR}'" \
-              --yes 2>/dev/null || true
+            # Both lanes: the skip writes nothing else, so the reader lane
+            # (whichever database currently serves) must see the stamp
+            # without waiting for the next promotion.
+            for db in api-relaton-org api-relaton-org-shadow; do
+              npx wrangler d1 execute "$db" --remote \
+                --command "UPDATE flavors_v2 SET indexed_at = '$now' WHERE flavor = '${FLAVOR}'" \
+                --yes 2>/dev/null || true
+            done
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi

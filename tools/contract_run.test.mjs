@@ -49,17 +49,20 @@ test("a pass reports the status and the time", async () => {
   assert.match(output, /^ok {3}collection \[200, \d+ ms\]$/m);
 });
 
-test("an overloaded 503 is tried once more and passes on a correct answer", async () => {
+test("an overloaded 503 is tried twice more and passes on a correct answer", async () => {
   const { code, output, calls } = await runAgainst([problem(OVERLOADED, 503), OK]);
   assert.equal(code, 0);
   assert.equal(calls, 2);
   assert.match(output, /^ok {3}collection \[200, \d+ ms, retried after 503 .*overloaded\]$/m);
 });
 
-test("an overloaded 503 on the second try fails with the problem type", async () => {
+test("an overloaded 503 is retried the documented backoff twice, then fails with the problem type", async () => {
   const { code, output, calls } = await runAgainst([problem(OVERLOADED, 503)]);
   assert.equal(code, 1);
-  assert.equal(calls, 2);
+  // 1 initial call + RETRY_ATTEMPTS (2): an import window holds the
+  // database for minutes, so a single 15 s-bound retry landed mid-window
+  // and failed whichever fixtures crossed it (relaton-api-js#235).
+  assert.equal(calls, 3);
   assert.match(output, /^FAIL collection .*\n {5}status 503 != 200 \(https:\/\/api\.relaton\.org\/problems\/overloaded, \d+ ms\)$/m);
 });
 

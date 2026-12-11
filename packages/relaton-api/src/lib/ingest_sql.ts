@@ -34,6 +34,7 @@ export interface IngestChunkLike {
   relatonVersion?: string;
   rows: IngestRow[];
   blobs: Record<string, string>;
+  aliasKeys?: { key: string; document: string }[];
 }
 
 export interface SqlStatement {
@@ -201,7 +202,9 @@ export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string
   stmts.push(...multiRowInsert(
     "doc_keys",
     ["key", "document"],
-    chunk.rows.flatMap((r) => r.keys.map((k) => [k, r.key])),
+    chunk.rows
+      .flatMap((r) => r.keys.map((k) => [k, r.key]))
+      .concat((chunk.aliasKeys ?? []).map((a) => [a.key, a.document])),
   ));
 
   const projected: [string, string[], unknown[][]][] = [

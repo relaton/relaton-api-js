@@ -289,6 +289,56 @@ describe("produceV2Chunks", { timeout: 60_000 }, () => {
     expect(logs.some((m) => m.includes("carries no structured id"))).toBe(true);
   });
 
+  it("keeps an alias key of a shared file as a doc_keys mapping (IANA registry aliases)", async () => {
+    // The IANA machine index maps TWO keys to one file: the structured
+    // spelling and the contract's alias spelling ("IANA rpki-signed-objects").
+    // The duplicate-file skip used to drop the alias key entirely, so
+    // /v3/documents/IANA rpki-signed-objects 404'd while the dataset was
+    // healthy (relaton-api-js#235).
+    const opts = options({
+      chunkSize: 10,
+    });
+    opts.fetchImpl = stubFetch(
+      {
+        "shard-00000.json": [
+          { r: "IANA rpki signed-objects", file: "data/rpki-signed-objects.yaml" },
+          { r: "IANA rpki-signed-objects", file: "data/rpki-signed-objects.yaml" },
+        ],
+      },
+      { "data/rpki-signed-objects.yaml": YAML_DOC("IANA rpki signed-objects") },
+    );
+    const logs: string[] = [];
+    const chunks = await collect({ ...opts, onProgress: (m) => logs.push(m) });
+    const rows = chunks.flatMap((c) => c.rows);
+    // One document row; the alias rides its keys.
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.key).toBe("IANA rpki signed-objects");
+    expect(rows[0]!.keys).toContain("IANARPKI-SIGNED-OBJECTS");
+    expect(logs.some((m) => m.startsWith("alias key:"))).toBe(true);
+  });
+
+  it("carries an alias key across the chunk boundary via aliasKeys", async () => {
+    // The alias row arrives after its winner's chunk was yielded: it rides
+    // the NEXT chunk's aliasKeys as a doc_keys-only mapping.
+    const opts = options({
+      chunkSize: 1,
+    });
+    opts.fetchImpl = stubFetch(
+      {
+        "shard-00000.json": [
+          { r: "IANA rpki signed-objects", file: "data/a.yaml" },
+          { r: "IANA other", file: "data/b.yaml" },
+          { r: "IANA rpki-signed-objects", file: "data/a.yaml" },
+        ],
+      },
+      { "data/a.yaml": YAML_DOC("IANA rpki signed-objects"), "data/b.yaml": YAML_DOC("IANA other") },
+    );
+    const chunks = await collect({ ...opts });
+    expect(chunks[0]!.rows.map((r) => r.key)).toEqual(["IANA rpki signed-objects"]);
+    expect(chunks[1]!.rows.map((r) => r.key)).toEqual(["IANA other"]);
+    expect(chunks[1]!.aliasKeys).toEqual([{ key: "IANARPKI-SIGNED-OBJECTS", document: "IANA rpki signed-objects" }]);
+  });
+
   it("skips a second re-key that lands on an already-taken structured id", async () => {
     // A catalogue can list one document under several rows (BSI sells
     // digital and hardcopy rows of a standard); both printed keys collide

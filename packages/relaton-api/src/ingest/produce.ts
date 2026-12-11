@@ -76,6 +76,7 @@ export interface V2Chunk {
   lastModified?: string | null;
   rows: { key: string; file: string; data: Record<string, unknown>; keys: string[] }[];
   blobs: Record<string, string>;
+  aliasKeys?: { key: string; document: string }[];
 }
 
 export interface ProduceOptions {
@@ -296,14 +297,35 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
   }
 
   // Some datasets map several keys to one file (IANA sub-registries live
-  // inside the registry document); the first key wins the document, the
-  // rest skip until those data repos split their files.
-  const seenFiles = new Set<string>();
+  // inside the registry document, and one row can be the contract's
+  // alias spelling of another — "IANA rpki-signed-objects" is the same
+  // file as "IANA rpki signed-objects"). The first key wins the document;
+  // the rest keep their keys as doc_keys aliases pointing at the winning
+  // document, so an alias spelling still resolves. A winner whose chunk
+  // was already yielded takes its aliases in the next chunk's aliasKeys
+  // (doc_keys-only rows, no document rewrite).
+  const fileOwners = new Map<string, { rowKey: string; row?: { keys: string[] } }>();
   const seenKeys = new Map<string, string>();
   const deferred: { row: { r: string; idHash?: Record<string, unknown>; file: string }; data: Record<string, unknown> }[] = [];
-
+  let aliasKeys: { key: string; document: string }[] = [];
   let chunk: V2Chunk | null = null;
   let completed = true;
+  // A chunk flush drops the rows' live references from the file-ownership
+  // map: an alias arriving later can no longer mutate an already-yielded
+  // row and rides the next chunk's aliasKeys instead.
+  const flushChunk = (): V2Chunk | null => {
+    if (!chunk) return null;
+    for (const r of chunk.rows) {
+      const owner = fileOwners.get(r.file);
+      if (owner && owner.row === r) owner.row = undefined;
+    }
+    chunk.aliasKeys = aliasKeys;
+    aliasKeys = [];
+    const flushedChunk = chunk;
+    chunk = null;
+    return flushedChunk;
+  };
+
   // Resume skips rows, not fetches: from_chunk counts chunks, and chunk N
   // is exactly rows [N*chunkSize, (N+1)*chunkSize) of the deterministic
   // walk, so every row before fromChunk*chunkSize is already in storage
@@ -335,14 +357,23 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
       if (data === null) continue; // resumed-over row: already in storage
       if (remaining <= 0) break;
       remaining -= 1;
-      if (seenFiles.has(row.file)) {
-        log(`skipped duplicate file: ${row.file} (${row.r})`);
-        continue;
-      }
-      seenFiles.add(row.file);
       const key = row.r || keyFromDoc(data);
       if (!key) {
         log(`skipped: no key derivable for ${row.file}`);
+        continue;
+      }
+      const owner = fileOwners.get(row.file);
+      if (owner) {
+        // An alias spelling of an already-claimed file: its key rides the
+        // winning document's doc_keys mapping instead of being dropped
+        // (the contract resolves dataset aliases through doc_keys).
+        const nkAlias = normKey(key);
+        if (owner.row) {
+          owner.row.keys.push(nkAlias);
+        } else {
+          aliasKeys.push({ key: nkAlias, document: owner.rowKey });
+        }
+        log(`alias key: ${row.file} (${nkAlias} -> ${owner.rowKey})`);
         continue;
       }
       // Editions of one document print the same docid, so their printed
@@ -353,18 +384,21 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
       // pubid engine. Non-colliding flavors keep the printed key exactly
       // as before.
       const nk = normKey(key);
-      const owner = seenKeys.get(nk);
-      if (owner !== undefined) {
+      const keyOwner = seenKeys.get(nk);
+      if (keyOwner !== undefined) {
         deferred.push({ row, data });
-        log(`deferred: ${row.file} (printed key ${nk} collides with ${owner}; re-keys from its id)`);
+        log(`deferred: ${row.file} (printed key ${nk} collides with ${keyOwner}; re-keys from its id)`);
         continue;
       }
       seenKeys.set(nk, row.file);
       if (!chunk || chunk.rows.length >= chunkSize) {
-        if (chunk) yield chunk;
+        const flushedChunk = flushChunk();
+        if (flushedChunk) yield flushedChunk;
         chunk = { flavor: opts.flavor, repo: `relaton/relaton-data-${opts.flavor}`, rows: [], blobs: {} };
       }
-      chunk.rows.push({ key, file: row.file, data, keys: [normKey(key)] });
+      const newRow = { key, file: row.file, data, keys: [normKey(key)] };
+      chunk.rows.push(newRow);
+      fileOwners.set(row.file, { rowKey: newRow.key, row: newRow });
     }
     if (remaining <= 0) {
       completed = false;
@@ -393,17 +427,19 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
     }
     rekeyed.add(normKey(idKey));
     if (!chunk || chunk.rows.length >= chunkSize) {
-      if (chunk) yield chunk;
+      const flushedChunk = flushChunk();
+      if (flushedChunk) yield flushedChunk;
       chunk = { flavor: opts.flavor, repo: `relaton/relaton-data-${opts.flavor}`, rows: [], blobs: {} };
     }
     log(`re-keyed: ${row.file} -> ${idKey}`);
     chunk.rows.push({ key: idKey, file: row.file, data, keys: [normKey(idKey)] });
   }
 
-  if (chunk) {
+  const last = flushChunk();
+  if (last) {
     // A truncated run must not stamp `final`: the wave's ghost cleanup
     // would delete every row the truncation never reached.
-    chunk.final = completed;
-    yield chunk;
+    last.final = completed;
+    yield last;
   }
 }

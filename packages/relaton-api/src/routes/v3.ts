@@ -529,7 +529,10 @@ v3Routes.openapi(statusRoute, async (c) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (isRetryableReadError(message)) {
-      return c.json(retryableReadProblem(message), 503, { "Retry-After": String(RETRY_AFTER_SECONDS) });
+      return c.json(retryableReadProblem(message), 503, {
+        "Retry-After": String(RETRY_AFTER_SECONDS),
+        "content-type": "application/problem+json",
+      });
     }
     throw err;
   }

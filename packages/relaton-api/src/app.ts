@@ -183,6 +183,9 @@ export function createApp(configInput: unknown = {}) {
     if (isRetryableReadError(err.message)) {
       return c.json(retryableReadProblem(err.message), 503, {
         "Retry-After": String(RETRY_AFTER_SECONDS),
+        // RFC 9457 media type: consumers (and the contract runner's retry
+        // classifier) read the problem by this header, not the body shape
+        "content-type": "application/problem+json",
       });
     }
     return c.text(`Internal server error: ${err.message}`, 500);

@@ -289,20 +289,29 @@ describe("produceV2Chunks", { timeout: 60_000 }, () => {
     expect(logs.some((m) => m.includes("carries no structured id"))).toBe(true);
   });
 
-  it("keeps an alias key of a shared file as a doc_keys mapping (IANA registry aliases)", async () => {
+  it("keeps an alias spelling of a shared file as a doc_keys mapping (IANA registries)", async () => {
     // The IANA machine index maps TWO keys to one file: the structured
     // spelling and the contract's alias spelling ("IANA rpki-signed-objects").
     // The duplicate-file skip used to drop the alias key entirely, so
     // /v3/documents/IANA rpki-signed-objects 404'd while the dataset was
-    // healthy (relaton-api-js#235).
-    const opts = options({
-      chunkSize: 10,
-    });
+    // healthy (relaton-api-js#235). The alias renders from the row's
+    // structured id after the walk.
+    const engine = {
+      parse: (ref: string) => ({
+        render: () => ref,
+        constructor: {
+          fromHash: (h: Record<string, unknown>) => ({
+            render: () => (h.sub_registry ? `IANA rpki ${h.sub_registry as string}` : "IANA rpki-signed-objects"),
+          }),
+        },
+      }),
+    };
+    const opts = options({ chunkSize: 10, engine });
     opts.fetchImpl = stubFetch(
       {
         "shard-00000.json": [
-          { r: "IANA rpki signed-objects", file: "data/rpki-signed-objects.yaml" },
-          { r: "IANA rpki-signed-objects", file: "data/rpki-signed-objects.yaml" },
+          { r: "IANA rpki signed-objects", file: "data/rpki-signed-objects.yaml", id: { _type: "x", sub_registry: "signed-objects" } },
+          { r: "IANA rpki-signed-objects", file: "data/rpki-signed-objects.yaml", id: { _type: "x" } },
         ],
       },
       { "data/rpki-signed-objects.yaml": YAML_DOC("IANA rpki signed-objects") },
@@ -310,33 +319,40 @@ describe("produceV2Chunks", { timeout: 60_000 }, () => {
     const logs: string[] = [];
     const chunks = await collect({ ...opts, onProgress: (m) => logs.push(m) });
     const rows = chunks.flatMap((c) => c.rows);
-    // One document row; the alias rides its keys.
+    // One document row; the alias spelling rides the final chunk's
+    // aliasKeys as a doc_keys-only mapping onto it.
     expect(rows).toHaveLength(1);
     expect(rows[0]!.key).toBe("IANA rpki signed-objects");
-    expect(rows[0]!.keys).toContain("IANARPKI-SIGNED-OBJECTS");
+    const aliases = chunks.flatMap((c) => c.aliasKeys ?? []);
+    expect(aliases).toEqual([{ key: "IANARPKI-SIGNED-OBJECTS", document: "IANA rpki signed-objects" }]);
     expect(logs.some((m) => m.startsWith("alias key:"))).toBe(true);
   });
 
-  it("carries an alias key across the chunk boundary via aliasKeys", async () => {
-    // The alias row arrives after its winner's chunk was yielded: it rides
-    // the NEXT chunk's aliasKeys as a doc_keys-only mapping.
-    const opts = options({
-      chunkSize: 1,
-    });
+  it("drops a shared-file row whose rendering is the document's own key", async () => {
+    // Many IANA files carry two rows whose structured ids render ONE
+    // document; a second mapping with the same token would trip doc_keys'
+    // (key, document) primary key mid-import.
+    const engine = {
+      parse: (ref: string) => ({
+        render: () => ref,
+        constructor: { fromHash: (_h: Record<string, unknown>) => ({ render: () => "IANA rpki signed-objects" }) },
+      }),
+    };
+    const opts = options({ chunkSize: 10, engine });
     opts.fetchImpl = stubFetch(
       {
         "shard-00000.json": [
-          { r: "IANA rpki signed-objects", file: "data/a.yaml" },
-          { r: "IANA other", file: "data/b.yaml" },
-          { r: "IANA rpki-signed-objects", file: "data/a.yaml" },
+          { r: "IANA rpki signed-objects", file: "data/rpki-signed-objects.yaml", id: { _type: "x" } },
+          { r: "IANA rpki signed-objects", file: "data/rpki-signed-objects.yaml", id: { _type: "x" } },
         ],
       },
-      { "data/a.yaml": YAML_DOC("IANA rpki signed-objects"), "data/b.yaml": YAML_DOC("IANA other") },
+      { "data/rpki-signed-objects.yaml": YAML_DOC("IANA rpki signed-objects") },
     );
-    const chunks = await collect({ ...opts });
-    expect(chunks[0]!.rows.map((r) => r.key)).toEqual(["IANA rpki signed-objects"]);
-    expect(chunks[1]!.rows.map((r) => r.key)).toEqual(["IANA other"]);
-    expect(chunks[1]!.aliasKeys).toEqual([{ key: "IANARPKI-SIGNED-OBJECTS", document: "IANA rpki signed-objects" }]);
+    const logs: string[] = [];
+    const chunks = await collect({ ...opts, onProgress: (m) => logs.push(m) });
+    expect(chunks.flatMap((c) => c.rows)).toHaveLength(1);
+    expect(chunks.flatMap((c) => c.aliasKeys ?? [])).toEqual([]);
+    expect(logs.some((m) => m.startsWith("skipped alias key:"))).toBe(true);
   });
 
   it("skips a second re-key that lands on an already-taken structured id", async () => {

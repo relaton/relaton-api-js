@@ -18,7 +18,12 @@ const RETRYABLE_PROBLEMS = new Set([
   "https://api.relaton.org/problems/overloaded",
   "https://api.relaton.org/problems/importing",
 ]);
-const MAX_RETRY_WAIT_SECONDS = 15;
+// The API answers a retryable 503 with Retry-After: 60 - its own documented
+// backoff. Waiting less re-reads mid-window (an import can hold the database
+// minutes), so the runner sleeps what it is told, and tries again; two
+// retries outlast any ordinary import window.
+const RETRY_ATTEMPTS = 2;
+const FALLBACK_RETRY_WAIT_SECONDS = 15;
 
 async function call(url, init) {
   const started = performance.now();
@@ -40,7 +45,7 @@ function problemTypeOf(res, body) {
 function retryWaitMs(res) {
   const header = res.headers.get("retry-after");
   const seconds = header === null ? Number.NaN : Number(header);
-  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds, MAX_RETRY_WAIT_SECONDS) * 1000 : MAX_RETRY_WAIT_SECONDS * 1000;
+  return (Number.isFinite(seconds) && seconds >= 0 ? seconds : FALLBACK_RETRY_WAIT_SECONDS) * 1000;
 }
 
 function isRetryable(answer) {
@@ -63,7 +68,12 @@ for (const fixture of fixtures) {
     }
     let answer = await call(url, init);
     let retried = null;
-    if (isRetryable(answer) && answer.res.status !== fixture.expect?.status) {
+    for (
+      let attempt = 0;
+      attempt < RETRY_ATTEMPTS &&
+      isRetryable(answer) && answer.res.status !== fixture.expect?.status;
+      attempt++
+    ) {
       retried = `retried after ${answer.res.status} ${answer.problemType}`;
       await new Promise((resolve) => setTimeout(resolve, retryWaitMs(answer.res)));
       answer = await call(url, init);

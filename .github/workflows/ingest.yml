@@ -169,6 +169,16 @@ jobs:
           if [ -n "$sha" ] && [ -n "$stored" ] && [ "$sha" == "$stored" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "${FLAVOR}: index generation unchanged since the last full wave - skipping"
+            # The skip still VERIFIES freshness: touch indexed_at so the
+            # census's age SLA measures "last verified", not "last change".
+            # An unchanged dataset is not a stale one - without this the
+            # weekly sweep cannot clear the freshness tracker for flavors
+            # whose upstream has not moved (#234). A hiccup here is non-
+            # fatal: the skip stands either way.
+            now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            npx wrangler d1 execute "$TARGET" --remote \
+              --command "UPDATE flavors_v2 SET indexed_at = '$now' WHERE flavor = '${FLAVOR}'" \
+              --yes 2>/dev/null || true
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -413,6 +423,16 @@ jobs:
           if [ -n "$sha" ] && [ -n "$stored" ] && [ "$sha" == "$stored" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "${FLAVOR}: index generation unchanged since the last full wave - skipping"
+            # The skip still VERIFIES freshness: touch indexed_at so the
+            # census's age SLA measures "last verified", not "last change".
+            # An unchanged dataset is not a stale one - without this the
+            # weekly sweep cannot clear the freshness tracker for flavors
+            # whose upstream has not moved (#234). A hiccup here is non-
+            # fatal: the skip stands either way.
+            now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            npx wrangler d1 execute "$TARGET" --remote \
+              --command "UPDATE flavors_v2 SET indexed_at = '$now' WHERE flavor = '${FLAVOR}'" \
+              --yes 2>/dev/null || true
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi

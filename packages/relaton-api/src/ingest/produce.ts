@@ -304,7 +304,8 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
   // document, so an alias spelling still resolves. A winner whose chunk
   // was already yielded takes its aliases in the next chunk's aliasKeys
   // (doc_keys-only rows, no document rewrite).
-  const fileOwners = new Map<string, { rowKey: string; row?: { keys: string[] } }>();
+  const fileOwners = new Map<string, { rowKey: string }>();
+  const fileAliases: { row: { r: string; idHash?: Record<string, unknown>; file: string }; seed: string; document: string }[] = [];
   const seenKeys = new Map<string, string>();
   const deferred: { row: { r: string; idHash?: Record<string, unknown>; file: string }; data: Record<string, unknown> }[] = [];
   let aliasKeys: { key: string; document: string }[] = [];
@@ -315,10 +316,6 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
   // row and rides the next chunk's aliasKeys instead.
   const flushChunk = (): V2Chunk | null => {
     if (!chunk) return null;
-    for (const r of chunk.rows) {
-      const owner = fileOwners.get(r.file);
-      if (owner && owner.row === r) owner.row = undefined;
-    }
     chunk.aliasKeys = aliasKeys;
     aliasKeys = [];
     const flushedChunk = chunk;
@@ -364,16 +361,13 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
       }
       const owner = fileOwners.get(row.file);
       if (owner) {
-        // An alias spelling of an already-claimed file: its key rides the
-        // winning document's doc_keys mapping instead of being dropped
-        // (the contract resolves dataset aliases through doc_keys).
-        const nkAlias = normKey(key);
-        if (owner.row) {
-          owner.row.keys.push(nkAlias);
-        } else {
-          aliasKeys.push({ key: nkAlias, document: owner.rowKey });
-        }
-        log(`alias key: ${row.file} (${nkAlias} -> ${owner.rowKey})`);
+        // An alias spelling of an already-claimed file (the IANA index
+        // lists one registry's structured and alias spellings against one
+        // file). Its lookup token comes from the row's STRUCTURED id - the
+        // document's own docid is the winner's - and rides the winning
+        // document's doc_keys mapping. Rendered after the walk, where the
+        // pubid engine is awaited.
+        fileAliases.push({ row, seed: key, document: owner.rowKey });
         continue;
       }
       // Editions of one document print the same docid, so their printed
@@ -398,7 +392,7 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
       }
       const newRow = { key, file: row.file, data, keys: [normKey(key)] };
       chunk.rows.push(newRow);
-      fileOwners.set(row.file, { rowKey: newRow.key, row: newRow });
+      fileOwners.set(row.file, { rowKey: newRow.key });
     }
     if (remaining <= 0) {
       completed = false;
@@ -433,6 +427,23 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
     }
     log(`re-keyed: ${row.file} -> ${idKey}`);
     chunk.rows.push({ key: idKey, file: row.file, data, keys: [normKey(idKey)] });
+  }
+
+  // The shared-file alias keys, rendered from the rows' structured ids.
+  // A row whose rendering is empty or equals its document's own key adds
+  // no second mapping (doc_keys' (key, document) primary key rejects it;
+  // the IANA index's rows often render one document).
+  const takenTokens = new Set<string>();
+  for (const { row, seed, document: doc } of fileAliases) {
+    const rendered = (row.idHash && (await keyFromIdHash(engine, row.idHash, seed || doc))) || "";
+    const nkAlias = normKey(rendered);
+    if (!nkAlias || nkAlias === normKey(doc) || takenTokens.has(nkAlias)) {
+      log(`skipped alias key: ${row.file} (${nkAlias || "no id"} is the document's own key)`);
+      continue;
+    }
+    takenTokens.add(nkAlias);
+    aliasKeys.push({ key: nkAlias, document: doc });
+    log(`alias key: ${row.file} (${nkAlias} -> ${doc})`);
   }
 
   const last = flushChunk();

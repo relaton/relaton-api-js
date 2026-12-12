@@ -7,6 +7,7 @@ import { lastPublisherKey, normKey, undatedKey } from "../pubid/keys.ts";
 import { lanesFor, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import { fuseLanes, RANK_CONTRACT, type RankedLanes } from "./rank";
 import { identifierCandidateRows } from "./resolve";
+import { multiRealizationFlavorsByKey } from "./realizations";
 import { ftsPhrase } from "./collection_search";
 
 const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
@@ -221,6 +222,7 @@ export interface RankedHit {
   pinned: boolean;
   lanes: RankedLanes;
   highlight?: string;
+  realizations?: string[];
 }
 
 export interface RankedResult {
@@ -387,7 +389,12 @@ export async function rankedSearch(
     { yearOf: (k) => rows.get(k)?.year ?? null },
   );
 
-  const items = fused.slice(p.offset, p.offset + p.limit).map((h): RankedHit => {
+  const pageHits = fused.slice(p.offset, p.offset + p.limit);
+  const realizationsByKey = await multiRealizationFlavorsByKey(
+    db,
+    pageHits.map((h) => ({ key: h.key, flavor: rows.get(h.key)!.flavor })),
+  );
+  const items = pageHits.map((h): RankedHit => {
     const row = rows.get(h.key)!;
     const hit: RankedHit = {
       key: h.key, flavor: row.flavor, docid: row.docid, title: row.title, year: row.year,
@@ -395,6 +402,8 @@ export async function rankedSearch(
     };
     const highlight = highlights.get(h.key);
     if (highlight) hit.highlight = highlight;
+    const realizations = realizationsByKey.get(h.key);
+    if (realizations) hit.realizations = realizations;
     return hit;
   });
 

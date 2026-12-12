@@ -342,14 +342,30 @@ export async function listFlavorKeys(
   db: D1Database,
   opts: { flavor: string; cursor: string | null; limit: number },
 ): Promise<{ keys: string[]; total: number } | null> {
-  const [page, flavor] = await db.batch([
-    db.prepare("SELECT key FROM documents_v2 WHERE flavor = ?1 AND key > ?2 ORDER BY key LIMIT ?3")
-      .bind(opts.flavor, opts.cursor ?? "", opts.limit + 1),
-    db.prepare("SELECT doc_count FROM flavors_v2 WHERE flavor = ?1").bind(opts.flavor),
-  ]);
-  const row = (flavor!.results ?? [])[0] as { doc_count: number } | undefined;
+  const cursor = opts.cursor ?? "";
+  let pageRes: D1Result<unknown> | undefined;
+  let flavorRes: D1Result<unknown> | undefined;
+  try {
+    [pageRes, flavorRes] = await db.batch([
+      db.prepare(
+        `SELECT key FROM (
+           SELECT key FROM documents_v2 WHERE flavor = ?1 AND key > ?2
+           UNION
+           SELECT key FROM document_realizations WHERE flavor = ?1 AND key > ?2
+         ) ORDER BY key LIMIT ?3`,
+      ).bind(opts.flavor, cursor, opts.limit + 1),
+      db.prepare("SELECT doc_count FROM flavors_v2 WHERE flavor = ?1").bind(opts.flavor),
+    ]);
+  } catch {
+    [pageRes, flavorRes] = await db.batch([
+      db.prepare("SELECT key FROM documents_v2 WHERE flavor = ?1 AND key > ?2 ORDER BY key LIMIT ?3")
+        .bind(opts.flavor, cursor, opts.limit + 1),
+      db.prepare("SELECT doc_count FROM flavors_v2 WHERE flavor = ?1").bind(opts.flavor),
+    ]);
+  }
+  const row = (flavorRes!.results ?? [])[0] as { doc_count: number } | undefined;
   if (!row) return null;
-  return { keys: ((page!.results ?? []) as { key: string }[]).map((r) => r.key), total: row.doc_count };
+  return { keys: ((pageRes!.results ?? []) as { key: string }[]).map((r) => r.key), total: row.doc_count };
 }
 
 // One key-ordered page over documents_v2, filters hitting the projection

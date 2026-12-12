@@ -30,6 +30,7 @@ import {
   type PubidId,
 } from "../pubid/engine";
 import { getDocument, getDocumentByDocid, getDocumentByLookupKey, type StorageV2Doc } from "./storage2";
+import { multiRealizationFlavorsByKey } from "./realizations";
 // The pubid-scheme slug resolver: the flavor-type registrations (worker-safe
 // set) and the fs-free pubid-urn module. Deep import: the package root drags
 // the corpus loader, which statically imports node:fs.
@@ -417,6 +418,14 @@ export async function resolveId(
   ];
   if (!hits.length) hits.push(...await textLanes(db, input, opts.limit));
   const candidates = rank(hits, opts.limit);
+  const realizationsByKey = await multiRealizationFlavorsByKey(
+    db,
+    candidates.map((c) => ({ key: c.key, flavor: c.flavor })),
+  );
+  for (const c of candidates) {
+    const r = realizationsByKey.get(c.key);
+    if (r) c.realizations = r;
+  }
 
   if (!parsed.ok || !view) {
     // engine_unavailable stays in the wire contract (a wasm failure would

@@ -19,6 +19,7 @@ export const ResolveCandidateSchema = z.object({
     description: "exact: the record key, or the same identifier by the pubid model; lookup: a normalized lookup key (`RFC-8446`, `RFC8446`); slug: the pubid-scheme slug form; docid: the record's primary identifier string; dated: a dated query's subset match; undated: an edition of an undated query; subset: a subset match that adds a part or a copublisher (e.g. `ISO 9001-1` for `ISO 9001`); supplement: an amendment/corrigendum of a match; substring: the identifier contains the input; fuzzy: trigram text match only. One candidate per record, at its best tier.",
   }),
   score: z.number().min(0).max(1).openapi({ description: "Rank score: exact 1.0 > lookup/slug/docid 0.95 > dated 0.9 > undated 0.8 > subset 0.75 > supplement 0.7 > substring 0.6 > fuzzy <= 0.5" }),
+  realizations: z.array(z.string()).optional().openapi({ description: "Publishing SDO flavors holding distinct ISO 690 manifestations of this work (present when more than one realization exists, primary first)" }),
 }).openapi("ResolveCandidate");
 
 export const ResolveResponseSchema = z.object({

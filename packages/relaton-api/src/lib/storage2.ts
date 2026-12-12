@@ -3,10 +3,8 @@
 // of that JSON and nothing here derives lookup keys — doc_keys carries the
 // dataset-provided tokens verbatim.
 
-// Deep paths: extension-free at the module level keeps plain node (CLI,
-// harness) able to load the derivation, while the worker bundle resolves
-// the same files.
-import { deriveLegacyKeys } from "../pubid/keys.ts";
+import type { LaneKeys } from "@pubid/pubid/dist/lane-keys.js";
+import type { LaneKeysFor } from "../pubid/stored_lane_keys.ts";
 
 export interface StorageV2Doc {
   key: string;
@@ -336,15 +334,32 @@ export interface SearchRowV2 {
   edition: string | null;
 }
 
-export function deriveSearchRow(key: string, flavor: string, file: string, data: Record<string, unknown>): SearchRowV2 {
+export const SEARCH_ROW_COLUMNS = [
+  "key", "flavor", "file", "docid", "title", "year", "doctype", "status", "abstract",
+  "norm", "undated_norm", "allparts_norm", "publisher", "number", "part", "edition",
+] as const satisfies readonly (keyof SearchRowV2)[];
+
+export function searchRowValues(row: SearchRowV2): (string | number | null)[] {
+  return SEARCH_ROW_COLUMNS.map((column) => row[column]);
+}
+
+export function primaryDocidOf(data: Record<string, unknown>): string | null {
+  const ids = projectIdentifiers(data);
+  return (ids.find((i) => i.isPrimary === 1) ?? ids[0])?.raw ?? null;
+}
+
+export function deriveSearchRow(
+  key: string,
+  flavor: string,
+  file: string,
+  data: Record<string, unknown>,
+  laneKeys: LaneKeys,
+): SearchRowV2 {
   const titles = projectTitles(data);
   const main = titles.find((t) => t.type === "main" && (t.lang === "en" || t.lang === null))
     ?? titles.find((t) => t.type === "main")
     ?? titles[0];
-  const ids = projectIdentifiers(data);
-  const primary = ids.find((i) => i.isPrimary === 1) ?? ids[0];
-  const docid = primary?.raw ?? null;
-  const keys = deriveLegacyKeys(docid ?? key);
+  const docid = primaryDocidOf(data);
   const dates = projectDates(data);
   const published = dates.find((d) => d.type === "published" && d.onDate) ?? dates.find((d) => d.onDate);
   const year = published?.onDate?.match(/^(\d{4})/)?.[1];
@@ -365,12 +380,24 @@ export function deriveSearchRow(key: string, flavor: string, file: string, data:
     doctype: scalarText(data.doctype),
     status: status ?? null,
     abstract,
-    norm: keys.norm,
-    undated_norm: keys.undated,
-    allparts_norm: keys.allparts,
+    norm: laneKeys.dated,
+    undated_norm: laneKeys.undated,
+    allparts_norm: laneKeys.all_parts,
     publisher: null,
     number: null,
     part: null,
     edition: scalarText(data.edition),
   };
+}
+
+/** The search row of a record, with the lane keys of its primary docid (else its key). */
+export async function searchRowOf(
+  key: string,
+  flavor: string,
+  file: string,
+  data: Record<string, unknown>,
+  laneKeysFor: LaneKeysFor,
+): Promise<SearchRowV2> {
+  const laneKeys = await laneKeysFor(primaryDocidOf(data) ?? key, flavor);
+  return deriveSearchRow(key, flavor, file, data, laneKeys);
 }

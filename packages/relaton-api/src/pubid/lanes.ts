@@ -1,6 +1,7 @@
 import { laneKeysFrom, laneKeysOf, type LaneKeys } from "@pubid/pubid/dist/lane-keys.js";
 import { parseId, type ParseResult } from "./engine.ts";
-import { deriveKeys, deriveLegacyKeys, type DerivedKeys } from "./keys.ts";
+import { deriveKeys, deriveLegacyKeys } from "./keys.ts";
+import { laneKeysOfDerived, laneKeysWriter, type LaneKeysFor, type LaneKeysMode } from "./stored_lane_keys.ts";
 
 export interface LaneProbe {
   dated: string[];
@@ -16,10 +17,6 @@ function pubidLaneKeys(input: string, parsed: ParseResult): LaneKeys[] {
   } catch {
     return [typed];
   }
-}
-
-function laneKeysOfDerived(keys: DerivedKeys): LaneKeys {
-  return { dated: keys.norm, undated: keys.undated, all_parts: keys.allparts };
 }
 
 function derivedLaneKeys(input: string): LaneKeys[] {
@@ -49,4 +46,14 @@ export async function lanesFor(input: string, flavorHint?: string | null): Promi
 
 export function placeholders(keys: string[], first = 1): string {
   return keys.map((_, i) => `?${first + i}`).join(", ");
+}
+
+async function parseWithEngine(docid: string, pubidFlavor: string) {
+  const parsed = await parseId(docid, pubidFlavor);
+  return parsed.ok ? parsed.id : null;
+}
+
+/** The lane keys that the worker write paths store, parsed by the workerd engine. */
+export function workerLaneKeys(mode: LaneKeysMode): LaneKeysFor {
+  return laneKeysWriter(mode, parseWithEngine);
 }

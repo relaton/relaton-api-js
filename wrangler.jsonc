@@ -8,7 +8,8 @@
   "vars": {
     "API_VERSION": "3.0.0",
     "LIVE_DB_ID": "c7c620c7-b102-4f85-9a8c-66c0fd3db246",
-    "BLUEGREEN": "off"
+    "BLUEGREEN": "off",
+    "LANE_KEYS": "pubid"
   },
   "observability": {
     "enabled": true

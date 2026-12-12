@@ -6,7 +6,7 @@ import { canonicalize, yearOf } from "../pubid/index.ts";
 import { lastPublisherKey, normKey, undatedKey } from "../pubid/keys.ts";
 import { lanesFor, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import { fuseLanes, RANK_CONTRACT, type RankedLanes } from "./rank";
-import { identifierCandidates } from "./resolve";
+import { identifierCandidateRows } from "./resolve";
 import { ftsPhrase } from "./collection_search";
 
 const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
@@ -261,64 +261,120 @@ export async function rankedSearch(
   const q = p.q.trim();
   const depth = RANK_CONTRACT.depth;
   const filter = filterClause(p, "s");
-
-  // Identifier pin: the resolve chain's tiers (pubid key functions).
-  const identifier = await identifierCandidates(db, q);
-
-  // Keyword lane: FTS5 prefix-AND over docid/title/abstract, bm25 order.
-  let keyword: string[] = [];
   const match = ftsMatch(q);
-  if (match) {
-    const { results } = await db.prepare(
-      `SELECT s.key FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
-       WHERE documents_search_fts MATCH ?${filter.sql}
-       ORDER BY bm25(documents_search_fts) LIMIT ${depth}`,
-    ).bind(match, ...filter.bind).all<{ key: string }>();
-    keyword = (results ?? []).map((r) => r.key);
+  const hasTrigram = q.length >= 3;
+  const dims = ["flavor", "doctype", "status"] as const;
+  const textOnly = buildWhere({ q }, {}, match.length > 0);
+
+  // Run all D1 lanes (keyword, trigram, facets) in one batch in parallel with
+  // the batched identity lanes and optional semantic lane (relaton-api-js#214).
+  const batchStmts: D1PreparedStatement[] = [];
+  const kwIdx = match
+    ? batchStmts.push(
+        db.prepare(
+          `SELECT s.key, s.flavor, s.docid, s.title, s.year
+           FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
+           WHERE documents_search_fts MATCH ?${filter.sql}
+           ORDER BY bm25(documents_search_fts) LIMIT ${depth}`,
+        ).bind(match, ...filter.bind),
+      ) - 1
+    : -1;
+  const triIdx = hasTrigram
+    ? batchStmts.push(
+        db.prepare(
+          // Highlights come from the display columns only (0 docid, 1 title):
+          // column 2 is the internal normalized key, never shown to a reader.
+          `SELECT s.key, s.flavor, s.docid, s.title, s.year,
+                  snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
+                  snippet(documents_search_trigram, 1, '<mark>', '</mark>', '…', 12) AS hl_title
+           FROM documents_search_trigram t JOIN documents_search s ON s.rowid = t.rowid
+           WHERE documents_search_trigram MATCH ?${filter.sql}
+           ORDER BY rank LIMIT ${depth}`,
+        ).bind(ftsPhrase(q), ...filter.bind),
+      ) - 1
+    : -1;
+  const facetStart = batchStmts.length;
+  for (const dim of dims) {
+    const notNull = `${textOnly.where ? textOnly.where + " AND " : "WHERE "}${dim} IS NOT NULL`;
+    batchStmts.push(
+      db.prepare(
+        `SELECT ${dim} AS value, COUNT(*) AS count FROM documents_search ${notNull}
+         GROUP BY ${dim} ORDER BY count DESC LIMIT 12`,
+      ).bind(...textOnly.bind),
+    );
   }
 
-  // Trigram lane: phrase-quoted (a bare `ISO 9001:2015` reads as an FTS5
-  // column filter), substring-grade, with the match highlight.
+  const [idRows, batchRes, semantic] = await Promise.all([
+    identifierCandidateRows(db, q),
+    db.batch(batchStmts),
+    (async (): Promise<string[]> => {
+      if (!env || p.semantic === false) return [];
+      const { semanticSearchV2 } = await import("./semantic");
+      return (await semanticSearchV2(env, q, depth)).map((h) => h.key);
+    })(),
+  ]);
+
+  const rows = new Map<string, HydratedRow>();
+  const keyword: string[] = [];
+  if (kwIdx >= 0) {
+    for (const r of (batchRes[kwIdx]?.results ?? []) as HydratedRow[]) {
+      keyword.push(r.key);
+      rows.set(r.key, r);
+    }
+  }
+
   const trigram: string[] = [];
   const highlights = new Map<string, string>();
-  if (q.length >= 3) {
-    const phrase = ftsPhrase(q);
-    const { results } = await db.prepare(
-      // Highlights come from the display columns only (0 docid, 1 title):
-      // column 2 is the internal normalized key, never shown to a reader.
-      `SELECT s.key,
-              snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
-              snippet(documents_search_trigram, 1, '<mark>', '</mark>', '…', 12) AS hl_title
-       FROM documents_search_trigram t JOIN documents_search s ON s.rowid = t.rowid
-       WHERE documents_search_trigram MATCH ?${filter.sql}
-       ORDER BY rank LIMIT ${depth}`,
-    ).bind(phrase, ...filter.bind).all<{ key: string; hl_docid: string | null; hl_title: string | null }>();
-    for (const r of results ?? []) {
+  if (triIdx >= 0) {
+    type TriRow = HydratedRow & { hl_docid: string | null; hl_title: string | null };
+    for (const r of (batchRes[triIdx]?.results ?? []) as TriRow[]) {
       trigram.push(r.key);
+      if (!rows.has(r.key)) {
+        rows.set(r.key, { key: r.key, flavor: r.flavor, docid: r.docid, title: r.title, year: r.year });
+      }
       const highlight = [r.hl_docid, r.hl_title].find((h) => h?.includes("<mark>"));
       if (highlight) highlights.set(r.key, highlight);
     }
   }
 
-  // Semantic lane: nearest neighbours; fail-soft to the other lanes.
-  let semantic: string[] = [];
-  if (env && p.semantic !== false) {
-    const { semanticSearchV2 } = await import("./semantic");
-    semantic = (await semanticSearchV2(env, q, depth)).map((h) => h.key);
+  const identifier = idRows.map(({ row, tier }) => ({ key: row.key, flavor: row.flavor, tier }));
+  const needsFilterHydrate = Boolean(p.doctype || p.status);
+  const toHydrate: string[] = [];
+  if (needsFilterHydrate) {
+    for (const { row } of idRows) {
+      if (!rows.has(row.key)) toHydrate.push(row.key);
+    }
+  } else {
+    for (const { row } of idRows) {
+      if (p.flavor && row.flavor !== p.flavor) continue;
+      if (p.year != null && row.year !== p.year) continue;
+      if (!rows.has(row.key)) rows.set(row.key, row);
+    }
+  }
+  for (const k of semantic) {
+    if (!rows.has(k)) toHydrate.push(k);
   }
 
-  // Hydrate + filter every candidate in one pass over documents_search.
-  const candidates = [...new Set([...identifier.map((i) => i.key), ...keyword, ...trigram, ...semantic])];
-  const rows = new Map<string, HydratedRow>();
-  const hydrateFilter = filterClause(p, "documents_search");
-  for (let i = 0; i < candidates.length; i += HYDRATE_CHUNK) {
-    const chunk = candidates.slice(i, i + HYDRATE_CHUNK);
-    const { results } = await db.prepare(
-      `SELECT key, flavor, docid, title, year FROM documents_search
-       WHERE key IN (${chunk.map(() => "?").join(", ")})${hydrateFilter.sql}`,
-    ).bind(...chunk, ...hydrateFilter.bind).all<HydratedRow>();
-    for (const r of results ?? []) rows.set(r.key, r);
+  // Only hydrate keys not already returned by keyword/trigram/identity lanes.
+  const uniqueHydrate = [...new Set(toHydrate)];
+  if (uniqueHydrate.length) {
+    const hydrateFilter = filterClause(p, "documents_search");
+    const hydrateStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < uniqueHydrate.length; i += HYDRATE_CHUNK) {
+      const chunk = uniqueHydrate.slice(i, i + HYDRATE_CHUNK);
+      hydrateStmts.push(
+        db.prepare(
+          `SELECT key, flavor, docid, title, year FROM documents_search
+           WHERE key IN (${chunk.map(() => "?").join(", ")})${hydrateFilter.sql}`,
+        ).bind(...chunk, ...hydrateFilter.bind),
+      );
+    }
+    const hydrated = await db.batch<HydratedRow>(hydrateStmts);
+    for (const res of hydrated) {
+      for (const r of res.results ?? []) rows.set(r.key, r);
+    }
   }
+
   const kept = (keys: string[]) => keys.filter((k) => rows.has(k));
 
   const fused = fuseLanes(
@@ -342,11 +398,13 @@ export async function rankedSearch(
     return hit;
   });
 
-  // Facets over the keyword match (filters excluded, the usual facet rule).
-  const textOnly = buildWhere({ q }, {}, await ftsReady(db));
-  const dims = ["flavor", "doctype", "status"];
-  const counts = await Promise.all(dims.map((dim) => facetFor(db, dim, textOnly)));
-  const facets: FacetCountsV2 = Object.fromEntries(dims.map((dim, i) => [dim, counts[i]!]));
+  const facets: FacetCountsV2 = Object.fromEntries(
+    dims.map((dim, i) => [
+      dim,
+      ((batchRes[facetStart + i]?.results ?? []) as { value: string; count: number }[])
+        .map((r) => ({ value: r.value, count: r.count })),
+    ]),
+  );
 
   const end = p.offset + p.limit;
   return { items, semantic: semantic.length > 0, nextOffset: end < fused.length ? end : null, facets };

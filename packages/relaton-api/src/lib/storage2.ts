@@ -6,7 +6,7 @@
 // Deep paths: extension-free at the module level keeps plain node (CLI,
 // harness) able to load the derivation, while the worker bundle resolves
 // the same files.
-import { deriveLegacyKeys } from "../pubid/keys.ts";
+import { deriveLegacyKeys, normKey as normKeyOf } from "../pubid/keys.ts";
 
 export interface StorageV2Doc {
   key: string;
@@ -229,6 +229,113 @@ export interface SearchRow {
   key: string;
   flavor: string;
   file: string;
+  docid?: string | null;
+  title?: string | null;
+}
+
+export async function resolveDocumentByKey(
+  db: D1Database,
+  keyText: string,
+  norm: string,
+  slugRender: string | null,
+): Promise<StorageV2Doc | null> {
+  type RawDoc = { key: string; flavor: string; file: string; data: string; indexed_at: string };
+  const toDoc = (row: RawDoc | undefined): StorageV2Doc | null =>
+    row
+      ? {
+          key: row.key,
+          flavor: row.flavor,
+          file: row.file,
+          data: JSON.parse(row.data) as Record<string, unknown>,
+          indexedAt: row.indexed_at,
+        }
+      : null;
+
+  // Fast PK lookup first (95%+ hit rate on canonical keys).
+  const direct = await getDocument(db, keyText);
+  if (direct) return direct;
+
+  // On miss, run all fallback lookups in a single D1 batch instead of 4-8
+  // sequential round-trips (relaton-api-js#214).
+  const noHyphen = norm.replace(/-/g, "");
+  const stmts: D1PreparedStatement[] = [
+    db.prepare(
+      `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+       FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
+       WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
+    ).bind(norm),
+  ];
+  if (noHyphen !== norm) {
+    stmts.push(
+      db.prepare(
+        `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+         FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
+         WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
+      ).bind(noHyphen),
+    );
+  }
+  stmts.push(
+    db.prepare(
+      `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+       FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key
+       WHERE i.raw = ?1 ORDER BY i.is_primary DESC, d.key DESC LIMIT 1`,
+    ).bind(keyText),
+  );
+  if (slugRender) {
+    const slugNorm = normKeyOf(slugRender);
+    const slugNoHyphen = slugNorm.replace(/-/g, "");
+    stmts.push(
+      db.prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE key = ?1").bind(slugRender),
+      db.prepare(
+        `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+         FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
+         WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
+      ).bind(slugNorm),
+    );
+    if (slugNoHyphen !== slugNorm) {
+      stmts.push(
+        db.prepare(
+          `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+           FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
+           WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
+        ).bind(slugNoHyphen),
+      );
+    }
+    stmts.push(
+      db.prepare(
+        `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+         FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key
+         WHERE i.raw = ?1 ORDER BY i.is_primary DESC, d.key DESC LIMIT 1`,
+      ).bind(slugRender),
+    );
+  }
+
+  const results = await db.batch<RawDoc>(stmts);
+  for (const res of results) {
+    const doc = toDoc(res.results?.[0]);
+    if (doc) return doc;
+  }
+  return null;
+}
+
+export async function searchCollectionPages(
+  db: D1Database,
+  opts: { cursor?: string | null; flavor?: string | null; year?: number | null; doctype?: string | null; status?: string | null; limit: number },
+): Promise<SearchRow[]> {
+  const conditions: string[] = [];
+  const binds: (string | number)[] = [];
+  const bind = (value: string | number): string => `?${binds.push(value)}`;
+  if (opts.cursor) conditions.push(`key > ${bind(opts.cursor)}`);
+  if (opts.flavor) conditions.push(`flavor = ${bind(opts.flavor)}`);
+  if (opts.year) conditions.push(`year = ${bind(opts.year)}`);
+  if (opts.doctype) conditions.push(`doctype = ${bind(opts.doctype)}`);
+  if (opts.status) conditions.push(`status = ${bind(opts.status)}`);
+  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const { results } = await db
+    .prepare(`SELECT key, flavor, file, docid, title FROM documents_search ${where} ORDER BY key LIMIT ${bind(opts.limit + 1)}`)
+    .bind(...binds)
+    .all<SearchRow>();
+  return results ?? [];
 }
 
 export async function listFlavorKeys(
@@ -295,22 +402,18 @@ export async function pageSummaries(
   if (!keys.length) return { titleOf: new Map(), primaryOf: new Map() };
   const placeholders = keys.map((_, i) => `?${i + 1}`).join(",");
 
-  const titles = await db
-    .prepare(
-      `SELECT document, text FROM titles WHERE document IN (${placeholders}) AND type = 'main' LIMIT 200`,
-    )
-    .bind(...keys)
-    .all<{ document: string; text: string }>();
+  const [titles, primaries] = await db.batch([
+    db.prepare(`SELECT document, text FROM titles WHERE document IN (${placeholders}) AND type = 'main' LIMIT 200`)
+      .bind(...keys),
+    db.prepare(`SELECT document, raw FROM identifiers WHERE document IN (${placeholders}) AND is_primary = 1 LIMIT 200`)
+      .bind(...keys),
+  ]);
   const titleOf = new Map<string, string>();
-  for (const t of titles.results ?? []) if (!titleOf.has(t.document)) titleOf.set(t.document, t.text);
-
-  const primaries = await db
-    .prepare(
-      `SELECT document, raw FROM identifiers WHERE document IN (${placeholders}) AND is_primary = 1 LIMIT 200`,
-    )
-    .bind(...keys)
-    .all<{ document: string; raw: string }>();
-  return { titleOf, primaryOf: new Map(primaries.results?.map((r) => [r.document, r.raw])) };
+  for (const t of (titles?.results ?? []) as { document: string; text: string }[]) {
+    if (!titleOf.has(t.document)) titleOf.set(t.document, t.text);
+  }
+  const primaryRows = (primaries?.results ?? []) as { document: string; raw: string }[];
+  return { titleOf, primaryOf: new Map(primaryRows.map((r) => [r.document, r.raw])) };
 }
 
 // The documents_search row for one document (migration 0009): the

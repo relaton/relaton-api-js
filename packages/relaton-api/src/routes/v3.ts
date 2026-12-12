@@ -1,12 +1,12 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
-import { getDocument, getDocumentByDocid, getDocumentByLookupKey, listFlavorKeys, pageSummaries, searchDocumentPages, type StorageV2Doc } from "../lib/storage2";
+import { listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
 import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "../lib/import_status";
 // Deep path: self-contained and extension-free, loadable under plain node
 // as well as the bundler (same import discipline produce.ts uses).
 import { normKey } from "../pubid/keys.ts";
-import { resolveId, getDocumentBySlug } from "../lib/resolve";
+import { parseSlugRender, resolveId } from "../lib/resolve";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
@@ -341,11 +341,7 @@ v3Routes.openapi(keyRoute, async (c) => {
   // decode), so it is worker-safe; anything that is not a canonical slug
   // raises and answers null like any other miss.
   const keyText = decodeURIComponent(key);
-  const doc = (await getDocument(c.env.DB, keyText))
-    ?? (await getDocumentByLookupKey(c.env.DB, normKey(keyText)))
-    ?? (await getDocumentByLookupKey(c.env.DB, normKey(keyText).replace(/-/g, "")))
-    ?? (await getDocumentByDocid(c.env.DB, keyText))
-    ?? (await getDocumentBySlug(c.env.DB, keyText));
+  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText));
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const type = negotiate(c.req.header("Accept"), format);
@@ -430,17 +426,16 @@ v3Routes.openapi(collectionRoute, async (c) => {
   const filters = { cursor, limit, flavor: q.flavor, year: q.year ?? null, doctype: q.doctype, status: q.status };
   const rows = q.q
     ? await searchCollectionByText(c.env.DB, { ...filters, q: q.q })
-    : await searchDocumentPages(c.env.DB, filters);
+    : await searchCollectionPages(c.env.DB, filters);
 
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
-  const { titleOf, primaryOf } = await pageSummaries(c.env.DB, page.map((r) => r.key));
 
   const items = page.map((r) => ({
     key: r.key,
     flavor: r.flavor,
-    docid: primaryOf.get(r.key) ?? null,
-    title: titleOf.get(r.key) ?? null,
+    docid: r.docid ?? null,
+    title: r.title ?? null,
     api: `/v3/documents/${encodeURIComponent(r.key)}`,
   }));
 
@@ -680,9 +675,7 @@ v3Routes.openapi(graphRoute, async (c) => {
   const { key } = c.req.valid("param");
   const { depth, types } = c.req.valid("query");
   const keyText = decodeURIComponent(key);
-  const doc = (await getDocument(c.env.DB, keyText))
-    ?? (await getDocumentByLookupKey(c.env.DB, normKey(keyText)))
-    ?? (await getDocumentByDocid(c.env.DB, keyText));
+  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null);
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const docid = (await c.env.DB.prepare(
@@ -703,9 +696,7 @@ v3Routes.openapi(graphRoute, async (c) => {
 v3Routes.openapi(chainRoute, async (c) => {
   const { key } = c.req.valid("param");
   const keyText = decodeURIComponent(key);
-  const doc = (await getDocument(c.env.DB, keyText))
-    ?? (await getDocumentByLookupKey(c.env.DB, normKey(keyText)))
-    ?? (await getDocumentByDocid(c.env.DB, keyText));
+  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null);
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const docid = (await c.env.DB.prepare(
@@ -830,9 +821,7 @@ const timelineRoute = createRoute({
 v3Routes.openapi(timelineRoute, async (c) => {
   const { key } = c.req.valid("param");
   const keyText = decodeURIComponent(key);
-  const doc = (await getDocument(c.env.DB, keyText))
-    ?? (await getDocumentByLookupKey(c.env.DB, normKey(keyText)))
-    ?? (await getDocumentByDocid(c.env.DB, keyText));
+  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null);
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const row = await c.env.DB.prepare(
@@ -903,9 +892,7 @@ v3Routes.openapi(citeRoute, async (c) => {
   let data: Record<string, unknown> | undefined = record;
   if (!data && key) {
     const keyText = decodeURIComponent(key);
-    const doc = (await getDocument(c.env.DB, keyText))
-      ?? (await getDocumentByLookupKey(c.env.DB, normKey(keyText)))
-      ?? (await getDocumentByDocid(c.env.DB, keyText));
+    const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null);
     if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
     data = doc.data;
   }

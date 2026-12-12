@@ -58,7 +58,7 @@ export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery 
   if (filters.status) conditions.push(`s.status = ${bind(filters.status)}`);
 
   return {
-    sql: `SELECT s.key, s.flavor, s.file FROM documents_search s
+    sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s
      WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`,
     binds,
   };

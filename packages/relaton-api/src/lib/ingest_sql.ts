@@ -18,6 +18,7 @@ import {
   projectRelations,
   projectTitles,
 } from "./storage2.ts";
+import { isSecondaryRealization } from "./realizations.ts";
 
 export interface IngestRow {
   key: string;
@@ -149,7 +150,9 @@ function decrementLosingFlavorCounts(flavor: string, keys: string[]): SqlStateme
     const list = group.map((_, j) => `?${j + 2}`).join(", ");
     out.push({
       sql: `UPDATE flavors_v2 SET doc_count = doc_count -
-         (SELECT COUNT(*) FROM documents_v2 d WHERE d.flavor = flavors_v2.flavor AND d.key IN (${list}))
+         (SELECT COUNT(*) FROM documents_v2 d
+          WHERE d.flavor = flavors_v2.flavor AND d.key IN (${list})
+            AND NOT EXISTS (SELECT 1 FROM document_realizations r WHERE r.flavor = d.flavor AND r.key = d.key))
        WHERE flavor <> ?1 AND flavor IN (SELECT flavor FROM documents_v2 WHERE key IN (${list}))`,
       binds: [flavor, ...group],
     });
@@ -157,21 +160,62 @@ function decrementLosingFlavorCounts(flavor: string, keys: string[]): SqlStateme
   return out;
 }
 
-// The complete statement sequence for one ingest chunk: the document
-// upserts, the query-side projection (migration 0009; FTS rows ride the
-// table's triggers), the lookup tokens, and the per-chunk projection
-// deletes + inserts. Order matters: deletes before their table's inserts,
-// documents before anything referencing them.
+function multiRowInsertIgnore(table: string, columns: string[], tuples: unknown[][]): SqlStatement[] {
+  if (!tuples.length) return [];
+  const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
+  const rowSql = `(${columns.map(() => "?").join(", ")})`;
+  return groupTuples(tuples, maxRows).map((group) => ({
+    sql: `INSERT OR IGNORE INTO ${table} (${columns.join(", ")}) VALUES ${group.map(() => rowSql).join(", ")}`,
+    binds: group.flat(),
+  }));
+}
+
+function primaryDocidOf(data: Record<string, unknown>, fallback: string): string {
+  const ids = projectIdentifiers(data);
+  return (ids.find((i) => i.isPrimary === 1) ?? ids[0])?.raw ?? fallback;
+}
+
+// The complete statement sequence for one ingest chunk: every row lands in
+// document_realizations(key, flavor) losslessly (relaton-api-js#241), while
+// documents_v2 / documents_search hold the Work's primary publisher realization
+// per ISO 690:2021 clause 8.11.2.2. Secondary realizations (e.g. iec or bsi
+// publishing an ISO/IEC standard) populate documents_v2 only if the Work is not
+// yet present, union their lookup tokens and identifiers onto the Work, and
+// never steal ownership or delete the primary publisher's projections.
 export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string): SqlStatement[] {
   const flavor = chunk.flavor;
-  const chunkKeys = chunk.rows.map((r) => r.key);
-  const stmts: SqlStatement[] = [...decrementLosingFlavorCounts(flavor, chunkKeys)];
+  const primaryRows = chunk.rows.filter((r) => !isSecondaryRealization(r.key, flavor));
+  const secondaryRows = chunk.rows.filter((r) => isSecondaryRealization(r.key, flavor));
+  const primaryKeys = primaryRows.map((r) => r.key);
+  const stmts: SqlStatement[] = [...decrementLosingFlavorCounts(flavor, primaryKeys)];
 
+  // 1. Every row (primary or secondary) is stored losslessly as a manifestation
+  //    in document_realizations(key, flavor).
   {
+    const columns = ["key", "flavor", "file", "data", "docid", "indexed_at"];
+    const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
+    const rowSql = `(${columns.map(() => "?").join(", ")})`;
+    const tuples = chunk.rows.map((r) => [
+      r.key, flavor, r.file, JSON.stringify(r.data), primaryDocidOf(r.data, r.key), ingestedAt,
+    ]);
+    for (const group of groupTuples(tuples, maxRows)) {
+      stmts.push({
+        sql: `INSERT INTO document_realizations (${columns.join(", ")})
+           VALUES ${group.map(() => rowSql).join(", ")}
+           ON CONFLICT (key, flavor) DO UPDATE SET
+             file = excluded.file, data = excluded.data,
+             docid = excluded.docid, indexed_at = excluded.indexed_at`,
+        binds: group.flat(),
+      });
+    }
+  }
+
+  // 2. Primary-owned rows upsert documents_v2 & documents_search normally.
+  if (primaryRows.length) {
     const columns = ["key", "flavor", "file", "data", "indexed_at"];
     const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
     const rowSql = `(${columns.map(() => "?").join(", ")})`;
-    const tuples = chunk.rows.map((r) => [r.key, r.file, JSON.stringify(r.data)]);
+    const tuples = primaryRows.map((r) => [r.key, r.file, JSON.stringify(r.data)]);
     for (const group of groupTuples(tuples, maxRows)) {
       stmts.push({
         sql: `INSERT INTO documents_v2 (key, flavor, file, data, indexed_at)
@@ -182,24 +226,55 @@ export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string
         binds: group.flatMap((t) => [t[0], flavor, t[1], t[2], ingestedAt]),
       });
     }
+
+    stmts.push(...multiRowUpsert(
+      "documents_search",
+      ["key", "flavor", "file", "docid", "title", "year", "doctype", "status", "abstract",
+        "norm", "undated_norm", "allparts_norm", "publisher", "number", "part", "edition"],
+      "key",
+      ["embedded_at", "publisher", "number", "part"],
+      primaryRows.map((r) => {
+        const s = deriveSearchRow(r.key, flavor, r.file, r.data);
+        return [s.key, s.flavor, s.file, s.docid, s.title, s.year, s.doctype, s.status, s.abstract,
+          s.norm, s.undated_norm, s.allparts_norm, s.publisher, s.number, s.part, s.edition];
+      }),
+      [EMBED_FRESHNESS_SET],
+    ));
   }
 
-  stmts.push(...multiRowUpsert(
-    "documents_search",
-    ["key", "flavor", "file", "docid", "title", "year", "doctype", "status", "abstract",
-      "norm", "undated_norm", "allparts_norm", "publisher", "number", "part", "edition"],
-    "key",
-    ["embedded_at", "publisher", "number", "part"],
-    chunk.rows.map((r) => {
-      const s = deriveSearchRow(r.key, flavor, r.file, r.data);
-      return [s.key, s.flavor, s.file, s.docid, s.title, s.year, s.doctype, s.status, s.abstract,
-        s.norm, s.undated_norm, s.allparts_norm, s.publisher, s.number, s.part, s.edition];
-    }),
-    [EMBED_FRESHNESS_SET],
-  ));
+  // 3. Secondary realizations insert into documents_v2 / documents_search ONLY
+  //    when the Work does not exist yet (never overwriting the primary flavor).
+  if (secondaryRows.length) {
+    const columns = ["key", "flavor", "file", "data", "indexed_at"];
+    const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
+    const rowSql = `(${columns.map(() => "?").join(", ")})`;
+    const tuples = secondaryRows.map((r) => [r.key, r.file, JSON.stringify(r.data)]);
+    for (const group of groupTuples(tuples, maxRows)) {
+      stmts.push({
+        sql: `INSERT OR IGNORE INTO documents_v2 (key, flavor, file, data, indexed_at)
+           VALUES ${group.map(() => rowSql).join(", ")}`,
+        binds: group.flatMap((t) => [t[0], flavor, t[1], t[2], ingestedAt]),
+      });
+    }
 
-  stmts.push(...deleteByDocuments("doc_keys", chunkKeys));
-  stmts.push(...multiRowInsert(
+    stmts.push(...multiRowInsertIgnore(
+      "documents_search",
+      ["key", "flavor", "file", "docid", "title", "year", "doctype", "status", "abstract",
+        "norm", "undated_norm", "allparts_norm", "publisher", "number", "part", "edition"],
+      secondaryRows.map((r) => {
+        const s = deriveSearchRow(r.key, flavor, r.file, r.data);
+        return [s.key, s.flavor, s.file, s.docid, s.title, s.year, s.doctype, s.status, s.abstract,
+          s.norm, s.undated_norm, s.allparts_norm, s.publisher, s.number, s.part, s.edition];
+      }),
+    ));
+  }
+
+  // 4. Lookup tokens: replace for primary rows; union (INSERT OR IGNORE) for
+  //    secondary realizations and aliases so neither side drops the other's keys.
+  if (primaryKeys.length) {
+    stmts.push(...deleteByDocuments("doc_keys", primaryKeys));
+  }
+  stmts.push(...multiRowInsertIgnore(
     "doc_keys",
     ["key", "document"],
     chunk.rows
@@ -207,28 +282,89 @@ export function buildIngestStatements(chunk: IngestChunkLike, ingestedAt: string
       .concat((chunk.aliasKeys ?? []).map((a) => [a.key, a.document])),
   ));
 
-  const projected: [string, string[], unknown[][]][] = [
-    ["titles", ["document", "lang", "type", "text"],
-      chunk.rows.flatMap((r) => projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
-    ["identifiers", ["document", "raw", "type", "is_primary"],
-      chunk.rows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
-    ["dates", DATES_COLUMNS, datesTuples(chunk.rows)],
-    ["contributors", ["document", "role", "name", "org_abbrev"],
-      chunk.rows.flatMap((r) => projectContributors(r.data).map((p) => [r.key, p.role, p.name, p.orgAbbrev]))],
-    ["relations", ["document", "type", "target"],
-      chunk.rows.flatMap((r) => projectRelations(r.data).map((r2) => [r.key, r2.type, r2.target]))],
-    ["classifications", ["document", "type", "value"],
-      chunk.rows.flatMap((r) => projectClassifications(r.data).map((cl) => [r.key, cl.type, cl.value]))],
-  ];
-  for (const [table, columns, tuples] of projected) {
-    stmts.push(...deleteByDocuments(table, chunkKeys));
-    stmts.push(...multiRowInsert(table, columns, tuples));
+  // 5. Projections for primary rows.
+  if (primaryRows.length) {
+    const projected: [string, string[], unknown[][]][] = [
+      ["titles", ["document", "lang", "type", "text"],
+        primaryRows.flatMap((r) => projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
+      ["identifiers", ["document", "raw", "type", "is_primary"],
+        primaryRows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
+      ["dates", DATES_COLUMNS, datesTuples(primaryRows)],
+      ["contributors", ["document", "role", "name", "org_abbrev"],
+        primaryRows.flatMap((r) => projectContributors(r.data).map((p) => [r.key, p.role, p.name, p.orgAbbrev]))],
+      ["relations", ["document", "type", "target"],
+        primaryRows.flatMap((r) => projectRelations(r.data).map((r2) => [r.key, r2.type, r2.target]))],
+      ["classifications", ["document", "type", "value"],
+        primaryRows.flatMap((r) => projectClassifications(r.data).map((cl) => [r.key, cl.type, cl.value]))],
+    ];
+    for (const [table, columns, tuples] of projected) {
+      stmts.push(...deleteByDocuments(table, primaryKeys));
+      stmts.push(...multiRowInsert(table, columns, tuples));
+    }
+  }
+
+  // 6. For secondary realizations: if this flavor created the initial Work row
+  //    in documents_v2 (primary has not ingested yet), populate its projections;
+  //    if the primary publisher already owns documents_v2, leave primary's
+  //    projections intact and union only distinct publisher-qualified identifiers
+  //    (e.g. "ISO/IEC DIR 1 (IEC)").
+  if (secondaryRows.length) {
+    const secondaryKeys = secondaryRows.map((r) => r.key);
+    const secondaryProjected: [string, string[], unknown[][]][] = [
+      ["titles", ["document", "lang", "type", "text"],
+        secondaryRows.flatMap((r) => projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
+      ["identifiers", ["document", "raw", "type", "is_primary"],
+        secondaryRows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
+      ["dates", DATES_COLUMNS, datesTuples(secondaryRows)],
+      ["contributors", ["document", "role", "name", "org_abbrev"],
+        secondaryRows.flatMap((r) => projectContributors(r.data).map((p) => [r.key, p.role, p.name, p.orgAbbrev]))],
+      ["relations", ["document", "type", "target"],
+        secondaryRows.flatMap((r) => projectRelations(r.data).map((r2) => [r.key, r2.type, r2.target]))],
+      ["classifications", ["document", "type", "value"],
+        secondaryRows.flatMap((r) => projectClassifications(r.data).map((cl) => [r.key, cl.type, cl.value]))],
+    ];
+    for (const [table, columns, tuples] of secondaryProjected) {
+      for (let i = 0; i < secondaryKeys.length; i += BIND_CAP - 1) {
+        const group = secondaryKeys.slice(i, i + BIND_CAP - 1);
+        const list = group.map((_, j) => `?${j + 2}`).join(", ");
+        stmts.push({
+          sql: `DELETE FROM ${table} WHERE document IN (SELECT key FROM documents_v2 WHERE flavor = ?1 AND key IN (${list}))`,
+          binds: [flavor, ...group],
+        });
+      }
+      for (const tuple of tuples) {
+        const colList = columns.join(", ");
+        const valList = columns.map((_, idx) => `?${idx + 1}`).join(", ");
+        const flavorBind = columns.length + 1;
+        if (table === "identifiers") {
+          stmts.push({
+            sql: `INSERT INTO identifiers (${colList})
+               SELECT ${valList}
+               WHERE EXISTS (SELECT 1 FROM documents_v2 WHERE key = ?1 AND flavor = ?${flavorBind})
+                  OR NOT EXISTS (SELECT 1 FROM identifiers WHERE document = ?1 AND raw = ?2)`,
+            binds: [...tuple, flavor],
+          });
+        } else {
+          stmts.push({
+            sql: `INSERT INTO ${table} (${colList})
+               SELECT ${valList}
+               WHERE EXISTS (SELECT 1 FROM documents_v2 WHERE key = ?1 AND flavor = ?${flavorBind})`,
+            binds: [...tuple, flavor],
+          });
+        }
+      }
+    }
   }
 
   if (chunk.final) {
     stmts.push({
       sql: `INSERT INTO flavors_v2 (flavor, repo, last_modified, indexed_at, doc_count)
-         VALUES (?1, ?2, ?3, ?4, (SELECT COUNT(*) FROM documents_v2 WHERE flavor = ?1))
+         VALUES (?1, ?2, ?3, ?4,
+           (SELECT COUNT(*) FROM (
+             SELECT key FROM documents_v2 WHERE flavor = ?1
+             UNION
+             SELECT key FROM document_realizations WHERE flavor = ?1
+           )))
          ON CONFLICT (flavor) DO UPDATE SET
            repo = excluded.repo, last_modified = excluded.last_modified,
            indexed_at = excluded.indexed_at, doc_count = excluded.doc_count`,
@@ -382,8 +518,19 @@ export function buildReconcileStatements(flavor: string, before: string): SqlSta
       binds: [flavor, before],
     });
   }
+  for (let r = 0; r < ROUNDS; r++) {
+    stmts.push({
+      sql: `DELETE FROM document_realizations WHERE rowid IN (SELECT rowid FROM document_realizations WHERE ${stale} LIMIT ${BATCH})`,
+      binds: [flavor, before],
+    });
+  }
   stmts.push({
-    sql: `UPDATE flavors_v2 SET doc_count = (SELECT COUNT(*) FROM documents_v2 WHERE flavor = ?1)
+    sql: `UPDATE flavors_v2 SET doc_count = (
+         SELECT COUNT(*) FROM (
+           SELECT key FROM documents_v2 WHERE flavor = ?1
+           UNION
+           SELECT key FROM document_realizations WHERE flavor = ?1
+         ))
        WHERE flavor = ?1`,
     binds: [flavor],
   });

@@ -1,7 +1,8 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
-import { listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
+import { getDocument, listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
+import { getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
 import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "../lib/import_status";
 // Deep path: self-contained and extension-free, loadable under plain node
 // as well as the bundler (same import discipline produce.ts uses).
@@ -80,13 +81,33 @@ const keyRoute = createRoute({
   path: "/v3/documents/{key}",
   request: {
     params: z.object({ key: z.string().min(1) }),
-    query: z.object({ format: z.enum(["json", "xml", "yaml"]).optional() }),
+    query: z.object({
+      format: z.enum(["json", "xml", "yaml"]).optional(),
+      flavor: z.string().min(1).optional().openapi({
+        description: "Select a specific publisher realization (ISO 690 manifestation) of a jointly published work, e.g. `iso` or `iec`",
+      }),
+    }),
   },
   responses: {
     200: { description: "The document in the negotiated representation", content: { "*/*": { schema: z.any() } } },
     304: { description: "Not modified (ETag match)" },
-    404: { description: "Unknown key", content: { "application/problem+json": { schema: z.any() } } },
+    404: { description: "Unknown key or unknown flavor realization", content: { "application/problem+json": { schema: z.any() } } },
     406: { description: "XML requested but no bibdata XML is stored", content: { "application/problem+json": { schema: z.any() } } },
+  },
+});
+
+const realizationsRoute = createRoute({
+  method: "get",
+  path: "/v3/documents/{key}/realizations",
+  request: {
+    params: z.object({ key: z.string().min(1) }),
+  },
+  responses: {
+    200: {
+      description: "ISO 690 Work → Manifestations: every publisher realization (e.g. ISO vs IEC) of the jointly published document",
+      content: { "application/json": { schema: z.any() } },
+    },
+    404: { description: "Unknown key", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
 
@@ -329,38 +350,79 @@ v3Routes.openapi(
   },
 );
 
+v3Routes.openapi(realizationsRoute, async (c) => {
+  const { key } = c.req.valid("param");
+  const keyText = decodeURIComponent(key);
+  const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText))
+    ?? await getRealizationByDocid(c.env.DB, keyText);
+  if (!work) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
+
+  const realizations = await listRealizations(c.env.DB, work.key, work.flavor);
+  return c.json({
+    work: work.key,
+    primary_flavor: work.flavor,
+    count: realizations.length,
+    realizations,
+  });
+});
+
 v3Routes.openapi(keyRoute, async (c) => {
   const { key } = c.req.valid("param");
-  const { format } = c.req.valid("query");
-  // Exact key first; then the normalized lookup token (doc_keys carries
-  // the dataset's normKey forms), then the hyphen-stripped form — "rfc 8446"
-  // and "RFC-8446" resolve like "RFC 8446" does (site issue #26). Last, the
-  // pubid-scheme slug form (relaton#441): "/"-joined segments parse back to
-  // the identifier structurally, and the identifier's canonical render runs
-  // the same resolution chain. The slug parse is engine-free (pure schema
-  // decode), so it is worker-safe; anything that is not a canonical slug
-  // raises and answers null like any other miss.
+  const { format, flavor: requestedFlavor } = c.req.valid("query");
   const keyText = decodeURIComponent(key);
-  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText));
-  if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
+
+  // Fast path: canonical Work key PK lookup (1 query); only check
+  // publisher-qualified realization docids (e.g. "ISO/IEC DIR 1 (IEC)") and
+  // alias/slug fallbacks when the direct key misses (relaton-api-js#241).
+  let doc: StorageV2Doc | null = null;
+  let primaryFlavor: string | null = null;
+  const direct = await getDocument(c.env.DB, keyText);
+  if (direct) {
+    primaryFlavor = direct.flavor;
+    if (requestedFlavor) {
+      doc = requestedFlavor === direct.flavor ? direct : await getRealization(c.env.DB, direct.key, requestedFlavor);
+      if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${direct.key}`);
+    } else {
+      doc = direct;
+    }
+  } else {
+    if (!requestedFlavor) {
+      const qualified = await getRealizationByDocid(c.env.DB, keyText);
+      if (qualified) doc = qualified;
+    }
+    if (!doc) {
+      const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText));
+      if (!work) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
+      primaryFlavor = work.flavor;
+      if (requestedFlavor) {
+        doc = requestedFlavor === work.flavor ? work : await getRealization(c.env.DB, work.key, requestedFlavor);
+        if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${work.key}`);
+      } else {
+        doc = work;
+      }
+    }
+  }
+  const realizations = await listRealizations(c.env.DB, doc.key, primaryFlavor ?? doc.flavor);
+  const realizationHeaders: Record<string, string> = { "X-Relaton-Flavor": doc.flavor };
+  if (realizations.length > 1) {
+    realizationHeaders["X-Relaton-Realizations"] = realizations.map((r) => r.flavor).join(",");
+    const alts = realizations
+      .filter((r) => r.flavor !== doc!.flavor)
+      .map((r) => `<${r.href}>; rel="alternate"; title="${r.flavor} realization"`);
+    if (alts.length) realizationHeaders.Link = alts.join(", ");
+  }
 
   const type = negotiate(c.req.header("Accept"), format);
 
-  // Edge cache (TODO.api/03): keyed on the resolved canonical key, the
-  // row's indexed_at (the key version) and the negotiated representation —
-  // query-string spellings of the same document share one entry. A cache
-  // hit skips the R2 read, the YAML serialization and the ETag hashing.
-  // caches.default is a Cloudflare extension absent from the DOM lib types
-  // (same cast as the cloud store entry pages).
   const edge = (caches as unknown as { default: Cache }).default;
   const cacheKeyOf = (doc_: StorageV2Doc, type_: string): Request => {
-    // Canonical path, not the request's: every spelling of the key that
-    // resolves to this document shares one entry.
     const url = new URL(c.req.url);
     url.pathname = `/v3/documents/${encodeURIComponent(doc_.key)}`;
     url.search = "";
+    url.searchParams.set("fl", doc_.flavor);
     url.searchParams.set("v", doc_.indexedAt);
     url.searchParams.set("f", type_);
+    url.searchParams.set("r", String(realizations.length));
     return new Request(url.toString(), { method: "GET" });
   };
 
@@ -369,11 +431,12 @@ v3Routes.openapi(keyRoute, async (c) => {
       const hit = await edge.match(cacheKeyOf(doc, type));
       if (hit) {
         const etag = hit.headers.get("ETag")!;
-        const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "hit" };
+        const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "hit", ...realizationHeaders };
         if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) return c.body(null, 304, caching);
         if (c.req.method === "HEAD") return c.body(null, 200, caching);
         const served = new Response(hit.body, hit);
         served.headers.set("X-Relaton-Cache", "hit");
+        for (const [hk, hv] of Object.entries(realizationHeaders)) served.headers.set(hk, hv);
         return served;
       }
     } catch { /* cache unavailable in this runtime — build normally */ }
@@ -393,15 +456,14 @@ v3Routes.openapi(keyRoute, async (c) => {
   }
 
   const etag = await etagOf(body);
-  const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "miss" };
+  const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "miss", ...realizationHeaders };
   if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) {
     return c.body(null, 304, caching);
   }
   if (c.req.method === "HEAD") {
-    // Cache the body-ful entry so later GETs and HEADs hit; answer headers only.
     try {
       c.executionCtx.waitUntil(edge.put(cacheKeyOf(doc, type), new Response(body, {
-        headers: { "Content-Type": type, ETag: etag, "Cache-Control": IMMUTABLE },
+        headers: { "Content-Type": type, ETag: etag, "Cache-Control": IMMUTABLE, ...realizationHeaders },
       })));
     } catch { /* no execution context — skip caching */ }
     return c.body(null, 200, caching);

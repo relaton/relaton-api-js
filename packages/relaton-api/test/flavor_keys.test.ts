@@ -4,6 +4,7 @@ import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
+import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 
 const DOC = (key: string) => ({
@@ -46,7 +47,7 @@ async function docCounts(): Promise<Record<string, number>> {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, realizationsSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
   }
   await ingest("iso", ["ISO 1:2002", "ISO 2:1998", "ISO/IEC 27001:2022"]);
@@ -54,17 +55,17 @@ beforeAll(async () => {
   await ingest("gb", ["GB/T 1—2020", "GB/T 2—2020 Änderung"]);
 });
 
-describe("a key that another flavor's wave takes over", () => {
-  it("is listed under exactly one flavor", async () => {
+describe("a copublished key ingested by two flavors (#241)", () => {
+  it("keeps both flavors' realizations listed under their own flavor", async () => {
     const iso = await listedKeys("iso");
     const iec = await listedKeys("iec");
-    expect(iso.keys).toEqual(["ISO 1:2002", "ISO 2:1998"]);
+    expect(iso.keys).toEqual(["ISO 1:2002", "ISO 2:1998", "ISO/IEC 27001:2022"]);
     expect(iec.keys).toEqual(["IEC 60050:2020", "ISO/IEC 27001:2022"]);
   });
 
   it("keeps doc_count of every flavor equal to its listing total", async () => {
     const counts = await docCounts();
-    expect(counts).toEqual({ iso: 2, iec: 2, gb: 2 });
+    expect(counts).toEqual({ iso: 3, iec: 2, gb: 2 });
     expect((await listedKeys("iso")).total).toBe(counts.iso);
     expect((await listedKeys("iec")).total).toBe(counts.iec);
   });
@@ -87,12 +88,12 @@ describe("a key outside Latin-1", () => {
   });
 });
 
-describe("a key that its first flavor takes back", () => {
-  it("moves the count back", async () => {
+describe("re-ingesting either copublisher preserves both realizations (#241)", () => {
+  it("keeps both flavors' doc_counts and listings stable", async () => {
     await ingest("iec", ["IEC 60050:2020", "ISO/IEC 27001:2022"]);
-    expect(await docCounts()).toEqual({ iso: 2, iec: 2, gb: 2 });
+    expect(await docCounts()).toEqual({ iso: 3, iec: 2, gb: 2 });
     await ingest("iso", ["ISO 1:2002", "ISO 2:1998", "ISO/IEC 27001:2022"]);
-    expect(await docCounts()).toEqual({ iso: 3, iec: 1, gb: 2 });
-    expect((await listedKeys("iec")).keys).toEqual(["IEC 60050:2020"]);
+    expect(await docCounts()).toEqual({ iso: 3, iec: 2, gb: 2 });
+    expect((await listedKeys("iec")).keys).toEqual(["IEC 60050:2020", "ISO/IEC 27001:2022"]);
   });
 });

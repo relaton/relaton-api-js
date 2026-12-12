@@ -42,13 +42,15 @@ export type MatchTier = ResolveCandidate["match"];
 /** The tier names the search rank contract and validate use (lib/rank). */
 export type ResolveTier = MatchTier;
 
-interface Row {
+export interface ResolveRow {
   key: string;
   flavor: string;
   docid: string | null;
   title: string | null;
   year: number | null;
 }
+
+type Row = ResolveRow;
 
 // The tier order is the ranking. Each tier has a base score; within a
 // tier each later candidate steps down a little, never crossing tiers.
@@ -118,48 +120,127 @@ export function dedupeCandidates<T extends { key: string; match: MatchTier }>(ca
 
 // --- identity lanes ---------------------------------------------------------
 
-/** A pubid slug (`iso/9001/2015`) -> the document it names, through the
- * same chain the key route walks for a rendered identifier. */
-export async function getDocumentBySlug(db: D1Database, keyText: string): Promise<StorageV2Doc | null> {
+export function parseSlugRender(keyText: string): string | null {
   if (!keyText.includes("/")) return null;
-  let render: string;
   try {
-    render = fromSlug(keyText).render();
+    return fromSlug(keyText).render();
   } catch {
     return null;
   }
+}
+
+/** A pubid slug (`iso/9001/2015`) -> the document it names, through the
+ * same chain the key route walks for a rendered identifier. */
+export async function getDocumentBySlug(db: D1Database, keyText: string): Promise<StorageV2Doc | null> {
+  const render = parseSlugRender(keyText);
+  if (!render) return null;
   return (await getDocument(db, render))
     ?? (await getDocumentByLookupKey(db, normKey(render)))
     ?? (await getDocumentByLookupKey(db, normKey(render).replace(/-/g, "")))
     ?? (await getDocumentByDocid(db, render));
 }
 
+/** Lightweight batched identity lanes over documents_search (relaton-api-js#214):
+ * reads only the summary columns in one D1 batch, avoiding full documents_v2 JSON
+ * blob reads and follow-up hydration round-trips. */
+export async function identifierCandidateRows(
+  db: D1Database,
+  q: string,
+): Promise<{ row: ResolveRow; tier: ResolveTier }[]> {
+  const norm = normKey(q);
+  const noHyphen = norm.replace(/-/g, "");
+  const slugRender = parseSlugRender(q);
+  const stmts: D1PreparedStatement[] = [];
+  const tiers: ResolveTier[] = [];
+
+  const push = (tier: ResolveTier, stmt: D1PreparedStatement) => {
+    tiers.push(tier);
+    stmts.push(stmt);
+  };
+
+  push("exact", db.prepare(`SELECT ${COLS} FROM documents_search WHERE key = ?1`).bind(q));
+  push(
+    "lookup",
+    db.prepare(
+      `SELECT s.key, s.flavor, s.docid, s.title, s.year
+       FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
+       WHERE k.key = ?1 ORDER BY s.key LIMIT 1`,
+    ).bind(norm),
+  );
+  if (noHyphen !== norm) {
+    push(
+      "lookup",
+      db.prepare(
+        `SELECT s.key, s.flavor, s.docid, s.title, s.year
+         FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
+         WHERE k.key = ?1 ORDER BY s.key LIMIT 1`,
+      ).bind(noHyphen),
+    );
+  }
+  if (slugRender) {
+    const slugNorm = normKey(slugRender);
+    const slugNoHyphen = slugNorm.replace(/-/g, "");
+    push("slug", db.prepare(`SELECT ${COLS} FROM documents_search WHERE key = ?1`).bind(slugRender));
+    push(
+      "slug",
+      db.prepare(
+        `SELECT s.key, s.flavor, s.docid, s.title, s.year
+         FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
+         WHERE k.key = ?1 ORDER BY s.key LIMIT 1`,
+      ).bind(slugNorm),
+    );
+    if (slugNoHyphen !== slugNorm) {
+      push(
+        "slug",
+        db.prepare(
+          `SELECT s.key, s.flavor, s.docid, s.title, s.year
+           FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
+           WHERE k.key = ?1 ORDER BY s.key LIMIT 1`,
+        ).bind(slugNoHyphen),
+      );
+    }
+    push(
+      "slug",
+      db.prepare(
+        `SELECT s.key, s.flavor, s.docid, s.title, s.year
+         FROM identifiers AS i JOIN documents_search AS s ON s.key = i.document
+         WHERE i.raw = ?1 ORDER BY i.is_primary DESC, s.key DESC LIMIT 1`,
+      ).bind(slugRender),
+    );
+  }
+  push(
+    "docid",
+    db.prepare(
+      `SELECT s.key, s.flavor, s.docid, s.title, s.year
+       FROM identifiers AS i JOIN documents_search AS s ON s.key = i.document
+       WHERE i.raw = ?1 ORDER BY i.is_primary DESC, s.key DESC LIMIT 1`,
+    ).bind(q),
+  );
+
+  const results = await db.batch<ResolveRow>(stmts);
+  const out: { row: ResolveRow; tier: ResolveTier }[] = [];
+  let slugAdded = false;
+  for (let i = 0; i < results.length; i++) {
+    const tier = tiers[i]!;
+    if (tier === "slug" && slugAdded) continue;
+    const row = results[i]?.results?.[0];
+    if (row) {
+      out.push({ row, tier });
+      if (tier === "slug") slugAdded = true;
+    }
+  }
+  return out;
+}
+
 /** The identifier tiers of the resolve chain (exact key, normalized lookup
  * keys, pubid slug, docid index), in tier order, shared by /v3/resolve and
- * the identifier pin of /v3/search. The lanes run in parallel. */
+ * the identifier pin of /v3/search. */
 export async function identifierCandidates(
   db: D1Database,
   q: string,
 ): Promise<{ key: string; flavor: string; tier: ResolveTier }[]> {
-  const norm = normKey(q);
-  const lanes: [ResolveTier, Promise<StorageV2Doc | null>][] = [
-    ["exact", getDocument(db, q)],
-    ["lookup", getDocumentByLookupKey(db, norm)],
-    ["lookup", getDocumentByLookupKey(db, norm.replace(/-/g, ""))],
-    ["slug", getDocumentBySlug(db, q)],
-    ["docid", getDocumentByDocid(db, q)],
-  ];
-  const docs = await Promise.all(lanes.map(([, p]) => p));
-  return docs.flatMap((d, i) => (d ? [{ key: d.key, flavor: d.flavor, tier: lanes[i]![0] }] : []));
-}
-
-async function rowsByKey(db: D1Database, keys: string[]): Promise<Map<string, Row>> {
-  if (!keys.length) return new Map();
-  const { results } = await db
-    .prepare(`SELECT ${COLS} FROM documents_search WHERE key IN (${keys.map((_, i) => `?${i + 1}`).join(",")})`)
-    .bind(...keys)
-    .all<Row>();
-  return new Map((results ?? []).map((r) => [r.key, r]));
+  const rows = await identifierCandidateRows(db, q);
+  return rows.map(({ row, tier }) => ({ key: row.key, flavor: row.flavor, tier }));
 }
 
 // --- engine lanes -----------------------------------------------------------
@@ -260,24 +341,34 @@ function likeEscape(s: string): string {
 // lane skips short inputs - a 3-character phrase matches most of the
 // corpus and ranking it costs more than it tells.
 async function textLanes(db: D1Database, input: string, limit: number): Promise<{ row: Row; match: MatchTier }[]> {
-  const stmts = [
-    db.prepare(`SELECT ${COLS} FROM documents_search WHERE docid LIKE ? ESCAPE '\\' LIMIT ?`)
-      .bind(`%${likeEscape(input)}%`, limit),
-  ];
   if (input.length >= MIN_FUZZY) {
-    stmts.push(db.prepare(
-      `SELECT s.key, s.flavor, s.docid, s.title, s.year
-       FROM documents_search_trigram t
-       JOIN documents_search s ON s.rowid = t.rowid
-       WHERE documents_search_trigram MATCH ?
-       ORDER BY rank LIMIT ?`,
-    ).bind(`"${input.replace(/"/g, '""')}"`, limit));
+    const quoted = `"${input.replace(/"/g, '""')}"`;
+    const [substring, fuzzy] = await db.batch<Row>([
+      db.prepare(
+        `SELECT s.key, s.flavor, s.docid, s.title, s.year
+         FROM documents_search_trigram t
+         JOIN documents_search s ON s.rowid = t.rowid
+         WHERE documents_search_trigram MATCH ?
+         ORDER BY rank LIMIT ?`,
+      ).bind(`{docid}: ${quoted}`, limit),
+      db.prepare(
+        `SELECT s.key, s.flavor, s.docid, s.title, s.year
+         FROM documents_search_trigram t
+         JOIN documents_search s ON s.rowid = t.rowid
+         WHERE documents_search_trigram MATCH ?
+         ORDER BY rank LIMIT ?`,
+      ).bind(quoted, limit),
+    ]);
+    return [
+      ...(substring?.results ?? []).map((row) => ({ row, match: "substring" as const })),
+      ...(fuzzy?.results ?? []).map((row) => ({ row, match: "fuzzy" as const })),
+    ];
   }
-  const [substring, fuzzy] = await db.batch<Row>(stmts);
-  return [
-    ...(substring?.results ?? []).map((row) => ({ row, match: "substring" as const })),
-    ...(fuzzy?.results ?? []).map((row) => ({ row, match: "fuzzy" as const })),
-  ];
+  const { results } = await db
+    .prepare(`SELECT ${COLS} FROM documents_search WHERE docid LIKE ? ESCAPE '\\' LIMIT ?`)
+    .bind(`%${likeEscape(input)}%`, limit)
+    .all<Row>();
+  return (results ?? []).map((row) => ({ row, match: "substring" as const }));
 }
 
 // --- ranking ----------------------------------------------------------------
@@ -310,8 +401,8 @@ export async function resolveId(
   const parsed = await parseId(input, opts.flavor);
   const view = parsed.ok ? safe(() => ({ hash: parsed.id.toHash(), human: parsed.id.toHuman() })) : null;
 
-  const [ids, engineHits] = await Promise.all([
-    identifierCandidates(db, input),
+  const [idHits, engineHits] = await Promise.all([
+    identifierCandidateRows(db, input),
     (async () => {
       if (!parsed.ok || !view) return [];
       const refDated = view.hash.year != null;
@@ -320,15 +411,9 @@ export async function resolveId(
     })(),
   ]);
 
-  const known = new Map(engineHits.map((h) => [h.row.key, h.row]));
-  const missing = ids.map((i) => i.key).filter((k) => !known.has(k));
-  const extra = await rowsByKey(db, [...new Set(missing)]);
   const hits = [
     ...engineHits,
-    ...ids.flatMap((i) => {
-      const row = known.get(i.key) ?? extra.get(i.key);
-      return row ? [{ row, match: i.tier }] : [];
-    }),
+    ...idHits.map(({ row, tier }) => ({ row, match: tier })),
   ];
   if (!hits.length) hits.push(...await textLanes(db, input, opts.limit));
   const candidates = rank(hits, opts.limit);

@@ -64,10 +64,76 @@ export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery 
   };
 }
 
+const ADAPTIVE_DIRECT_MAX = 80;
+const ADAPTIVE_JOIN_MAX = 500;
+
+function filterConditions(
+  filters: CollectionTextFilters,
+  bind: (value: string | number) => string,
+  alias = "s",
+): string[] {
+  const conditions: string[] = [];
+  if (filters.cursor) conditions.push(`${alias}.key > ${bind(filters.cursor)}`);
+  if (filters.flavor) conditions.push(`${alias}.flavor = ${bind(filters.flavor)}`);
+  if (filters.year) conditions.push(`${alias}.year = ${bind(filters.year)}`);
+  if (filters.doctype) conditions.push(`${alias}.doctype = ${bind(filters.doctype)}`);
+  if (filters.status) conditions.push(`${alias}.status = ${bind(filters.status)}`);
+  return conditions;
+}
+
+/**
+ * Adaptive collection search (relaton-api-js#246):
+ * - Short (<3 chars): LIKE fallback through collectionTextQuery.
+ * - Rare/normal terms (<501 trigram hits): probe rowids first (~1-2ms), then
+ *   direct rowid IN lookup (<=80 hits, ~3ms) or trigram-first JOIN (<=500 hits,
+ *   ~13ms) instead of walking hundreds of thousands of documents_search rows.
+ * - Very common terms (>=501 hits, e.g. "ISO"): fall back to collectionTextQuery's
+ *   +s.rowid key-order walk (~40ms vs ~2.1s sorting 290k trigram hits).
+ */
 export async function searchCollectionByText(
   db: D1Database,
   filters: CollectionTextFilters,
 ): Promise<SearchRow[]> {
+  const q = withoutControlCharacters(filters.q);
+  if ([...q].length < TRIGRAM_LENGTH) {
+    const query = collectionTextQuery(filters);
+    const { results } = await db.prepare(query.sql).bind(...query.binds).all<SearchRow>();
+    return results ?? [];
+  }
+
+  const phrase = trigramPhrase(q);
+  const probe = await db
+    .prepare(
+      `SELECT rowid FROM documents_search_trigram
+       WHERE documents_search_trigram MATCH ?1 LIMIT ?2`,
+    )
+    .bind(phrase, ADAPTIVE_JOIN_MAX + 1)
+    .all<{ rowid: number }>();
+  const rowids = (probe.results ?? []).map((r) => r.rowid);
+  if (rowids.length === 0) return [];
+
+  if (rowids.length <= ADAPTIVE_DIRECT_MAX) {
+    const binds: (string | number)[] = [];
+    const bind = (value: string | number): string => `?${binds.push(value)}`;
+    const idPlaceholders = rowids.map((id) => bind(id)).join(", ");
+    const conditions = [`s.rowid IN (${idPlaceholders})`, ...filterConditions(filters, bind)];
+    const sql = `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s
+      WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`;
+    const { results } = await db.prepare(sql).bind(...binds).all<SearchRow>();
+    return results ?? [];
+  }
+
+  if (rowids.length <= ADAPTIVE_JOIN_MAX) {
+    const binds: (string | number)[] = [];
+    const bind = (value: string | number): string => `?${binds.push(value)}`;
+    const conditions = [`documents_search_trigram MATCH ${bind(phrase)}`, ...filterConditions(filters, bind)];
+    const sql = `SELECT s.key, s.flavor, s.file, s.docid, s.title
+      FROM documents_search_trigram t JOIN documents_search s ON s.rowid = t.rowid
+      WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`;
+    const { results } = await db.prepare(sql).bind(...binds).all<SearchRow>();
+    return results ?? [];
+  }
+
   const query = collectionTextQuery(filters);
   const { results } = await db.prepare(query.sql).bind(...query.binds).all<SearchRow>();
   return results ?? [];

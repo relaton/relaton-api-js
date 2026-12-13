@@ -8,7 +8,7 @@ import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import { splitSqlStatements } from "./split-sql";
-import { isSecondaryRealization, primaryPublisherFlavor } from "../src/lib/realizations";
+import { isSecondaryRealization, primaryPublisherFlavor, workBaseAndYear } from "../src/lib/realizations";
 
 function auth(init: RequestInit = {}): RequestInit {
   const token = (env as unknown as { ADMIN_TOKEN?: string }).ADMIN_TOKEN;
@@ -278,5 +278,65 @@ describe("One Work, multiple publisher realizations (#241)", () => {
     expect(keysBody.keys).toContain("ISO/IEC 27002:2022");
     expect(keysBody.keys).toContain("ISO/IEC DIR 1");
     expect(keysBody.total).toBe(3);
+  });
+
+  it("groups cross-dataset root-document siblings under one Work (#245)", async () => {
+    expect(workBaseAndYear("ISO/IEC DIR 1")).toEqual({ base: "ISO/IEC DIR 1", year: null, isVariant: false });
+    expect(workBaseAndYear("ISO/IEC DIR 1 IEC SUP")).toEqual({ base: "ISO/IEC DIR 1", year: null, isVariant: true });
+    expect(workBaseAndYear("ISO/IEC DIR 1 + IEC SUP:2023")).toEqual({ base: "ISO/IEC DIR 1", year: "2023", isVariant: true });
+    expect(workBaseAndYear("ISO 9001:2015")).toBeNull();
+
+    // Separate dataset keys (the live DIR 1 shape): ISO ingests ISO/IEC DIR 2,
+    // IEC ingests ISO/IEC DIR 2 IEC SUP under its own key.
+    await ingest("iso", [
+      {
+        key: "ISO/IEC DIR 2",
+        file: "static/iso-iec-dir-2.yaml",
+        data: {
+          doctype: "standard",
+          docidentifier: [{ content: "ISO/IEC DIR 2", type: "ISO", primary: true }],
+          title: [{ content: "ISO/IEC Directives, Part 2 — ISO edition", type: "main", language: ["en"] }],
+        },
+        keys: ["ISO/IECDIR2"],
+      },
+    ]);
+    await ingest("iec", [
+      {
+        key: "ISO/IEC DIR 2 IEC SUP",
+        file: "data/iec-iso-iec-dir-2-iec-sup.yaml",
+        data: {
+          doctype: "standard",
+          docidentifier: [{ content: "ISO/IEC DIR 2 IEC SUP", type: "IEC", primary: true }],
+          title: [{ content: "ISO/IEC Directives, Part 2 — IEC edition", type: "main", language: ["en"] }],
+        },
+        keys: ["ISO/IECDIR2IECSUP"],
+      },
+    ]);
+
+    const listRes = await SELF.fetch("http://localhost/v3/documents/ISO%2FIEC%20DIR%202/realizations");
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json<{ count: number; realizations: { flavor: string; key: string; primary: boolean }[] }>();
+    expect(listBody.count).toBe(2);
+    expect(listBody.realizations.map((r) => [r.flavor, r.key, r.primary])).toEqual([
+      ["iso", "ISO/IEC DIR 2", true],
+      ["iec", "ISO/IEC DIR 2 IEC SUP", false],
+    ]);
+
+    const docRes = await SELF.fetch("http://localhost/v3/documents/ISO%2FIEC%20DIR%202");
+    expect(docRes.status).toBe(200);
+    expect(docRes.headers.get("X-Relaton-Realizations")).toBe("iso,iec");
+    expect(docRes.headers.get("Link")).toContain("/v3/documents/ISO%2FIEC%20DIR%202%20IEC%20SUP?flavor=iec");
+
+    const iecRes = await SELF.fetch("http://localhost/v3/documents/ISO%2FIEC%20DIR%202?flavor=iec");
+    expect(iecRes.status).toBe(200);
+    expect(iecRes.headers.get("X-Relaton-Flavor")).toBe("iec");
+    const iecBody = await iecRes.json<{ title: { content: string }[] }>();
+    expect(iecBody.title[0]!.content).toContain("IEC edition");
+
+    const resolveRes = await SELF.fetch("http://localhost/v3/resolve?q=ISO%2FIEC%20DIR%202");
+    expect(resolveRes.status).toBe(200);
+    const resolveBody = await resolveRes.json<{ candidates: { key: string; realizations?: string[] }[] }>();
+    const dir2 = resolveBody.candidates.find((c) => c.key === "ISO/IEC DIR 2");
+    expect(dir2?.realizations).toEqual(["iso", "iec"]);
   });
 });

@@ -72,6 +72,13 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
     ["etsi", "etsi", "ETSI EN 300 386 V1.5.1 (2010-10)", {
       dated: "ETSIEN300386V1.5.1(2010-10)", undated: "ETSIEN300386V1.5.1", all_parts: "ETSIEN300386",
     }],
+    ["evs", "evs", "EVS-EN 60052:2003", { dated: "EVS-ENIEC60052:2003", undated: "EVS-ENIEC60052" }],
+    ["ieee", "ieee", "IEC/IEEE CDV P60980.344/D1, June 2019", {
+      dated: "IEC/IEEECDVP60980.344/D1,JUNE2019", undated: "IEC/IEEECDVP60980.344/D1",
+    }],
+    ["ieee", "ieee", "IEC/IEEE P63195.2/E-2-2020-02", {
+      dated: "IEC/IEEEP63195.2/E-2-2020-02", undated: "IEC/IEEEP63195.2/E-2",
+    }],
   ];
 
   for (const [collection, pubidFlavor, docid, pins] of cases) {

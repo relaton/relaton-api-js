@@ -233,28 +233,51 @@ export function parseIdSync(input: string, flavor?: string | null): ParseResult 
   return gate.result();
 }
 
+const PARSE_ID_CACHE_MAX = 2000;
+const parseIdCache = new Map<string, ParseResult>();
+
+function cacheParseId(cacheKey: string, result: ParseResult): ParseResult {
+  parseIdCache.set(cacheKey, result);
+  if (parseIdCache.size > PARSE_ID_CACHE_MAX) {
+    parseIdCache.delete(parseIdCache.keys().next().value!);
+  }
+  return result;
+}
+
 export async function parseId(input: string, flavor?: string | null): Promise<ParseResult> {
+  const cacheKey = `${flavor ?? ""} ${input}`;
+  if (parseIdCache.has(cacheKey)) {
+    const hit = parseIdCache.get(cacheKey)!;
+    parseIdCache.delete(cacheKey);
+    parseIdCache.set(cacheKey, hit);
+    return hit;
+  }
+
   const all = engines();
   if (flavor) {
-    const parg = pargEngineFor(flavor);
-    const impl = (parg ? ((await parg.catch(() => undefined)) as GrammarImpl | undefined) : all.get(flavor));
+    const impl =
+      readyPargEngines.get(flavor)
+      ?? all.get(flavor)
+      ?? ((await pargEngineFor(flavor)?.catch(() => undefined)) as GrammarImpl | undefined);
     const id = impl ? tryParse(impl, input) : null;
-    return id ? { ok: true, flavor, id } : { ok: false, reason: "no_grammar" };
+    return cacheParseId(cacheKey, id ? { ok: true, flavor, id } : { ok: false, reason: "no_grammar" });
   }
   const gate = renderAgreement(input);
   // The pure-TS grammars first (no wasm cost on the common ids); the parg
   // flavors run only when none of them claimed the input.
   for (const [f, impl] of all) {
     const r = gate.accepted(f, impl);
-    if (r) return r;
+    if (r) return cacheParseId(cacheKey, r);
   }
   for (const [f] of PARG_FACTORIES) {
-    const impl = (await pargEngineFor(f)?.catch(() => undefined)) as GrammarImpl | undefined;
+    const impl =
+      readyPargEngines.get(f)
+      ?? ((await pargEngineFor(f)?.catch(() => undefined)) as GrammarImpl | undefined);
     if (!impl) continue;
     const r = gate.accepted(f, impl);
-    if (r) return r;
+    if (r) return cacheParseId(cacheKey, r);
   }
-  return gate.result();
+  return cacheParseId(cacheKey, gate.result());
 }
 
 // The document a supplement or a view record wraps, to the root: the

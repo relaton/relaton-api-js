@@ -74,6 +74,34 @@ export function isSecondaryRealization(key: string, flavor: string): boolean {
   return primary !== null && primary !== flavor;
 }
 
+const COPUB_PREFIX = /^(?:[A-Z]{2,6}\s+)?[A-Z0-9]+(?:\/[A-Z0-9]+)+\s+/;
+const YEAR_SUFFIX = /:((?:19|20)\d{2}(?:-\d{2})?)$/;
+const PUB_VARIANT_SUFFIX =
+  /\s+(?:\+\s+)?(?:ISO|IEC|IEEE|BSI|CEN|CENELEC)(?:\s+SUP)?$|\s+\((?:ISO|IEC|IEEE|BSI|CEN|CENELEC)\)$/i;
+
+export interface WorkBase {
+  base: string;
+  year: string | null;
+  isVariant: boolean;
+}
+
+/**
+ * Derive the root Work base and edition year of a co-published document key
+ * (relaton-api-js#245), stripping publisher-variant / supplement qualifiers
+ * ("ISO/IEC DIR 1 IEC SUP", "ISO/IEC DIR 1 + IEC SUP:2023", "ISO/IEC DIR 1 (IEC)")
+ * so cross-dataset siblings group under one Work. Returns null for single-publisher keys.
+ */
+export function workBaseAndYear(key: string): WorkBase | null {
+  const trimmed = key.trim();
+  if (!COPUB_PREFIX.test(trimmed)) return null;
+  const yearMatch = trimmed.match(YEAR_SUFFIX);
+  const year = yearMatch ? yearMatch[1]! : null;
+  const withoutYear = yearMatch ? trimmed.slice(0, -yearMatch[0].length).trim() : trimmed;
+  const stripped = withoutYear.replace(PUB_VARIANT_SUFFIX, "").trim();
+  if (!stripped || !COPUB_PREFIX.test(stripped)) return null;
+  return { base: stripped, year, isVariant: stripped !== withoutYear };
+}
+
 export interface RealizationSummary {
   flavor: string;
   key: string;
@@ -103,9 +131,39 @@ function toDoc(row: { key: string; flavor: string; file: string; data: string; i
   };
 }
 
+type SummaryRow = {
+  key: string;
+  flavor: string;
+  file: string;
+  docid: string | null;
+  indexed_at: string;
+};
+
+async function siblingWorkSummaryRows(db: D1Database, key: string): Promise<SummaryRow[]> {
+  const target = workBaseAndYear(key);
+  if (!target) return [];
+  try {
+    const res = await db
+      .prepare(
+        `SELECT d.key, d.flavor, d.file, s.docid, d.indexed_at
+         FROM documents_v2 AS d LEFT JOIN documents_search AS s ON s.key = d.key
+         WHERE d.key >= ?1 AND d.key < ?2 ORDER BY d.key LIMIT 50`,
+      )
+      .bind(target.base, `${target.base};`)
+      .all<SummaryRow>();
+    return (res.results ?? []).filter((r) => {
+      const parsed = workBaseAndYear(r.key);
+      return parsed !== null && parsed.base === target.base && parsed.year === target.year;
+    });
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Fetch a specific publisher's realization of a Work, falling back to
- * documents_v2 for single-realization rows not yet in document_realizations.
+ * documents_v2 and cross-dataset root-document siblings (relaton-api-js#245,
+ * e.g. ISO/IEC DIR 1?flavor=iec -> ISO/IEC DIR 1 IEC SUP).
  */
 export async function getRealization(
   db: D1Database,
@@ -127,7 +185,53 @@ export async function getRealization(
     .prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE key = ?1 AND flavor = ?2")
     .bind(key, flavor)
     .first<RawRealization>();
-  return fallback ? toDoc(fallback) : null;
+  if (fallback) return toDoc(fallback);
+
+  const target = workBaseAndYear(key);
+  if (!target) return null;
+  try {
+    const res = await db
+      .prepare(
+        `SELECT key, flavor, file, data, indexed_at FROM documents_v2
+         WHERE key >= ?1 AND key < ?2 AND flavor = ?3 ORDER BY key LIMIT 25`,
+      )
+      .bind(target.base, `${target.base};`, flavor)
+      .all<RawRealization>();
+    const matching = (res.results ?? [])
+      .filter((r) => {
+        const p = workBaseAndYear(r.key);
+        return p !== null && p.base === target.base && p.year === target.year;
+      })
+      .sort((a, b) => a.key.length - b.key.length || a.key.localeCompare(b.key));
+    return matching[0] ? toDoc(matching[0]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fast-path single-batch lookup for GET /v3/documents/{key}: fetches the
+ * primary document and its exact document_realizations rows in one D1 round-trip.
+ */
+export async function getDocumentWithExactRealizations(
+  db: D1Database,
+  key: string,
+): Promise<{ doc: StorageV2Doc | null; exactRows: SummaryRow[] | null }> {
+  try {
+    const [docRes, realRes] = await db.batch([
+      db.prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE key = ?1").bind(key),
+      db.prepare("SELECT key, flavor, file, docid, indexed_at FROM document_realizations WHERE key = ?1").bind(key),
+    ]);
+    const raw = (docRes?.results?.[0] ?? null) as RawRealization | null;
+    const exactRows = (realRes?.results ?? []) as SummaryRow[];
+    return { doc: raw ? toDoc(raw) : null, exactRows };
+  } catch {
+    const raw = await db
+      .prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE key = ?1")
+      .bind(key)
+      .first<RawRealization>();
+    return { doc: raw ? toDoc(raw) : null, exactRows: null };
+  }
 }
 
 /**
@@ -156,24 +260,51 @@ export async function getRealizationByDocid(
 
 /**
  * List every publisher realization of a Work, primary realization first.
+ * Merges exact-key rows from document_realizations with cross-dataset
+ * root-document siblings (relaton-api-js#245, e.g. ISO/IEC DIR 1 + IEC's
+ * ISO/IEC DIR 1 IEC SUP), preferring one canonical row per publisher flavor.
  */
 export async function listRealizations(
   db: D1Database,
   key: string,
   primaryFlavor: string,
+  prefetchedExactRows?: SummaryRow[] | null,
 ): Promise<RealizationSummary[]> {
-  let rows: { key: string; flavor: string; file: string; docid: string | null; indexed_at: string }[] = [];
-  try {
-    const res = await db
-      .prepare("SELECT key, flavor, file, docid, indexed_at FROM document_realizations WHERE key = ?1")
-      .bind(key)
-      .all<{ key: string; flavor: string; file: string; docid: string | null; indexed_at: string }>();
-    rows = res.results ?? [];
-  } catch {
-    // Table may be absent in minimal pre-0018 test schemas.
+  let rows: SummaryRow[] = [];
+  if (prefetchedExactRows !== undefined && prefetchedExactRows !== null) {
+    rows = [...prefetchedExactRows];
+  } else {
+    try {
+      const res = await db
+        .prepare("SELECT key, flavor, file, docid, indexed_at FROM document_realizations WHERE key = ?1")
+        .bind(key)
+        .all<SummaryRow>();
+      rows = res.results ?? [];
+    } catch {
+      // Table may be absent in minimal pre-0018 test schemas.
+    }
   }
 
-  if (!rows.some((r) => r.flavor === primaryFlavor)) {
+  const siblings = await siblingWorkSummaryRows(db, key);
+  const byFlavor = new Map<string, SummaryRow>();
+  const rankRow = (r: SummaryRow): number => {
+    if (r.key === key) return 0;
+    const p = workBaseAndYear(r.key);
+    return p && !p.isVariant ? 1 : 2;
+  };
+  const consider = (r: SummaryRow) => {
+    const existing = byFlavor.get(r.flavor);
+    if (!existing) {
+      byFlavor.set(r.flavor, r);
+      return;
+    }
+    const cmp = rankRow(r) - rankRow(existing) || r.key.length - existing.key.length || r.key.localeCompare(existing.key);
+    if (cmp < 0) byFlavor.set(r.flavor, r);
+  };
+  for (const r of rows) consider(r);
+  for (const r of siblings) consider(r);
+
+  if (!byFlavor.has(primaryFlavor)) {
     const base = await db
       .prepare(
         `SELECT d.key, d.flavor, d.file, s.docid, d.indexed_at
@@ -181,19 +312,18 @@ export async function listRealizations(
          WHERE d.key = ?1`,
       )
       .bind(key)
-      .first<{ key: string; flavor: string; file: string; docid: string | null; indexed_at: string }>();
-    if (base) rows = [base, ...rows];
+      .first<SummaryRow>();
+    if (base) byFlavor.set(base.flavor, base);
   }
 
-  const encoded = encodeURIComponent(key);
-  return rows
+  return [...byFlavor.values()]
     .map((r) => ({
       flavor: r.flavor,
       key: r.key,
       docid: r.docid ?? null,
       file: r.file,
       primary: r.flavor === primaryFlavor,
-      href: `/v3/documents/${encoded}?flavor=${encodeURIComponent(r.flavor)}`,
+      href: `/v3/documents/${encodeURIComponent(r.key)}?flavor=${encodeURIComponent(r.flavor)}`,
       indexed_at: r.indexed_at,
     }))
     .sort((a, b) => Number(b.primary) - Number(a.primary) || a.flavor.localeCompare(b.flavor));
@@ -202,6 +332,7 @@ export async function listRealizations(
 /**
  * Batch lookup of realization flavors for a set of Work keys (for /v3/resolve
  * and /v3/search). Returns only keys with >1 realization, primary first.
+ * Includes cross-dataset root-document siblings for co-published works (#245).
  */
 export async function multiRealizationFlavorsByKey(
   db: D1Database,
@@ -212,25 +343,64 @@ export async function multiRealizationFlavorsByKey(
   const primaryOf = new Map(keys.map((k) => [k.key, k.flavor]));
   const uniqueKeys = [...primaryOf.keys()];
 
+  const grouped = new Map<string, Set<string>>();
+  const addFlavor = (k: string, fl: string) => {
+    let set = grouped.get(k);
+    if (!set) {
+      set = new Set<string>();
+      grouped.set(k, set);
+    }
+    set.add(fl);
+  };
+
   try {
-    const grouped = new Map<string, Set<string>>();
+    const stmts: D1PreparedStatement[] = [];
+    const exactChunks: number[] = [];
     for (let i = 0; i < uniqueKeys.length; i += 80) {
       const chunk = uniqueKeys.slice(i, i + 80);
-      const { results } = await db
-        .prepare(
-          `SELECT key, flavor FROM document_realizations WHERE key IN (${chunk.map(() => "?").join(", ")})`,
-        )
-        .bind(...chunk)
-        .all<{ key: string; flavor: string }>();
-      for (const r of results ?? []) {
-        let set = grouped.get(r.key);
-        if (!set) {
-          set = new Set<string>();
-          grouped.set(r.key, set);
+      exactChunks.push(stmts.length);
+      stmts.push(
+        db
+          .prepare(`SELECT key, flavor FROM document_realizations WHERE key IN (${chunk.map(() => "?").join(", ")})`)
+          .bind(...chunk),
+      );
+    }
+    const copubBases = new Map<string, { base: string; keys: { key: string; year: string | null }[] }>();
+    for (const k of uniqueKeys) {
+      const parsed = workBaseAndYear(k);
+      if (!parsed) continue;
+      let entry = copubBases.get(parsed.base);
+      if (!entry) {
+        entry = { base: parsed.base, keys: [] };
+        copubBases.set(parsed.base, entry);
+      }
+      entry.keys.push({ key: k, year: parsed.year });
+    }
+    const siblingQueries: { idx: number; entry: { base: string; keys: { key: string; year: string | null }[] } }[] = [];
+    for (const entry of copubBases.values()) {
+      siblingQueries.push({ idx: stmts.length, entry });
+      stmts.push(
+        db
+          .prepare("SELECT key, flavor FROM documents_v2 WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT 50")
+          .bind(entry.base, `${entry.base};`),
+      );
+    }
+
+    const batchRes = await db.batch<{ key: string; flavor: string }>(stmts);
+    for (const idx of exactChunks) {
+      for (const r of batchRes[idx]?.results ?? []) addFlavor(r.key, r.flavor);
+    }
+    for (const { idx, entry } of siblingQueries) {
+      const sibRows = batchRes[idx]?.results ?? [];
+      for (const r of sibRows) {
+        const parsed = workBaseAndYear(r.key);
+        if (!parsed || parsed.base !== entry.base) continue;
+        for (const target of entry.keys) {
+          if (target.year === parsed.year) addFlavor(target.key, r.flavor);
         }
-        set.add(r.flavor);
       }
     }
+
     for (const [k, set] of grouped) {
       const primary = primaryOf.get(k);
       if (primary) set.add(primary);

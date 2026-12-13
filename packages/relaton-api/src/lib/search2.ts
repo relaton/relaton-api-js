@@ -430,11 +430,6 @@ export async function searchDocuments(
   const { where, bind } = buildWhere(params, opts, useFts);
   const sort = params.sort ?? "relevance";
 
-  const totalRow = await db.prepare(
-    `SELECT COUNT(*) AS n FROM documents_search ${where}`,
-  ).bind(...bind).first<{ n: number }>();
-  const total = totalRow?.n ?? 0;
-
   let order: string;
   const orderBind: unknown[] = [];
   if (sort === "relevance" && params.q) {
@@ -444,23 +439,43 @@ export async function searchDocuments(
     order = SORTS[sort] ?? "year DESC, docid ASC";
   }
 
-  const { results } = await db.prepare(
-    `SELECT key, flavor, file, docid, year, doctype, status, title, norm
-     FROM documents_search ${where} ORDER BY ${order} LIMIT ${size + 1} OFFSET ${page * size}`,
-  ).bind(...bind, ...orderBind).all<SearchHitV2>();
-
-  const rows = results ?? [];
-  const items = rows.slice(0, size);
-
   const textOnly = buildWhere(
     { q: params.q, yearFrom: params.yearFrom, yearTo: params.yearTo },
     opts,
     useFts,
   );
+  const facetDims = opts.scopeFlavor ? (["doctype", "status"] as const) : (["flavor", "doctype", "status"] as const);
+  const stmts: D1PreparedStatement[] = [
+    db.prepare(`SELECT COUNT(*) AS n FROM documents_search ${where}`).bind(...bind),
+    db
+      .prepare(
+        `SELECT key, flavor, file, docid, year, doctype, status, title, norm
+         FROM documents_search ${where} ORDER BY ${order} LIMIT ${size + 1} OFFSET ${page * size}`,
+      )
+      .bind(...bind, ...orderBind),
+    ...facetDims.map((dim) => {
+      const notNull = `${textOnly.where ? textOnly.where + " AND " : "WHERE "}${dim} IS NOT NULL`;
+      return db
+        .prepare(
+          `SELECT ${dim} AS value, COUNT(*) AS count FROM documents_search ${notNull}
+           GROUP BY ${dim} ORDER BY count DESC LIMIT 12`,
+        )
+        .bind(...textOnly.bind);
+    }),
+  ];
+  const batchRes = typeof db.batch === "function"
+    ? await db.batch(stmts)
+    : await Promise.all(stmts.map((s) => s.all()));
+  const total = ((batchRes[0]?.results?.[0] as { n?: number } | undefined)?.n) ?? 0;
+  const rows = (batchRes[1]?.results ?? []) as SearchHitV2[];
+  const items = rows.slice(0, size);
   const facets: FacetCountsV2 = {};
-  if (!opts.scopeFlavor) facets.flavor = await facetFor(db, "flavor", textOnly);
-  facets.doctype = await facetFor(db, "doctype", textOnly);
-  facets.status = await facetFor(db, "status", textOnly);
+  facetDims.forEach((dim, idx) => {
+    facets[dim] = ((batchRes[2 + idx]?.results ?? []) as { value: string; count: number }[]).map((r) => ({
+      value: r.value,
+      count: r.count,
+    }));
+  });
 
   return { items, total, page, size, hasPrev: page > 0, hasNext: rows.length > size, facets };
 }

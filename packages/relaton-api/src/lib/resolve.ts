@@ -338,12 +338,40 @@ function likeEscape(s: string): string {
 
 // The docid substring lane, then the trigram lane (#165) as a phrase
 // query: an id string carries FTS5 syntax characters (":" reads as a
-// column filter), so it is matched as one quoted substring. The trigram
-// lane skips short inputs - a 3-character phrase matches most of the
-// corpus and ranking it costs more than it tells.
+// column filter), so it is matched as one quoted substring. Multi-word
+// plain-text phrases ("quality management systems") use word-tokenized
+// documents_search_fts first (~45ms vs ~330ms on 24-trigram intersection,
+// relaton-api-js#246) and fall back to trigram only when FTS yields no rows.
 async function textLanes(db: D1Database, input: string, limit: number): Promise<{ row: Row; match: MatchTier }[]> {
   if (input.length >= MIN_FUZZY) {
     const quoted = `"${input.replace(/"/g, '""')}"`;
+    if (/\s/.test(input) && !/[:/]/.test(input)) {
+      try {
+        const [subFts, fuzzyFts] = await db.batch<Row>([
+          db.prepare(
+            `SELECT s.key, s.flavor, s.docid, s.title, s.year
+             FROM documents_search_fts f
+             JOIN documents_search s ON s.rowid = f.rowid
+             WHERE documents_search_fts MATCH ?
+             ORDER BY bm25(documents_search_fts) LIMIT ?`,
+          ).bind(`{docid}: ${quoted}`, limit),
+          db.prepare(
+            `SELECT s.key, s.flavor, s.docid, s.title, s.year
+             FROM documents_search_fts f
+             JOIN documents_search s ON s.rowid = f.rowid
+             WHERE documents_search_fts MATCH ?
+             ORDER BY bm25(documents_search_fts) LIMIT ?`,
+          ).bind(quoted, limit),
+        ]);
+        const ftsHits = [
+          ...(subFts?.results ?? []).map((row) => ({ row, match: "substring" as const })),
+          ...(fuzzyFts?.results ?? []).map((row) => ({ row, match: "fuzzy" as const })),
+        ];
+        if (ftsHits.length) return ftsHits;
+      } catch {
+        // Minimal test schemas may omit documents_search_fts — fall through to trigram.
+      }
+    }
     const [substring, fuzzy] = await db.batch<Row>([
       db.prepare(
         `SELECT s.key, s.flavor, s.docid, s.title, s.year
@@ -399,18 +427,21 @@ export async function resolveId(
   input: string,
   opts: { flavor?: string | null; limit: number },
 ): Promise<ResolveResult> {
-  const parsed = await parseId(input, opts.flavor);
+  // Run identity lookup concurrently with grammar parsing so D1 RTT overlaps
+  // with any cold PARG parse (relaton-api-js#246).
+  const [parsed, idHits] = await Promise.all([
+    parseId(input, opts.flavor),
+    identifierCandidateRows(db, input),
+  ]);
   const view = parsed.ok ? safe(() => ({ hash: parsed.id.toHash(), human: parsed.id.toHuman() })) : null;
 
-  const [idHits, engineHits] = await Promise.all([
-    identifierCandidateRows(db, input),
-    (async () => {
-      if (!parsed.ok || !view) return [];
-      const refDated = view.hash.year != null;
-      const rows = await prefilter(db, parsed.id, refDated, confirmMax(opts.limit), lanesFromParse(input, parsed));
-      return confirm(parsed.id, refDated, parsed.flavor, rows);
-    })(),
-  ]);
+  const engineHits = parsed.ok && view
+    ? await (async () => {
+        const refDated = view.hash.year != null;
+        const rows = await prefilter(db, parsed.id, refDated, confirmMax(opts.limit), lanesFromParse(input, parsed));
+        return confirm(parsed.id, refDated, parsed.flavor, rows);
+      })()
+    : [];
 
   const hits = [
     ...engineHits,

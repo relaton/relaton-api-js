@@ -1,8 +1,8 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
-import { getDocument, listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
-import { getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
+import { listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
+import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
 import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "../lib/import_status";
 // Deep path: self-contained and extension-free, loadable under plain node
 // as well as the bundler (same import discipline produce.ts uses).
@@ -371,17 +371,20 @@ v3Routes.openapi(keyRoute, async (c) => {
   const { format, flavor: requestedFlavor } = c.req.valid("query");
   const keyText = decodeURIComponent(key);
 
-  // Fast path: canonical Work key PK lookup (1 query); only check
-  // publisher-qualified realization docids (e.g. "ISO/IEC DIR 1 (IEC)") and
-  // alias/slug fallbacks when the direct key misses (relaton-api-js#241).
+  // Fast path: canonical Work key PK lookup + exact realization rows in one
+  // D1 batch (1 round-trip instead of 2); only check publisher-qualified
+  // realization docids and alias/slug fallbacks on miss (relaton-api-js#241, #246).
   let doc: StorageV2Doc | null = null;
   let primaryFlavor: string | null = null;
-  const direct = await getDocument(c.env.DB, keyText);
+  let prefetchedExact: Awaited<ReturnType<typeof getDocumentWithExactRealizations>>["exactRows"] | undefined;
+  const { doc: direct, exactRows } = await getDocumentWithExactRealizations(c.env.DB, keyText);
   if (direct) {
     primaryFlavor = direct.flavor;
+    prefetchedExact = exactRows;
     if (requestedFlavor) {
       doc = requestedFlavor === direct.flavor ? direct : await getRealization(c.env.DB, direct.key, requestedFlavor);
       if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${direct.key}`);
+      if (doc.key !== direct.key) prefetchedExact = undefined;
     } else {
       doc = direct;
     }
@@ -402,7 +405,7 @@ v3Routes.openapi(keyRoute, async (c) => {
       }
     }
   }
-  const realizations = await listRealizations(c.env.DB, doc.key, primaryFlavor ?? doc.flavor);
+  const realizations = await listRealizations(c.env.DB, doc.key, primaryFlavor ?? doc.flavor, prefetchedExact);
   const realizationHeaders: Record<string, string> = { "X-Relaton-Flavor": doc.flavor };
   if (realizations.length > 1) {
     realizationHeaders["X-Relaton-Realizations"] = realizations.map((r) => r.flavor).join(",");

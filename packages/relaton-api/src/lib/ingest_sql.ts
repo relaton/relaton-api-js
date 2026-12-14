@@ -22,7 +22,7 @@ import {
   searchRowOf,
   searchRowValues,
 } from "./storage2.ts";
-import { isSecondaryRealization } from "./realizations.ts";
+import { isSecondaryRealization, PRIMARY_REALIZATION_DATA } from "./realizations.ts";
 
 export interface IngestRow {
   key: string;
@@ -164,6 +164,24 @@ function decrementLosingFlavorCounts(flavor: string, keys: string[]): SqlStateme
   return out;
 }
 
+function restoreLosingRealizationData(flavor: string, keys: string[]): SqlStatement[] {
+  const out: SqlStatement[] = [];
+  const groupSize = BIND_CAP - 1;
+  const owner = "d.key = document_realizations.key AND d.flavor = document_realizations.flavor";
+  for (let i = 0; i < keys.length; i += groupSize) {
+    const group = keys.slice(i, i + groupSize);
+    const list = group.map((_, j) => `?${j + 2}`).join(", ");
+    out.push({
+      sql: `UPDATE document_realizations
+       SET data = (SELECT d.data FROM documents_v2 AS d WHERE ${owner})
+       WHERE data = '${PRIMARY_REALIZATION_DATA}' AND flavor <> ?1 AND key IN (${list})
+         AND EXISTS (SELECT 1 FROM documents_v2 AS d WHERE ${owner})`,
+      binds: [flavor, ...group],
+    });
+  }
+  return out;
+}
+
 function multiRowInsertIgnore(table: string, columns: string[], tuples: unknown[][]): SqlStatement[] {
   if (!tuples.length) return [];
   const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
@@ -199,26 +217,7 @@ export async function buildIngestStatements(
     secondaryRows.map((r) => searchRowOf(r.key, flavor, r.file, r.data, laneKeysFor)),
   );
 
-  // 1. Every row (primary or secondary) is stored losslessly as a manifestation
-  //    in document_realizations(key, flavor).
-  {
-    const columns = ["key", "flavor", "file", "data", "docid", "indexed_at"];
-    const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
-    const rowSql = `(${columns.map(() => "?").join(", ")})`;
-    const tuples = chunk.rows.map((r) => [
-      r.key, flavor, r.file, JSON.stringify(r.data), primaryDocidOf(r.data) ?? r.key, ingestedAt,
-    ]);
-    for (const group of groupTuples(tuples, maxRows)) {
-      stmts.push({
-        sql: `INSERT INTO document_realizations (${columns.join(", ")})
-           VALUES ${group.map(() => rowSql).join(", ")}
-           ON CONFLICT (key, flavor) DO UPDATE SET
-             file = excluded.file, data = excluded.data,
-             docid = excluded.docid, indexed_at = excluded.indexed_at`,
-        binds: group.flat(),
-      });
-    }
-  }
+  stmts.push(...restoreLosingRealizationData(flavor, primaryKeys));
 
   // 2. Primary-owned rows upsert documents_v2 & documents_search normally.
   if (primaryRows.length) {
@@ -267,6 +266,32 @@ export async function buildIngestStatements(
       [...SEARCH_ROW_COLUMNS],
       secondarySearchRows.map(searchRowValues),
     ));
+  }
+
+  // 3b. Every row (primary or secondary) is stored as a manifestation in
+  //    document_realizations(key, flavor). A primary row stores the
+  //    PRIMARY_REALIZATION_DATA marker: documents_v2 holds its data. This
+  //    comes after the documents_v2 writes, so a chunk that stops between
+  //    two statements never leaves a marker without its documents_v2 row.
+  {
+    const columns = ["key", "flavor", "file", "data", "docid", "indexed_at"];
+    const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
+    const rowSql = `(${columns.map(() => "?").join(", ")})`;
+    const primaryKeySet = new Set(primaryKeys);
+    const tuples = chunk.rows.map((r) => [
+      r.key, flavor, r.file, primaryKeySet.has(r.key) ? PRIMARY_REALIZATION_DATA : JSON.stringify(r.data),
+      primaryDocidOf(r.data) ?? r.key, ingestedAt,
+    ]);
+    for (const group of groupTuples(tuples, maxRows)) {
+      stmts.push({
+        sql: `INSERT INTO document_realizations (${columns.join(", ")})
+           VALUES ${group.map(() => rowSql).join(", ")}
+           ON CONFLICT (key, flavor) DO UPDATE SET
+             file = excluded.file, data = excluded.data,
+             docid = excluded.docid, indexed_at = excluded.indexed_at`,
+        binds: group.flat(),
+      });
+    }
   }
 
   // 4. Lookup tokens: replace for primary rows; union (INSERT OR IGNORE) for

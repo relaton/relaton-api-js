@@ -112,6 +112,18 @@ export interface RealizationSummary {
   indexed_at: string;
 }
 
+/**
+ * The data value of a primary realization row: documents_v2 holds the data
+ * for the same key and flavor, so the row stores no second copy.
+ */
+export const PRIMARY_REALIZATION_DATA = "";
+
+const REALIZATION_SELECT = `SELECT r.key, r.flavor, r.file,
+    CASE WHEN r.data = '${PRIMARY_REALIZATION_DATA}' THEN d.data ELSE r.data END AS data, r.docid, r.indexed_at
+  FROM document_realizations AS r
+  LEFT JOIN documents_v2 AS d
+    ON r.data = '${PRIMARY_REALIZATION_DATA}' AND d.key = r.key AND d.flavor = r.flavor`;
+
 type RawRealization = {
   key: string;
   flavor: string;
@@ -173,11 +185,11 @@ export async function getRealization(
   try {
     const row = await db
       .prepare(
-        "SELECT key, flavor, file, data, indexed_at FROM document_realizations WHERE key = ?1 AND flavor = ?2",
+        `${REALIZATION_SELECT} WHERE r.key = ?1 AND r.flavor = ?2`,
       )
       .bind(key, flavor)
       .first<RawRealization>();
-    if (row) return toDoc(row);
+    if (row?.data) return toDoc(row);
   } catch {
     // Table may be absent in minimal pre-0018 test schemas.
   }
@@ -245,13 +257,13 @@ export async function getRealizationByDocid(
   try {
     const { results } = await db
       .prepare(
-        "SELECT key, flavor, file, data, docid, indexed_at FROM document_realizations WHERE docid = ?1 LIMIT 2",
+        `${REALIZATION_SELECT} WHERE r.docid = ?1 LIMIT 2`,
       )
       .bind(docid)
       .all<RawRealization>();
     // Only pin to a specific realization when the docid uniquely identifies one
     // manifestation (e.g. "ISO/IEC DIR 1 (IEC)"), not when multiple share the same docid.
-    if (results && results.length === 1) return toDoc(results[0]!);
+    if (results?.length === 1 && results[0]!.data) return toDoc(results[0]!);
   } catch {
     // Table may be absent in minimal pre-0018 test schemas.
   }

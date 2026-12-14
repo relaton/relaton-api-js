@@ -1,0 +1,90 @@
+name: realizations-slim
+
+# Replaces the data copy of each primary realization in document_realizations
+# with the empty marker: documents_v2 holds the same data for the same key and
+# flavor. Without `apply` it only counts the rows and bytes. With `apply` it
+# records the Time Travel bookmark first. Resumable with after_rowid.
+
+on:
+  workflow_dispatch:
+    inputs:
+      database:
+        description: "The database to slim"
+        type: choice
+        required: true
+        options:
+          - api-relaton-org
+          - api-relaton-org-shadow
+      apply:
+        description: "Write the changes (false: count only)"
+        type: boolean
+        required: false
+        default: false
+      after_rowid:
+        description: "Start after this rowid (from an interrupted run)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  # The ingest lane: an ingest chunk is not atomic, so the slim must never
+  # run between two of its statements.
+  group: ingest-d1
+  cancel-in-progress: false
+
+jobs:
+  slim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Record the Time Travel bookmark to restore to
+        if: ${{ inputs.apply }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DATABASE: ${{ inputs.database }}
+        run: |
+          set -eo pipefail
+          npx wrangler d1 time-travel info "$DATABASE" | tee time-travel.txt
+          {
+            echo "## Time Travel bookmark of $DATABASE before the slim"
+            echo '```'
+            cat time-travel.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Slim the primary realizations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DATABASE: ${{ inputs.database }}
+          APPLY: ${{ inputs.apply && '1' || '' }}
+          AFTER_ROWID: ${{ inputs.after_rowid }}
+        run: |
+          set -eo pipefail
+          node --experimental-strip-types scripts/d1_slim_realizations.ts | tee slim.json
+          {
+            echo "## Realization slim"
+            echo '````json'
+            cat slim.json
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report the database size
+        if: ${{ !cancelled() }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -e
+          curl -sf -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?per_page=50" \
+            | jq -r '.result[] | select(.name | test("api-relaton-org")) | "\(.name): \(.file_size) bytes"' \
+            | tee -a "$GITHUB_STEP_SUMMARY"

@@ -9,13 +9,14 @@ on:
         required: false
         default: "ISO/IEC 27001|iana RPKI/signed-objects"
       mode:
-        description: "lookup: compare live and dark. lane-keys: count the stored lane keys that the branch would change (read-only)"
+        description: "lookup: compare live and dark. lane-keys: count the stored lane keys that the branch would change (read-only). sizes: measure each table and index of both databases (read-only)"
         type: choice
         required: false
         default: lookup
         options:
           - lookup
           - lane-keys
+          - sizes
 
 permissions:
   contents: read
@@ -46,8 +47,39 @@ jobs:
             echo '````'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  sizes:
+    if: ${{ inputs.mode == 'sizes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Measure each table and index of dark and live
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eo pipefail
+          node --experimental-strip-types scripts/d1_sizes.ts | tee sizes.json
+          {
+            echo "## Database sizes (dark and live)"
+            jq -r '.[] | "### \(.role): \(.database) (\(.source))\n\nfile \(.file_bytes // "unknown") B, free pages \(.free_bytes // "unknown") B. #188 worst case \(.backfill_188.worst_case_bytes) B, free after \(.backfill_188.free_after_bytes // "unknown") B, not measured: \(.backfill_188.unmeasured | join(", "))\n\n| object | kind | table | rows | GiB | % | source |\n|---|---|---|---|---|---|---|\n" + ([.objects[] | "| \(.name) | \(.kind) | \(.table) | \(.rows // "") | \(.gib) | \(.percent // "") | \(.source // "") |"] | join("\n")) + "\n" + (if (.errors | length) > 0 then "\nErrors:\n" + ([.errors[] | "- \(.name): \(.message)"] | join("\n")) + "\n" else "" end)' sizes.json
+            echo '````json'
+            cat sizes.json
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: d1-sizes
+          path: sizes.json
+
   diff:
-    if: ${{ inputs.mode != 'lane-keys' }}
+    if: ${{ inputs.mode != 'lane-keys' && inputs.mode != 'sizes' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

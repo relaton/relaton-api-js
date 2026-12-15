@@ -522,10 +522,41 @@ export async function probe(
   return results;
 }
 
+/** A known gap that `arm` accepts: a whole flavor, or one counted table of it. */
+export interface ArmWaiver {
+  flavor: string;
+  table?: CountedTable;
+}
+
+/** Parse `flavor[:table],...`, for example `ids,rfcs:document_realizations`. */
+export function parseArmWaivers(spec: string): ArmWaiver[] {
+  return spec.split(",").map((part) => {
+    const [flavor, table] = part.trim().split(":");
+    if (!flavor) throw new Error(`empty waiver in "${spec}"`);
+    if (table === undefined) return { flavor };
+    if (!(table in COUNT_SQL)) throw new Error(`unknown table "${table}" in waiver "${part.trim()}"`);
+    return { flavor, table: table as CountedTable };
+  });
+}
+
+function waiverMatches(waiver: ArmWaiver, table: CountedTable, flavor: string): boolean {
+  return waiver.flavor === flavor && (waiver.table === undefined || waiver.table === table);
+}
+
+function waiverLabel(waiver: ArmWaiver): string {
+  return waiver.table ? `${waiver.flavor}:${waiver.table}` : waiver.flavor;
+}
+
 export async function arm(
-  opts: WriteOpts & { requireArming?: boolean } = {},
+  opts: WriteOpts & { requireArming?: boolean; waive?: ArmWaiver[] } = {},
   env: CfEnv,
-): Promise<{ armed: boolean; flavors: number; shadow_total: number; live_total: number }> {
+): Promise<{
+  armed: boolean;
+  flavors: number;
+  shadow_total: number;
+  live_total: number;
+  waived: TableDrift[];
+}> {
   const { fetchApi, accountId } = writeCtx(opts, env);
   const pair = await listPair(fetchApi, accountId);
   const settings = await getSettings(fetchApi, accountId);
@@ -539,13 +570,25 @@ export async function arm(
   const live = await countTables(fetchApi, accountId, lane.live_id, opts.retryDelaysMs);
   const dark = await countTables(fetchApi, accountId, lane.dark_id, opts.retryDelaysMs);
 
-  const missing = [...live.documents_v2.keys()].filter((f) => !dark.documents_v2.has(f));
+  const waivers = opts.waive ?? [];
+  const isWaived = (table: CountedTable, flavor: string) =>
+    waivers.some((w) => waiverMatches(w, table, flavor));
+
+  const absent = [...live.documents_v2.keys()].filter((f) => !dark.documents_v2.has(f));
+  const missing = absent.filter((f) => !isWaived("documents_v2", f));
   if (missing.length) {
     throw new Error(`dark database is missing flavors live holds: ${missing.join(", ")}`);
   }
-  const short = driftOf(live, dark).filter(
-    (d) => d.dark < d.live * ARM_COVERAGE && d.live - d.dark > ARM_SHORTFALL_TOLERANCE,
-  );
+  const isGap = (d: TableDrift) =>
+    (d.dark < d.live * ARM_COVERAGE && d.live - d.dark > ARM_SHORTFALL_TOLERANCE) ||
+    (d.table === "documents_v2" && absent.includes(d.flavor));
+  const gaps = driftOf(live, dark).filter(isGap);
+  const waived = gaps.filter((d) => isWaived(d.table, d.flavor));
+  const unused = waivers.filter((w) => !waived.some((d) => waiverMatches(w, d.table, d.flavor)));
+  if (unused.length) {
+    throw new Error(`waiver matches no gap: ${unused.map(waiverLabel).join(", ")}`);
+  }
+  const short = gaps.filter((d) => !isWaived(d.table, d.flavor));
   if (short.length) {
     const detail = short.map((d) => `${d.table} ${d.flavor} ${d.dark}/${d.live}`).join(", ");
     throw new Error(`partial shadow, refusing to arm: ${detail}`);
@@ -557,6 +600,7 @@ export async function arm(
     flavors: dark.documents_v2.size,
     shadow_total: total(dark.documents_v2),
     live_total: total(live.documents_v2),
+    waived,
   };
 }
 

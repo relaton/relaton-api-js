@@ -51,6 +51,7 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
     ["iso", "iso", "ISO 19115:2003", { dated: "ISO19115:2003", undated: "ISO19115", all_parts: "ISO19115" }],
     ["iso", "iso", "ISO 19115-1:2014/Amd 1:2018", { undated: "ISO19115-1/AMD1", all_parts: "ISO19115/AMD1" }],
     ["iec", "iec", "IEC 62019:2016", { undated: "IEC62019" }],
+    ["iec", "iec", "IEC 60079-11/COR1/FRAGF ED7", { dated: "IEC60079-11/COR1/FRAGCFED7" }],
     ["ietf", "ietf", "RFC 2045", { dated: "RFC2045", undated: "RFC2045", all_parts: "RFC2045" }],
     ["rfcs", "ietf", "RFC 2045", { undated: "RFC2045" }],
     ["itu", "itu", "ITU-T G.989.3 (05/2015)", { dated: "ITU-TG.989.3(05/2015)", undated: "ITU-TG.989.3" }],

@@ -25,7 +25,8 @@
 //   arming   the shadow database is being populated by full sweeps;
 //            promote refuses
 //   armed    the shadow covers live's corpus (arm verifies, for each
-//            flavor and each of documents_v2, doc_keys and identifiers:
+//            flavor and each of documents_v2, doc_keys, identifiers and
+//            document_realizations:
 //            >=95% of live's rows, or at most 10 rows short); waves
 //            promote + catch up
 //   degraded a catch-up replay failed after the last promotion; promote
@@ -399,6 +400,8 @@ const COUNT_SQL = {
     "SELECT d.flavor AS flavor, COUNT(*) AS n FROM doc_keys AS k JOIN documents_v2 AS d ON d.key = k.document GROUP BY d.flavor ORDER BY d.flavor",
   identifiers:
     "SELECT d.flavor AS flavor, COUNT(*) AS n FROM identifiers AS i JOIN documents_v2 AS d ON d.key = i.document GROUP BY d.flavor ORDER BY d.flavor",
+  document_realizations:
+    "SELECT flavor, COUNT(*) AS n FROM document_realizations GROUP BY flavor ORDER BY flavor",
 } as const;
 
 export type CountedTable = keyof typeof COUNT_SQL;

@@ -417,7 +417,7 @@ function tableApi(
         const hit = lookups[db]?.[table]?.[String(params[0])];
         return [{ results: hit ? [{ document: hit }] : [] }];
       }
-      const table = sql.match(/FROM (doc_keys|identifiers|documents_v2)/)![1]!;
+      const table = sql.match(/FROM (doc_keys|identifiers|document_realizations|documents_v2)/)![1]!;
       const byFlavor = counts[db]?.[table] ?? {};
       return [{ results: Object.entries(byFlavor).map(([flavor, n]) => ({ flavor, n })) }];
     }
@@ -430,6 +430,32 @@ const fullCounts = (iso: number, itu: number): TableCounts => ({
   documents_v2: { iso, itu },
   doc_keys: { iso, itu },
   identifiers: { iso: iso * 2, itu: itu * 2 },
+  document_realizations: { iso, itu },
+});
+
+describe("arm coverage of realizations", () => {
+  it("refuses a dark side whose realizations a skipped wave left empty", async () => {
+    const { api, settings } = tableApi(settingsWith(SHADOW.uuid, "arming"), {
+      [SHADOW.uuid]: fullCounts(100, 50),
+      [LIVE.uuid]: { ...fullCounts(100, 50), document_realizations: { iso: 100 } },
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await expect(arm({ requireArming: true, fetchApi: api, ...writeOpts }, env)).rejects.toThrow(
+      /partial shadow, refusing to arm: document_realizations itu 0\/50/,
+    );
+    expect(deployed).toHaveLength(0);
+  });
+
+  it("arms when the dark realizations cover live", async () => {
+    const { api, settings } = tableApi(settingsWith(SHADOW.uuid, "arming"), {
+      [SHADOW.uuid]: fullCounts(100, 50),
+      [LIVE.uuid]: fullCounts(100, 50),
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    const r = await arm({ requireArming: true, fetchApi: api, ...writeOpts }, env);
+    expect(r.armed).toBe(true);
+    expect(deployed).toEqual(["wrangler.flip.jsonc"]);
+  });
 });
 
 describe("diff", () => {
@@ -447,7 +473,7 @@ describe("diff", () => {
   it("reports a flavor that only one side holds", async () => {
     const { api } = tableApi(settingsWith(SHADOW.uuid, "armed"), {
       [SHADOW.uuid]: fullCounts(10, 5),
-      [LIVE.uuid]: { documents_v2: { iso: 10, itu: 5, iana: 3 }, doc_keys: { iso: 10, itu: 5 }, identifiers: { iso: 20, itu: 10 } },
+      [LIVE.uuid]: { documents_v2: { iso: 10, itu: 5, iana: 3 }, doc_keys: { iso: 10, itu: 5 }, identifiers: { iso: 20, itu: 10 }, document_realizations: { iso: 10, itu: 5 } },
     });
     const r = await diff({ fetchApi: api }, env);
     expect(r.drift).toEqual([{ table: "documents_v2", flavor: "iana", live: 0, dark: 3 }]);
@@ -460,7 +486,7 @@ describe("diff", () => {
     });
     const r = await diff({ fetchApi: api }, env);
     expect(r.drift).toEqual([]);
-    expect(queries).toHaveLength(6);
+    expect(queries).toHaveLength(8);
     expect(queries.every((q) => /^SELECT /.test(q.sql))).toBe(true);
   });
 });

@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import {
   arm,
   diff,
+  parseArmWaivers,
   getStatus,
   probe,
   promote,
@@ -66,7 +67,14 @@ async function main(argv: string[]): Promise<void> {
       break;
     }
     case "arm": {
-      const r = await arm(writeOpts(), env);
+      const waiveAt = rest.indexOf("--waive");
+      const waiveSpec = waiveAt >= 0 ? rest[waiveAt + 1] : undefined;
+      if (waiveAt >= 0 && !waiveSpec) throw new Error("usage: arm [--waive flavor[:table],...]");
+      const waive = waiveSpec ? parseArmWaivers(waiveSpec) : [];
+      const r = await arm({ waive, ...writeOpts() }, env);
+      for (const d of r.waived) {
+        console.log(`waived: ${d.table} ${d.flavor} ${d.dark}/${d.live}`);
+      }
       console.log(
         `armed: ${r.flavors} flavors, shadow ${r.shadow_total} records vs live ${r.live_total}`,
       );

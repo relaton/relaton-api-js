@@ -10,6 +10,7 @@ import {
   renderConfig,
   setState,
   stripJsonc,
+  parseArmWaivers,
   type CfBinding,
   type CfDatabase,
   type CfSettings,
@@ -230,7 +231,7 @@ describe("arm", () => {
     const { api, settings } = fakeApi(settingsWith(LIVE.uuid, "arming"));
     const { writeOpts, deployed } = fakeDeploy(settings);
     const r = await arm({ requireArming: true, fetchApi: api, ...writeOpts }, env);
-    expect(r).toEqual({ armed: true, flavors: 2, shadow_total: 16, live_total: 15 });
+    expect(r).toEqual({ armed: true, flavors: 2, shadow_total: 16, live_total: 15, waived: [] });
     expect(deployed).toEqual(["wrangler.flip.jsonc"]);
     expect(settings.current.bindings.find((b) => b.name === "BLUEGREEN")!.text).toBe("armed");
     // arming leaves the binding untouched
@@ -433,6 +434,133 @@ const fullCounts = (iso: number, itu: number): TableCounts => ({
   document_realizations: { iso, itu },
 });
 
+const supersededLive = (): TableCounts => ({
+  documents_v2: { iso: 100, ids: 40 },
+  doc_keys: { iso: 100, ids: 40 },
+  identifiers: { iso: 200, ids: 41 },
+  document_realizations: { iso: 100, ids: 40, rfcs: 30 },
+});
+const sweptDark = (): TableCounts => ({
+  documents_v2: { iso: 100 },
+  doc_keys: { iso: 100 },
+  identifiers: { iso: 200 },
+  document_realizations: { iso: 100 },
+});
+
+describe("parseArmWaivers", () => {
+  it("reads whole-flavor and flavor:table waivers", () => {
+    expect(parseArmWaivers("ids, rfcs:document_realizations")).toEqual([
+      { flavor: "ids" },
+      { flavor: "rfcs", table: "document_realizations" },
+    ]);
+  });
+
+  it("rejects a table the gate does not count", () => {
+    expect(() => parseArmWaivers("rfcs:titles")).toThrow(/unknown table "titles"/);
+  });
+
+  it("rejects an empty waiver", () => {
+    expect(() => parseArmWaivers("ids,,rfcs")).toThrow(/empty waiver/);
+  });
+});
+
+describe("arm waivers", () => {
+  it("still refuses a superseded live-only flavor without a waiver", async () => {
+    const { api, settings } = tableApi(settingsWith(SHADOW.uuid, "arming"), {
+      [SHADOW.uuid]: supersededLive(),
+      [LIVE.uuid]: sweptDark(),
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await expect(arm({ requireArming: true, fetchApi: api, ...writeOpts }, env)).rejects.toThrow(
+      /missing flavors live holds: ids/,
+    );
+    expect(deployed).toHaveLength(0);
+  });
+
+  it("arms past the named gaps and reports each waived row", async () => {
+    const { api, settings } = tableApi(settingsWith(SHADOW.uuid, "arming"), {
+      [SHADOW.uuid]: supersededLive(),
+      [LIVE.uuid]: sweptDark(),
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    const r = await arm(
+      {
+        requireArming: true,
+        fetchApi: api,
+        waive: parseArmWaivers("ids,rfcs:document_realizations"),
+        ...writeOpts,
+      },
+      env,
+    );
+    expect(r.armed).toBe(true);
+    expect(r.waived).toEqual([
+      { table: "documents_v2", flavor: "ids", live: 40, dark: 0 },
+      { table: "doc_keys", flavor: "ids", live: 40, dark: 0 },
+      { table: "identifiers", flavor: "ids", live: 41, dark: 0 },
+      { table: "document_realizations", flavor: "ids", live: 40, dark: 0 },
+      { table: "document_realizations", flavor: "rfcs", live: 30, dark: 0 },
+    ]);
+    expect(deployed).toEqual(["wrangler.flip.jsonc"]);
+  });
+
+  it("does not let a table waiver cover the flavor's other tables", async () => {
+    const live = supersededLive();
+    live.doc_keys = { ...live.doc_keys, rfcs: 30 };
+    const { api, settings } = tableApi(settingsWith(SHADOW.uuid, "arming"), {
+      [SHADOW.uuid]: live,
+      [LIVE.uuid]: sweptDark(),
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await expect(
+      arm(
+        {
+          requireArming: true,
+          fetchApi: api,
+          waive: parseArmWaivers("ids,rfcs:document_realizations"),
+          ...writeOpts,
+        },
+        env,
+      ),
+    ).rejects.toThrow(/partial shadow, refusing to arm: doc_keys rfcs 0\/30/);
+    expect(deployed).toHaveLength(0);
+  });
+
+  it("accepts a waiver for a small live-only flavor below the shortfall tolerance", async () => {
+    const live = sweptDark();
+    live.documents_v2 = { ...live.documents_v2, rfcsubseries: 4 };
+    const { api, settings } = tableApi(settingsWith(SHADOW.uuid, "arming"), {
+      [SHADOW.uuid]: live,
+      [LIVE.uuid]: sweptDark(),
+    });
+    const { writeOpts } = fakeDeploy(settings);
+    const r = await arm(
+      { requireArming: true, fetchApi: api, waive: parseArmWaivers("rfcsubseries"), ...writeOpts },
+      env,
+    );
+    expect(r.waived).toEqual([{ table: "documents_v2", flavor: "rfcsubseries", live: 4, dark: 0 }]);
+  });
+
+  it("refuses a waiver that matches no gap, so a stale waiver cannot hide a later one", async () => {
+    const { api, settings } = tableApi(settingsWith(SHADOW.uuid, "arming"), {
+      [SHADOW.uuid]: supersededLive(),
+      [LIVE.uuid]: sweptDark(),
+    });
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await expect(
+      arm(
+        {
+          requireArming: true,
+          fetchApi: api,
+          waive: parseArmWaivers("ids,rfcs:document_realizations,iso"),
+          ...writeOpts,
+        },
+        env,
+      ),
+    ).rejects.toThrow(/waiver matches no gap: iso/);
+    expect(deployed).toHaveLength(0);
+  });
+});
+
 describe("arm coverage of realizations", () => {
   it("refuses a dark side whose realizations a skipped wave left empty", async () => {
     const { api, settings } = tableApi(settingsWith(SHADOW.uuid, "arming"), {
@@ -539,7 +667,7 @@ describe("arm per flavor and per lookup table", () => {
     });
     const { writeOpts, deployed } = fakeDeploy(settings);
     const r = await arm({ requireArming: true, fetchApi: api, ...writeOpts }, env);
-    expect(r).toEqual({ armed: true, flavors: 2, shadow_total: 1510, live_total: 1500 });
+    expect(r).toEqual({ armed: true, flavors: 2, shadow_total: 1510, live_total: 1500, waived: [] });
     expect(deployed).toHaveLength(1);
   });
 

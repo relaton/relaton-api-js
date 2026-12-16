@@ -84,8 +84,10 @@ jobs:
             # The weekly sweep walks the whole data fleet, named by the
             # fleet's own census: relaton/support's data-index/configs.yml
             # (the same file the Pages deploy and branding read). A repo
-            # registered there joins the sweep with no workflow change -
-            # fleet membership IS ingest membership. Each row's repo slug
+            # registered there joins the sweep with no workflow change,
+            # unless its row sets `ingest: false` (a superseded dataset);
+            # dispatch-gate applies the same rule (tools/ingest_membership.mjs)
+            # to push dispatches. Each row's repo slug
             # names relaton-data-<repo>, whose Pages site carries the
             # machine index this workflow ingests.
             curl -sf https://raw.githubusercontent.com/relaton/support/main/data-index/configs.yml \
@@ -369,9 +371,47 @@ jobs:
             exit 1
           fi
           echo "previous live caught up"
+  # A dispatch obeys the same `ingest: false` flag as the weekly sweep: a
+  # superseded repo that still dispatches on push must not take the shared
+  # keys back from the dataset that supersedes it. A failed gate ingests:
+  # only an explicit ingest=false skips the wave.
+  dispatch-gate:
+    if: github.event_name == 'repository_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      ingest: ${{ steps.member.outputs.ingest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Read the flavor's ingest flag
+        id: member
+        env:
+          FLAVOR: ${{ github.event.client_payload.flavor }}
+        run: |
+          # A configs.yml read failure must not drop a dataset update: ingest.
+          if ! curl -sf https://raw.githubusercontent.com/relaton/support/main/data-index/configs.yml > configs.yml \
+            || ! verdict=$(node tools/ingest_membership.mjs member "$FLAVOR" < configs.yml 2> reason.txt) \
+            || [ -z "$verdict" ]; then
+            cat reason.txt 2>/dev/null || true
+            echo "::warning::configs.yml read failed - ingesting ${FLAVOR}"
+            echo "ingest=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$verdict" >> "$GITHUB_OUTPUT"
+          if [ "$verdict" = "ingest=false" ]; then
+            echo "::notice::$(cat reason.txt)"
+          else
+            cat reason.txt
+          fi
+
   # One relaton-data-* slice, dispatched by that dataset's own push workflow.
   ingest-dispatch:
-    if: github.event_name == 'repository_dispatch'
+    needs: dispatch-gate
+    if: ${{ !cancelled() && github.event_name == 'repository_dispatch' && needs.dispatch-gate.outputs.ingest != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     concurrency:

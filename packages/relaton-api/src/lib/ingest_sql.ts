@@ -96,6 +96,7 @@ export const EMBED_FRESHNESS_SET = `embedded_at = CASE WHEN documents_search.doc
 
 function multiRowUpsert(
   table: string, columns: string[], pk: string, hold: string[], tuples: unknown[][], extraSet: string[] = [],
+  isOwnerOnly = false,
 ): SqlStatement[] {
   if (!tuples.length) return [];
   const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
@@ -106,7 +107,7 @@ function multiRowUpsert(
   ].join(", ");
   return groupTuples(tuples, maxRows).map((group) => ({
     sql: `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${group.map(() => rowSql).join(", ")}
-           ON CONFLICT (${pk}) DO UPDATE SET ${updateSet}`,
+           ON CONFLICT (${pk}) DO UPDATE SET ${updateSet}${isOwnerOnly ? ` WHERE ${table}.flavor = excluded.flavor` : ""}`,
     binds: group.flat(),
   }));
 }
@@ -246,8 +247,6 @@ export async function buildIngestStatements(
     ));
   }
 
-  // 3. Secondary realizations insert into documents_v2 / documents_search ONLY
-  //    when the Work does not exist yet (never overwriting the primary flavor).
   if (secondaryRows.length) {
     const columns = ["key", "flavor", "file", "data", "indexed_at"];
     const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
@@ -255,16 +254,23 @@ export async function buildIngestStatements(
     const tuples = secondaryRows.map((r) => [r.key, r.file, JSON.stringify(r.data)]);
     for (const group of groupTuples(tuples, maxRows)) {
       stmts.push({
-        sql: `INSERT OR IGNORE INTO documents_v2 (key, flavor, file, data, indexed_at)
-           VALUES ${group.map(() => rowSql).join(", ")}`,
+        sql: `INSERT INTO documents_v2 (key, flavor, file, data, indexed_at)
+           VALUES ${group.map(() => rowSql).join(", ")}
+           ON CONFLICT (key) DO UPDATE SET
+             file = excluded.file, data = excluded.data, indexed_at = excluded.indexed_at
+           WHERE documents_v2.flavor = excluded.flavor`,
         binds: group.flatMap((t) => [t[0], flavor, t[1], t[2], ingestedAt]),
       });
     }
 
-    stmts.push(...multiRowInsertIgnore(
+    stmts.push(...multiRowUpsert(
       "documents_search",
       [...SEARCH_ROW_COLUMNS],
+      "key",
+      ["embedded_at", "publisher", "number", "part"],
       secondarySearchRows.map(searchRowValues),
+      [EMBED_FRESHNESS_SET],
+      true,
     ));
   }
 

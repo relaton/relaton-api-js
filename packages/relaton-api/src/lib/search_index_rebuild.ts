@@ -1,4 +1,4 @@
-import { bulkTriggerDropStatements, bulkTriggerRestoreStatements } from "./ingest_sql.ts";
+import { bulkTriggerDropStatements, bulkTriggerRestoreStatements } from "./search_triggers.ts";
 
 export type RunQuery = (sql: string) => Promise<Array<Record<string, unknown>>>;
 

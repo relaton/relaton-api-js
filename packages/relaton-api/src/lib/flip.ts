@@ -52,6 +52,7 @@
 // deploy through a DeployFn, so the logic is testable without Cloudflare.
 
 import { normKey } from "../pubid/norm_key.ts";
+import { searchHealth, searchHealthProblems } from "./search_index_rebuild.ts";
 
 export const WORKER_NAME = "api-relaton-org";
 const ARM_COVERAGE = 0.95;
@@ -592,6 +593,13 @@ export async function arm(
   if (short.length) {
     const detail = short.map((d) => `${d.table} ${d.flavor} ${d.dark}/${d.live}`).join(", ");
     throw new Error(`partial shadow, refusing to arm: ${detail}`);
+  }
+  const darkSearch = await searchHealth((sql) =>
+    queryDb(fetchApi, accountId, lane.dark_id, sql, undefined, opts.retryDelaysMs),
+  );
+  const searchProblems = searchHealthProblems(darkSearch);
+  if (searchProblems.length) {
+    throw new Error(`dark search indexes incomplete, refusing to arm: ${searchProblems.join(", ")}`);
   }
   const total = (counts: Map<string, number>) => [...counts.values()].reduce((acc, n) => acc + n, 0);
   await mutateViaDeploy({ dbId: lane.live_id, bluegreen: "armed" }, opts, env);

@@ -22,6 +22,9 @@ jobs:
   bulk:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    concurrency:
+      group: ingest-d1
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -149,6 +152,12 @@ jobs:
             echo "flavors_v2.indexed_at for ${flavor} is stale — the import tail was lost"
             exit 1
           fi
+      - name: Repair the search indexes
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ steps.lane.outputs.target }}
+        run: node --experimental-strip-types scripts/search_index_rebuild.ts "$TARGET"
 
       - name: Promote the wave to readers
         id: promote
@@ -195,6 +204,9 @@ jobs:
           done
           if [ "$ok" = "1" ] && [ -f "bulk-sql/${flavor}-reconcile.sql" ]; then
             import_one "bulk-sql/${flavor}-reconcile.sql" || ok=0
+          fi
+          if [ "$ok" = "1" ]; then
+            node --experimental-strip-types scripts/search_index_rebuild.ts "$prev" || ok=0
           fi
           if [ "$ok" != "1" ]; then
             echo "catch-up failed after retries - degrading bluegreen"

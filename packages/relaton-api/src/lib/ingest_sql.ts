@@ -419,8 +419,7 @@ export async function buildIngestStatements(
 // the import API's patience and wrangler silently drops the rest of the
 // file ("Warning: leftover buffer", 2026-11-12 etsi legs, twice,
 // deterministically at the same statement). The bulk path drops the
-// triggers before the data files, restores them with the reconciler, and
-// rebuilds the external-content index wholesale from the content table.
+// triggers before the data files.
 // The worker POST path never touches these - its batches are small.
 // Trigger bodies mirror migration 0009; keep them in sync.
 export function bulkTriggerDropStatements(): SqlStatement[] {
@@ -461,12 +460,6 @@ END`,
 END`,
       binds: [],
     },
-    // External-content FTS5: the index is rebuilt wholesale from the
-    // content table (documents_search), which the data files just landed.
-    {
-      sql: `INSERT INTO documents_search_fts(documents_search_fts) VALUES('rebuild')`,
-      binds: [],
-    },
     {
       sql: `CREATE TRIGGER IF NOT EXISTS documents_search_trigram_ai AFTER INSERT ON documents_search BEGIN
   INSERT INTO documents_search_trigram(rowid, docid, title, norm)
@@ -488,24 +481,6 @@ END`,
   INSERT INTO documents_search_trigram(rowid, docid, title, norm)
   VALUES (new.rowid, new.docid, new.title, new.norm);
 END`,
-      binds: [],
-    },
-  ];
-}
-
-// The whole-table rebuilds, each its OWN import: a rebuild approaches the
-// per-import CPU budget alone, so it must never share a file with anything
-// (the 2026-11-15 iho leg stacked 80 rounds + both rebuilds in one file -
-// the cumulative CPU bust corrupted the trigram table mid-rebuild;
-// standalone, each rebuild fits). One file per rebuild.
-export function bulkIndexRebuildStatements(): SqlStatement[] {
-  return [
-    {
-      sql: `INSERT INTO documents_search_fts(documents_search_fts) VALUES('rebuild')`,
-      binds: [],
-    },
-    {
-      sql: `INSERT INTO documents_search_trigram(documents_search_trigram) VALUES('rebuild')`,
       binds: [],
     },
   ];

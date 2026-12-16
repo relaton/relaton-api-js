@@ -34,6 +34,11 @@ function settingsWith(dbId: string, bluegreen: string, extra: CfBinding[] = []):
   };
 }
 
+const HEALTHY_SEARCH = { search_rows: 1500, fts_rows: 1500, trigram_rows: 1500, triggers: 6 };
+
+const isSearchHealthQuery = (body: unknown) =>
+  String((body as { sql?: string } | undefined)?.sql ?? "").includes("documents_search_fts_docsize");
+
 /** A fake CF API over an in-memory settings cell, recording queries. */
 function fakeApi(initial: CfSettings) {
   const settings: { current: CfSettings } = { current: initial };
@@ -45,6 +50,7 @@ function fakeApi(initial: CfSettings) {
       return settings.current;
     }
     const q = path.match(/^\/accounts\/acct\/d1\/database\/([^/]+)\/query$/);
+    if (q && isSearchHealthQuery(opts.body)) return [{ results: [HEALTHY_SEARCH] }];
     if (q) {
       const rows =
         q[1] === LIVE.uuid
@@ -269,9 +275,10 @@ describe("arm", () => {
     const { api, settings } = fakeApi(settingsWith(LIVE.uuid, "arming"));
     const { writeOpts, deployed } = fakeDeploy(settings);
     let bursts = 0;
-    api.mockImplementation(async (path: string) => {
+    api.mockImplementation(async (path: string, opts: { body?: unknown } = {}) => {
       if (path === "/accounts/acct/d1/database") return [LIVE, SHADOW];
       if (path.endsWith("/settings")) return settings.current;
+      if (path.includes("/query") && isSearchHealthQuery(opts.body)) return [{ results: [HEALTHY_SEARCH] }];
       if (path.includes("/query")) {
         if (bursts < 2) {
           bursts++;
@@ -394,10 +401,12 @@ describe("renderConfig", () => {
 
 type TableCounts = Record<string, Record<string, number>>;
 
+
 function tableApi(
   initial: CfSettings,
   counts: Record<string, TableCounts>,
   lookups: Record<string, Record<string, Record<string, string>>> = {},
+  searchByDb: Record<string, typeof HEALTHY_SEARCH> = {},
 ) {
   const settings: { current: CfSettings } = { current: initial };
   const queries: { db: string; sql: string; params?: unknown[] }[] = [];
@@ -418,6 +427,7 @@ function tableApi(
         const hit = lookups[db]?.[table]?.[String(params[0])];
         return [{ results: hit ? [{ document: hit }] : [] }];
       }
+      if (isSearchHealthQuery(opts.body)) return [{ results: [searchByDb[db] ?? HEALTHY_SEARCH] }];
       const table = sql.match(/FROM (doc_keys|identifiers|document_realizations|documents_v2)/)![1]!;
       const byFlavor = counts[db]?.[table] ?? {};
       return [{ results: Object.entries(byFlavor).map(([flavor, n]) => ({ flavor, n })) }];
@@ -656,6 +666,38 @@ describe("probe", () => {
       lookup_unhyphenated: "RFC 8446",
       docid: "RFC 8446",
     });
+  });
+});
+
+describe("arm search index gate", () => {
+  it("refuses a dark side whose search indexes miss rows or triggers", async () => {
+    const { api, settings } = tableApi(
+      settingsWith(LIVE.uuid, "arming"),
+      { [LIVE.uuid]: fullCounts(1000, 500), [SHADOW.uuid]: fullCounts(1000, 500) },
+      {},
+      { [SHADOW.uuid]: { search_rows: 1500, fts_rows: 0, trigram_rows: 0, triggers: 0 } },
+    );
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await expect(arm({ requireArming: true, fetchApi: api, ...writeOpts }, env)).rejects.toThrow(
+      "dark search indexes incomplete, refusing to arm: documents_search_fts 0/1500, documents_search_trigram 0/1500, triggers 0/6",
+    );
+    expect(deployed).toHaveLength(0);
+  });
+
+  it("checks the dark side only, and no waiver skips the check", async () => {
+    const { api, settings, queries } = tableApi(
+      settingsWith(SHADOW.uuid, "arming"),
+      { [SHADOW.uuid]: supersededLive(), [LIVE.uuid]: sweptDark() },
+      {},
+      { [LIVE.uuid]: { search_rows: 1500, fts_rows: 1500, trigram_rows: 1500, triggers: 5 } },
+    );
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    await expect(
+      arm({ requireArming: true, waive: parseArmWaivers("ids,rfcs"), fetchApi: api, ...writeOpts }, env),
+    ).rejects.toThrow(/triggers 5\/6/);
+    expect(deployed).toHaveLength(0);
+    const searchReads = queries.filter((q) => q.sql.includes("documents_search_fts_docsize"));
+    expect(searchReads.map((q) => q.db)).toEqual([LIVE.uuid]);
   });
 });
 

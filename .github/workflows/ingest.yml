@@ -277,6 +277,13 @@ jobs:
           done
           echo "import of $rec failed after 3 attempts"
           exit 1
+      - name: Repair the search indexes
+        if: steps.generation.outputs.skip != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ steps.lane.outputs.target }}
+        run: node --experimental-strip-types scripts/search_index_rebuild.ts "$TARGET"
 
       - name: Stamp the index generation
         id: stamp
@@ -347,6 +354,9 @@ jobs:
           done
           if [ "$ok" = "1" ] && [ -f "bulk-sql/${flavor}-reconcile.sql" ]; then
             import_one "bulk-sql/${flavor}-reconcile.sql" || ok=0
+          fi
+          if [ "$ok" = "1" ]; then
+            node --experimental-strip-types scripts/search_index_rebuild.ts "$prev" || ok=0
           fi
           if [ "$ok" = "1" ] && [ -n "$SHA_STAMP" ]; then
             npx wrangler d1 execute "$prev" --remote \
@@ -530,6 +540,13 @@ jobs:
           done
           echo "import of $rec failed after 3 attempts"
           exit 1
+      - name: Repair the search indexes
+        if: steps.generation.outputs.skip != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ steps.lane.outputs.target }}
+        run: node --experimental-strip-types scripts/search_index_rebuild.ts "$TARGET"
       - name: Stamp the index generation
         id: stamp
         env:
@@ -598,6 +615,9 @@ jobs:
           done
           if [ "$ok" = "1" ] && [ -f "bulk-sql/${flavor}-reconcile.sql" ]; then
             import_one "bulk-sql/${flavor}-reconcile.sql" || ok=0
+          fi
+          if [ "$ok" = "1" ]; then
+            node --experimental-strip-types scripts/search_index_rebuild.ts "$prev" || ok=0
           fi
           if [ "$ok" = "1" ] && [ -n "$SHA_STAMP" ]; then
             npx wrangler d1 execute "$prev" --remote \

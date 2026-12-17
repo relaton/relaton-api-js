@@ -51,7 +51,7 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
     ["iso", "iso", "ISO 19115:2003", { dated: "ISO19115:2003", undated: "ISO19115", all_parts: "ISO19115" }],
     ["iso", "iso", "ISO 19115-1:2014/Amd 1:2018", { undated: "ISO19115-1/AMD1", all_parts: "ISO19115/AMD1" }],
     ["iec", "iec", "IEC 62019:2016", { undated: "IEC62019" }],
-    ["iec", "iec", "IEC 60079-11/COR1/FRAGF ED7", { dated: "IEC60079-11/COR1/FRAGCFED7" }],
+    ["iec", "iec", "IEC 60079-11/COR1/FRAGF ED7", { dated: "IEC60079-11/COR1/FRAGFED7" }],
     ["ietf", "ietf", "RFC 2045", { dated: "RFC2045", undated: "RFC2045", all_parts: "RFC2045" }],
     ["rfcs", "ietf", "RFC 2045", { undated: "RFC2045" }],
     ["itu", "itu", "ITU-T G.989.3 (05/2015)", { dated: "ITU-TG.989.3(05/2015)", undated: "ITU-TG.989.3" }],
@@ -79,6 +79,22 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
     }],
     ["ieee", "ieee", "IEC/IEEE P63195.2/E-2-2020-02", {
       dated: "IEC/IEEEP63195.2/E-2-2020-02", undated: "IEC/IEEEP63195.2/E-2",
+    }],
+    ["bsi", "bsi", "BS 2742:Addendum No. 1:1972", { dated: "BS2742:ADDENDUMNO.1:1972" }],
+    ["ieee", "ieee", "IEEE Std 844.1-2017/CSA C22.2 No. 293.1-17", {
+      undated: "IEEESTD844.1/CSAC22.2NO.293.1", all_parts: "IEEESTD844/CSAC22.2NO.293.1",
+    }],
+    ["ieee", "ieee", "IEEE Std 844.2-2017/CSA C293.2-17", {
+      undated: "IEEESTD844.2/CSAC293.2", all_parts: "IEEESTD844/CSAC293.2",
+    }],
+    ["csa", "csa", "CAN/CSA-C22.2 NO. 60601-1:14 + A2:22 (R2022) (CONSOLIDATED)", {
+      undated: "CAN/CSA-C22.2-60601-1+A2:22", all_parts: "CAN/CSA-C22.2-60601-1+A2:22",
+    }],
+    ["csa", "csa", "CAN/CSA-C22.2 NO. 60601-2-4:12 + A1:19 (R2021) (CONSOLIDATED)", {
+      undated: "CAN/CSA-C22.2-60601-2-4+A1:19", all_parts: "CAN/CSA-C22.2-60601-2-4+A1:19",
+    }],
+    ["ieee", "ieee", "IEEE Std 144-1971 (ANSI C37.24-1971)", {
+      dated: "IEEESTD144-1971(ANSIC37.24-1971)", undated: "IEEESTD144(ANSIC37.24)", all_parts: "IEEESTD144(ANSIC37.24)",
     }],
   ];
 

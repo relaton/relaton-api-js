@@ -23,7 +23,6 @@ import { lanesFromParse, placeholders, type LaneProbe } from "../pubid/lanes.ts"
 import {
   componentsOf,
   parseId,
-  parseIdSync,
   rootDocument,
   undatedHuman,
   type ParseReason,
@@ -77,7 +76,7 @@ function confirmMax(limit: number): number {
 // insertion order: re-inserting on a hit moves the entry to the end.
 const PARSE_CACHE_MAX = 2000;
 const parseCache = new Map<string, PubidId | null>();
-function parseRow(docid: string, flavor: string): PubidId | null {
+async function parseRow(docid: string, flavor: string): Promise<PubidId | null> {
   const key = `${flavor}\u0000${docid}`;
   if (parseCache.has(key)) {
     const hit = parseCache.get(key)!;
@@ -85,7 +84,8 @@ function parseRow(docid: string, flavor: string): PubidId | null {
     parseCache.set(key, hit);
     return hit;
   }
-  const parsed = parseIdSync(docid, flavor);
+  const parsed = await parseId(docid, flavor);
+  if (!parsed.ok && parsed.reason === "engine_unavailable") return null;
   const id = parsed.ok ? parsed.id : null;
   parseCache.set(key, id);
   if (parseCache.size > PARSE_CACHE_MAX) parseCache.delete(parseCache.keys().next().value!);
@@ -316,17 +316,22 @@ function tierOf(ref: PubidId, refDated: boolean, candidate: PubidId): MatchTier 
   return null;
 }
 
-function confirm(ref: PubidId, refDated: boolean, flavor: string, rows: Row[]): { row: Row; match: MatchTier }[] {
+async function confirm(
+  ref: PubidId,
+  refDated: boolean,
+  flavor: string,
+  rows: Row[],
+): Promise<{ row: Row; match: MatchTier }[]> {
+  // The row's own id, read by the grammar that read the input. A row
+  // of another family is never a subset match of it.
+  const ids = await Promise.all(rows.map((row) => (row.docid ? parseRow(row.docid, flavor) : null)));
   const out: { row: Row; match: MatchTier }[] = [];
-  for (const row of rows) {
-    if (!row.docid) continue;
-    // The row's own id, read by the grammar that read the input. A row
-    // of another family is never a subset match of it.
-    const id = parseRow(row.docid, flavor);
-    if (!id) continue;
+  rows.forEach((row, i) => {
+    const id = ids[i];
+    if (!id) return;
     const tier = safe(() => tierOf(ref, refDated, id));
     if (tier) out.push({ row, match: tier });
-  }
+  });
   return out;
 }
 

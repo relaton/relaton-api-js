@@ -8,6 +8,7 @@ import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { insertLaneRow } from "./lane-rows";
+import { laneKeysOf } from "@pubid/pubid/dist/lane-keys.js";
 import { parseId } from "../src/pubid/engine";
 import { recordGrammarMiss } from "../src/lib/obs";
 import type { Env } from "../src/env";
@@ -125,7 +126,7 @@ describe("parseId (worker-side @pubid/pubid grammars)", { timeout: 120_000 }, ()
     }
   });
 
-  it("parses the national adoptions through the sync worker entries", async () => {
+  it("parses the national adoptions through the wasm worker entries", async () => {
     const adoptions = [
       ["GOST R ISO 9001-2015", "gost"],
       ["EVS-EN ISO 9001:2015", "evs"],
@@ -170,10 +171,31 @@ describe("parseId (worker-side @pubid/pubid grammars)", { timeout: 120_000 }, ()
     }
   });
 
-  it("parses an oiml id with the pure-TS worker engine", async () => {
+  it("parses an oiml id through the wasm worker entry", async () => {
     const r = await parseId("OIML V 002", "oiml");
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.flavor).toBe("oiml");
+  });
+});
+
+describe("parseId (worker entries of @pubid/pubid 0.1.101)", { timeout: 120_000 }, () => {
+  it("parses un, amca and isbn ids through their worker entries", async () => {
+    const ids = [
+      ["ECE/TRANS/WP.29/2019/1", "un"],
+      ["AMCA 210-16", "amca"],
+      ["ISBN 978-3-16-148410-0", "isbn"],
+    ] as const;
+    for (const [q, flavor] of ids) {
+      const r = await parseId(q, flavor);
+      expect(r.ok, q).toBe(true);
+      if (r.ok) expect(r.flavor, q).toBe(flavor);
+    }
+  });
+
+  it("splits an IEEE ANSI adoption in the ieee worker entry", async () => {
+    const r = await parseId("IEEE Std 144-1971 (ANSI C37.24-1971)", "ieee");
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(laneKeysOf(r.id)).toMatchObject({ undated: "IEEESTD144(ANSIC37.24)" });
   });
 });
 
@@ -278,7 +300,7 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     expect(body.candidates[0]).toMatchObject({ key: "NIST SP 800-53r5", match: "exact" });
   });
 
-  it("parses a bare nist id once the sync grammars decline it", async () => {
+  it("parses a bare nist id once the earlier grammars in the try order decline it", async () => {
     const { body } = await resolve("q=NIST%20SP%20800-53r5");
     expect(body.parse_ok).toBe(true);
     expect(body.flavor).toBe("nist");

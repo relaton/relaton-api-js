@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ingestMembership, sweepFlavors } from "./ingest_membership.mjs";
+import { ingestMembership, staleFlavors, storedShas, sweepFlavors } from "./ingest_membership.mjs";
 
 const configsYaml = `
 repos:
@@ -71,4 +71,39 @@ test("the CLI prints ingest=true for an ingest member", () => {
   const result = runCli("itu");
   assert.equal(result.status, 0);
   assert.equal(result.stdout, "ingest=true\n");
+});
+
+test("a member whose manifest sha differs from the stored sha is stale", () => {
+  const stale = staleFlavors(["itu", "iso"], { itu: "new", iso: "same" }, { itu: "old", iso: "same" });
+  assert.deepEqual(stale, ["itu"]);
+});
+
+test("a member with a manifest and no stored sha is stale", () => {
+  assert.deepEqual(staleFlavors(["iala"], { iala: "a1" }, {}), ["iala"]);
+});
+
+test("a member with no published manifest is not stale", () => {
+  assert.deepEqual(staleFlavors(["wmo"], { wmo: null }, {}), []);
+  assert.deepEqual(staleFlavors(["wmo"], {}, { wmo: "a1" }), []);
+});
+
+test("only members can be stale, and the result is sorted", () => {
+  const stale = staleFlavors(["oiml", "iala"], { oiml: "x", iala: "y", ids: "z" }, {});
+  assert.deepEqual(stale, ["iala", "oiml"]);
+});
+
+test("storedShas reads the index_sha256 rows of a wrangler --json result", () => {
+  const wranglerJson = JSON.stringify([
+    { results: [
+      { key: "index_sha256:itu", value: "aa" },
+      { key: "index_sha256:iala", value: "bb" },
+    ] },
+  ]);
+  assert.deepEqual(storedShas(wranglerJson), { itu: "aa", iala: "bb" });
+});
+
+test("the CLI sweep command prints the ingest members as JSON", () => {
+  const result = spawnSync(process.execPath, [cliPath, "sweep"], { input: configsYaml, encoding: "utf8" });
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, '["iso","itu"]\n');
 });

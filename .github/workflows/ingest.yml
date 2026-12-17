@@ -13,6 +13,10 @@ name: ingest
 on:
   schedule:
     - cron: "0 3 * * 1"
+    # Hourly: ingest only the stale flavors. The ingest-d1 group keeps one
+    # pending run, so a newer run cancels a waiting dispatch; this run
+    # finds the flavor again by its changed manifest.
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       v2_flavors:
@@ -67,38 +71,80 @@ jobs:
 
   matrix:
     # A manual-reconcile dispatch runs reconcile-manual only. The weekly
-    # schedule and targeted dispatches drive the flavor matrix.
+    # schedule, the hourly stale sweep and targeted dispatches drive the
+    # flavor matrix.
     if: github.event_name != 'repository_dispatch' && inputs.reconcile_flavor == ''
       && (github.event_name == 'schedule' || inputs.v2_flavors != '')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       flavors: ${{ steps.set.outputs.flavors }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
       - id: set
         env:
           FLAVORS: ${{ inputs.v2_flavors }}
+          IS_STALE_SWEEP: ${{ github.event.schedule == '17 * * * *' }}
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ -n "$FLAVORS" ]; then
             echo "flavors=$(echo "$FLAVORS" | jq -Rc 'split(" ") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
-          else
-            # The weekly sweep walks the whole data fleet, named by the
-            # fleet's own census: relaton/support's data-index/configs.yml
-            # (the same file the Pages deploy and branding read). A repo
-            # registered there joins the sweep with no workflow change,
-            # unless its row sets `ingest: false` (a superseded dataset);
-            # dispatch-gate applies the same rule (tools/ingest_membership.mjs)
-            # to push dispatches. Each row's repo slug
-            # names relaton-data-<repo>, whose Pages site carries the
-            # machine index this workflow ingests.
-            curl -sf https://raw.githubusercontent.com/relaton/support/main/data-index/configs.yml \
-            | python3 -c 'import json, sys, yaml; print(json.dumps(sorted(row["repo"] for row in yaml.safe_load(sys.stdin)["repos"] if row.get("ingest", True))))' \
-            > flavors.json
-            echo "flavors=$(cat flavors.json)" >> "$GITHUB_OUTPUT"
-            cat flavors.json
+            exit 0
           fi
+          # The fleet's census is relaton/support's data-index/configs.yml
+          # (the same file the Pages deploy and branding read). A repo
+          # registered there joins the sweep with no workflow change,
+          # unless its row sets `ingest: false` (a superseded dataset);
+          # dispatch-gate applies the same rule to push dispatches. Each
+          # row's repo slug names relaton-data-<repo>, whose Pages site
+          # carries the machine index this workflow ingests.
+          if [ "$IS_STALE_SWEEP" != "true" ]; then
+            curl -sf https://raw.githubusercontent.com/relaton/support/main/data-index/configs.yml > configs.yml
+            node tools/ingest_membership.mjs sweep < configs.yml > flavors.json
+          else
+            # Any failure gives an empty list: the next hour tries again.
+            echo "[]" > flavors.json
+            # A run whose job waits for the ingest-d1 group is "pending",
+            # not "in_progress": count every run that is not completed.
+            others=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ingest.yml --event schedule --limit 20 \
+              --json databaseId,status --jq "[.[] | select(.status != \"completed\" and .databaseId != $GITHUB_RUN_ID)] | length" || echo 1)
+            if [ "$others" != "0" ]; then
+              echo "::notice::another scheduled ingest run is not complete - no stale sweep this hour"
+            elif ! curl -sf https://raw.githubusercontent.com/relaton/support/main/data-index/configs.yml > configs.yml; then
+              echo "::warning::stale sweep could not read configs.yml"
+            elif node --experimental-strip-types scripts/d1_flip.ts status > lane.json \
+                && state=$(jq -r .bluegreen lane.json); then
+              case "$state" in
+                armed|arming) target=$(jq -r .dark_name lane.json) ;;
+                *)            target=$(jq -r .live_name lane.json) ;;
+              esac
+              if npx wrangler d1 execute "$target" --remote --json \
+                  --command "SELECT key, value FROM meta WHERE key LIKE 'index_sha256:%'" > meta.json 2> wrangler.err \
+                && node tools/ingest_membership.mjs stale meta.json < configs.yml > stale.json; then
+                mv stale.json flavors.json
+              else
+                cat wrangler.err
+                echo "::warning::stale sweep could not read the index generations of ${target}"
+              fi
+            else
+              echo "::warning::stale sweep could not resolve the blue-green lane"
+            fi
+          fi
+          echo "flavors=$(cat flavors.json)" >> "$GITHUB_OUTPUT"
+          cat flavors.json
 
   ingest-v2:
     needs: matrix
+    if: needs.matrix.outputs.flavors != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     concurrency:

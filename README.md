@@ -46,6 +46,14 @@ The public API is read-only and requires no authentication.
   upserts, resumable via `.posted-*` markers). `tools/backfill.sh` runs all
   local clones; `.github/workflows/ingest.yml` keeps data fresh on a schedule.
 
+`ingest.yml` has three triggers:
+
+- **Push dispatch.** Each `relaton-data-*` repo sends `relaton-data-update` on push. The run ingests that flavor, unless its `configs.yml` row sets `ingest: false`.
+- **Weekly sweep** (Monday 03:00 UTC). The run ingests every ingest member of `configs.yml`.
+- **Hourly stale sweep** (minute 17). The run ingests only the stale flavors. A stale flavor has a published `manifest.json` sha256 that is not equal to its `index_sha256:<flavor>` row in `meta`.
+
+All ingest jobs use the `ingest-d1` concurrency group. GitHub keeps only one pending run in a group, so a newer run cancels a waiting dispatch. The hourly stale sweep ingests that flavor within one hour. The stale sweep does nothing while another scheduled ingest run is in progress.
+
 ### Lane keys
 
 The `documents_search` columns `norm`, `undated_norm` and `allparts_norm` are

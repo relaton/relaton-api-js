@@ -36,14 +36,77 @@ export function ingestMembership(configsYaml, flavor) {
   return { ingest: false, reason: `${flavor}: ingest: false in relaton/support configs.yml - skipping` };
 }
 
-function runCli([command, flavor]) {
-  if (command !== "member" || !flavor) {
-    process.stderr.write("usage: ingest_membership.mjs member <flavor> < configs.yml\n");
-    process.exit(2);
-  }
-  const membership = ingestMembership(readFileSync(0, "utf8"), flavor);
-  process.stdout.write(`ingest=${membership.ingest}\n`);
-  process.stderr.write(`${membership.reason}\n`);
+const INDEX_SHA_PREFIX = "index_sha256:";
+
+/**
+ * The ingest members whose published machine index changed since their last full wave.
+ * A member with no published manifest is not stale: there is nothing to ingest.
+ * @param {string[]} members The ingest member flavors.
+ * @param {Record<string, string | null>} manifestShas The sha256 of each published manifest, null when none.
+ * @param {Record<string, string>} storedShas The index_sha256 value of each flavor in the meta table.
+ * @returns {string[]} The stale flavors, sorted.
+ */
+export function staleFlavors(members, manifestShas, storedShas) {
+  return members
+    .filter((flavor) => manifestShas[flavor] && manifestShas[flavor] !== storedShas[flavor])
+    .sort();
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) runCli(process.argv.slice(2));
+/**
+ * The stored index generations, read from a `wrangler d1 execute --json` result of the meta table.
+ * @param {string} wranglerJson The wrangler output for `SELECT key, value FROM meta WHERE key LIKE 'index_sha256:%'`.
+ * @returns {Record<string, string>} The stored sha256 of each flavor.
+ */
+export function storedShas(wranglerJson) {
+  const rows = JSON.parse(wranglerJson)[0].results;
+  return Object.fromEntries(
+    rows
+      .filter((row) => row.key.startsWith(INDEX_SHA_PREFIX))
+      .map((row) => [row.key.slice(INDEX_SHA_PREFIX.length), row.value]),
+  );
+}
+
+async function manifestSha(flavor) {
+  const response = await fetch(`https://relaton.github.io/relaton-data-${flavor}/index/manifest.json`);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`${flavor}: manifest HTTP ${response.status}`);
+  return (await response.json()).sha256 ?? null;
+}
+
+async function readableManifestShas(flavors) {
+  const entries = await Promise.all(
+    flavors.map(async (flavor) => {
+      try {
+        return [flavor, await manifestSha(flavor)];
+      } catch (error) {
+        process.stderr.write(`${flavor}: manifest read failed (${error.message}) - not stale this time\n`);
+        return [flavor, null];
+      }
+    }),
+  );
+  return Object.fromEntries(entries);
+}
+
+const USAGE = "usage: ingest_membership.mjs member <flavor> | sweep | stale <wrangler-meta.json>  (configs.yml on stdin)\n";
+
+async function runCli([command, argument]) {
+  const configsYaml = readFileSync(0, "utf8");
+  if (command === "member" && argument) {
+    const membership = ingestMembership(configsYaml, argument);
+    process.stdout.write(`ingest=${membership.ingest}\n`);
+    process.stderr.write(`${membership.reason}\n`);
+  } else if (command === "sweep") {
+    process.stdout.write(`${JSON.stringify(sweepFlavors(configsYaml))}\n`);
+  } else if (command === "stale" && argument) {
+    const stored = storedShas(readFileSync(argument, "utf8"));
+    const members = sweepFlavors(configsYaml);
+    const stale = staleFlavors(members, await readableManifestShas(members), stored);
+    for (const flavor of stale) process.stderr.write(`${flavor}: manifest changed since the last full wave\n`);
+    process.stdout.write(`${JSON.stringify(stale)}\n`);
+  } else {
+    process.stderr.write(USAGE);
+    process.exit(2);
+  }
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await runCli(process.argv.slice(2));

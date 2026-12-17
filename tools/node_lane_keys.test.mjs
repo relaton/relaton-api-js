@@ -25,6 +25,22 @@ const PINS = [
   ["etsi", "ETSI EN 300 386 V1.5.1 (2010-10)", {
     dated: "ETSIEN300386V1.5.1(2010-10)", undated: "ETSIEN300386V1.5.1", all_parts: "ETSIEN300386",
   }],
+  ["bsi", "BS 2742:Addendum No. 1:1972", { dated: "BS2742:ADDENDUMNO.1:1972" }],
+  ["ieee", "IEEE Std 844.1-2017/CSA C22.2 No. 293.1-17", {
+    undated: "IEEESTD844.1/CSAC22.2NO.293.1", all_parts: "IEEESTD844/CSAC22.2NO.293.1",
+  }],
+  ["ieee", "IEEE Std 844.2-2017/CSA C293.2-17", {
+    undated: "IEEESTD844.2/CSAC293.2", all_parts: "IEEESTD844/CSAC293.2",
+  }],
+  ["csa", "CAN/CSA-C22.2 NO. 60601-1:14 + A2:22 (R2022) (CONSOLIDATED)", {
+    undated: "CAN/CSA-C22.2-60601-1+A2:22", all_parts: "CAN/CSA-C22.2-60601-1+A2:22",
+  }],
+  ["csa", "CAN/CSA-C22.2 NO. 60601-2-4:12 + A1:19 (R2021) (CONSOLIDATED)", {
+    undated: "CAN/CSA-C22.2-60601-2-4+A1:19", all_parts: "CAN/CSA-C22.2-60601-2-4+A1:19",
+  }],
+  ["ieee", "IEEE Std 144-1971 (ANSI C37.24-1971)", {
+    dated: "IEEESTD144-1971(ANSIC37.24-1971)", undated: "IEEESTD144(ANSIC37.24)", all_parts: "IEEESTD144(ANSIC37.24)",
+  }],
 ];
 
 for (const [collection, docid, pins] of PINS) {

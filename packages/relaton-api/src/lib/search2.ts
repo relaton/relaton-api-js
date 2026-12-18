@@ -9,6 +9,7 @@ import { fuseLanes, RANK_CONTRACT, type RankedLanes } from "./rank";
 import { identifierCandidateRows } from "./resolve";
 import { multiRealizationFlavorsByKey } from "./realizations";
 import { ftsPhrase } from "./collection_search";
+import { supplementRows } from "./supplement_match";
 
 const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
@@ -584,13 +585,15 @@ async function matchByLanes(
     if (r) return r;
   }
 
-  return db
+  const row = await db
     .prepare(
       `SELECT * FROM documents_search AS s WHERE s.undated_norm IN (${undated})
        ORDER BY s.year DESC, s.key ASC LIMIT 1`,
     )
     .bind(...lanes.undated)
     .first<SearchRowV2>();
+  if (row || !lanes.supplement) return row;
+  return (await supplementRows(db, lanes.supplement))[0] ?? null;
 }
 
 async function matchByNorm(

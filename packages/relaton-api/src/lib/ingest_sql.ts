@@ -137,39 +137,45 @@ function deleteByDocuments(table: string, keys: string[]): SqlStatement[] {
 }
 
 const DATES_COLUMNS = ["document", "type", "on_date"];
+const TITLES_COLUMNS = ["document", "lang", "type", "text"];
+const IDENTIFIERS_COLUMNS = ["document", "raw", "type", "is_primary"];
+const DOC_KEYS_COLUMNS = ["document", "key"];
 
-interface DocumentDates {
+interface DocumentRows {
   key: string;
   tuples: unknown[][];
 }
 
-function distinctDatesOf(row: Pick<IngestRow, "key" | "data">): DocumentDates {
+function distinctRowsOf(key: string, tuples: unknown[][]): DocumentRows {
   const seen = new Set<string>();
-  const tuples: unknown[][] = [];
-  for (const d of projectDates(row.data)) {
-    const tuple = [row.key, d.type, d.onDate];
+  const distinct: unknown[][] = [];
+  for (const tuple of tuples) {
     const identity = JSON.stringify(tuple);
     if (seen.has(identity)) continue;
     seen.add(identity);
-    tuples.push(tuple);
+    distinct.push(tuple);
   }
-  return { key: row.key, tuples };
+  return { key, tuples: distinct };
 }
 
-function documentDatesBinds(documents: DocumentDates[]): number {
-  return documents.reduce((n, d) => n + 1 + d.tuples.length * DATES_COLUMNS.length, 0);
+function documentRowsBinds(documents: DocumentRows[], columnCount: number): number {
+  return documents.reduce((n, d) => n + 1 + d.tuples.length * columnCount, 0);
 }
 
-function documentDatesBytes(documents: DocumentDates[]): number {
+function documentRowsBytes(documents: DocumentRows[]): number {
   return documents.reduce((n, d) => n + d.key.length + 4 + d.tuples.reduce<number>((m, t) => m + tupleBytes(t), 0), 0);
 }
 
-function groupDocumentDates(documents: DocumentDates[]): DocumentDates[][] {
-  const groups: DocumentDates[][] = [];
-  let group: DocumentDates[] = [];
+function isOverCap(documents: DocumentRows[], columnCount: number): boolean {
+  return documentRowsBinds(documents, columnCount) > BIND_CAP || documentRowsBytes(documents) > STMT_BYTE_CAP;
+}
+
+function groupDocumentRows(documents: DocumentRows[], columnCount: number): DocumentRows[][] {
+  const groups: DocumentRows[][] = [];
+  let group: DocumentRows[] = [];
   for (const document of documents) {
     const candidate = [...group, document];
-    if (group.length && (documentDatesBinds(candidate) > BIND_CAP || documentDatesBytes(candidate) > STMT_BYTE_CAP)) {
+    if (group.length && isOverCap(candidate, columnCount)) {
       groups.push(group);
       group = [document];
     } else {
@@ -180,32 +186,40 @@ function groupDocumentDates(documents: DocumentDates[]): DocumentDates[][] {
   return groups;
 }
 
-const SAME_DATE = (stored: string, incoming: string) =>
-  `${incoming}.document = ${stored}.document AND ${incoming}.type IS ${stored}.type AND ${incoming}.on_date IS ${stored}.on_date`;
+function sameRow(columns: string[], stored: string, incoming: string): string {
+  return columns
+    .map((col) => col === "document" ? `${incoming}.document = ${stored}.document` : `${incoming}.${col} IS ${stored}.${col}`)
+    .join(" AND ");
+}
 
-function datesDiffStatements(documents: DocumentDates[]): SqlStatement[] {
+function projectionDiffStatements(table: string, columns: string[], documents: DocumentRows[]): SqlStatement[] {
   const keys = documents.map((d) => d.key);
   const tuples = documents.flatMap((d) => d.tuples);
-  if (!tuples.length) return deleteByDocuments("dates", keys);
-  if (documentDatesBinds(documents) > BIND_CAP || documentDatesBytes(documents) > STMT_BYTE_CAP) {
-    return [...deleteByDocuments("dates", keys), ...multiRowInsert("dates", DATES_COLUMNS, tuples)];
+  if (!tuples.length) return deleteByDocuments(table, keys);
+  if (isOverCap(documents, columns.length)) {
+    return [...deleteByDocuments(table, keys), ...multiRowInsert(table, columns, tuples)];
   }
-  const incoming = `WITH incoming (${DATES_COLUMNS.join(", ")}) AS (VALUES ${tuples.map(() => "(?, ?, ?)").join(", ")})`;
+  const rowSql = `(${columns.map(() => "?").join(", ")})`;
+  const incoming = `WITH incoming (${columns.join(", ")}) AS (VALUES ${tuples.map(() => rowSql).join(", ")})`;
   return [
     {
       sql: `${incoming}
-         DELETE FROM dates WHERE document IN (${keys.map(() => "?").join(", ")})
-           AND NOT EXISTS (SELECT 1 FROM incoming WHERE ${SAME_DATE("dates", "incoming")})`,
+         DELETE FROM ${table} WHERE document IN (${keys.map(() => "?").join(", ")})
+           AND NOT EXISTS (SELECT 1 FROM incoming WHERE ${sameRow(columns, table, "incoming")})`,
       binds: [...tuples.flat(), ...keys],
     },
     {
       sql: `${incoming}
-         INSERT INTO dates (${DATES_COLUMNS.join(", ")})
-         SELECT ${DATES_COLUMNS.join(", ")} FROM incoming
-         WHERE NOT EXISTS (SELECT 1 FROM dates WHERE ${SAME_DATE("dates", "incoming")})`,
+         INSERT INTO ${table} (${columns.join(", ")})
+         SELECT ${columns.join(", ")} FROM incoming
+         WHERE NOT EXISTS (SELECT 1 FROM ${table} WHERE ${sameRow(columns, table, "incoming")})`,
       binds: tuples.flat(),
     },
   ];
+}
+
+function buildProjectionStatements(table: string, columns: string[], documents: DocumentRows[]): SqlStatement[] {
+  return groupDocumentRows(documents, columns.length).flatMap((group) => projectionDiffStatements(table, columns, group));
 }
 
 function datesTuples(rows: Pick<IngestRow, "key" | "data">[]): unknown[][] {
@@ -214,7 +228,7 @@ function datesTuples(rows: Pick<IngestRow, "key" | "data">[]): unknown[][] {
 
 /** Statements that make the stored dates of each row equal to its projected dates, and write only the dates that differ. */
 export function buildDatesStatements(rows: Pick<IngestRow, "key" | "data">[]): SqlStatement[] {
-  return groupDocumentDates(rows.map(distinctDatesOf)).flatMap(datesDiffStatements);
+  return buildProjectionStatements("dates", DATES_COLUMNS, rows.map((r) => distinctRowsOf(r.key, datesTuples([r]))));
 }
 
 function decrementLosingFlavorCounts(flavor: string, keys: string[]): SqlStatement[] {
@@ -372,24 +386,26 @@ export async function buildIngestStatements(
 
   // 4. Lookup tokens: replace for primary rows; union (INSERT OR IGNORE) for
   //    secondary realizations and aliases so neither side drops the other's keys.
-  if (primaryKeys.length) {
-    stmts.push(...deleteByDocuments("doc_keys", primaryKeys));
-  }
+  stmts.push(...buildProjectionStatements(
+    "doc_keys",
+    DOC_KEYS_COLUMNS,
+    primaryRows.map((r) => distinctRowsOf(r.key, r.keys.map((k) => [r.key, k]))),
+  ));
   stmts.push(...multiRowInsertIgnore(
     "doc_keys",
     ["key", "document"],
-    chunk.rows
+    secondaryRows
       .flatMap((r) => r.keys.map((k) => [k, r.key]))
       .concat((chunk.aliasKeys ?? []).map((a) => [a.key, a.document])),
   ));
 
   // 5. Projections for primary rows.
   if (primaryRows.length) {
+    stmts.push(...buildProjectionStatements("titles", TITLES_COLUMNS, primaryRows.map((r) =>
+      distinctRowsOf(r.key, projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text])))));
+    stmts.push(...buildProjectionStatements("identifiers", IDENTIFIERS_COLUMNS, primaryRows.map((r) =>
+      distinctRowsOf(r.key, projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary])))));
     const projected: [string, string[], unknown[][]][] = [
-      ["titles", ["document", "lang", "type", "text"],
-        primaryRows.flatMap((r) => projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
-      ["identifiers", ["document", "raw", "type", "is_primary"],
-        primaryRows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
       ["contributors", ["document", "role", "name", "org_abbrev"],
         primaryRows.flatMap((r) => projectContributors(r.data).map((p) => [r.key, p.role, p.name, p.orgAbbrev]))],
       ["relations", ["document", "type", "target"],
@@ -412,9 +428,9 @@ export async function buildIngestStatements(
   if (secondaryRows.length) {
     const secondaryKeys = secondaryRows.map((r) => r.key);
     const secondaryProjected: [string, string[], unknown[][]][] = [
-      ["titles", ["document", "lang", "type", "text"],
+      ["titles", TITLES_COLUMNS,
         secondaryRows.flatMap((r) => projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
-      ["identifiers", ["document", "raw", "type", "is_primary"],
+      ["identifiers", IDENTIFIERS_COLUMNS,
         secondaryRows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
       ["dates", DATES_COLUMNS, datesTuples(secondaryRows)],
       ["contributors", ["document", "role", "name", "org_abbrev"],

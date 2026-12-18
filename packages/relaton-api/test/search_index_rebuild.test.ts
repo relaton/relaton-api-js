@@ -144,6 +144,104 @@ describe("search index rebuild", () => {
     expect((await searchHealth(run)).triggers).toBe(0);
   });
 
+  it("tries delete-all again when the request fails before it runs", async () => {
+    let isFirstDeleteAll = true;
+    const flaky: RunQuery = async (sql) => {
+      if (isFirstDeleteAll && sql.includes("VALUES('delete-all')")) {
+        isFirstDeleteAll = false;
+        throw new Error("Upstream service unavailable [code: 7009]");
+      }
+      return run(sql);
+    };
+
+    const health = await rebuildSearchIndexes(flaky, { step: 10, wait: noWait });
+
+    expect(searchHealthProblems(health)).toEqual([]);
+    await exec("INSERT INTO documents_search_fts(documents_search_fts) VALUES('integrity-check')");
+    expect(await wordHits("security")).toBe(25);
+  });
+
+  it("does not repeat delete-all when the failed request emptied the index", async () => {
+    const deleteAllCalls: string[] = [];
+    let isFirstDeleteAll = true;
+    const lateFailure: RunQuery = async (sql) => {
+      const rows = await run(sql);
+      if (sql.includes("VALUES('delete-all')")) {
+        deleteAllCalls.push(sql);
+        if (isFirstDeleteAll) {
+          isFirstDeleteAll = false;
+          throw new Error("Upstream service unavailable [code: 7009]");
+        }
+      }
+      return rows;
+    };
+
+    const health = await rebuildSearchIndexes(lateFailure, { step: 10, wait: noWait });
+
+    expect(deleteAllCalls).toHaveLength(2);
+    expect(searchHealthProblems(health)).toEqual([]);
+  });
+
+  it("checks the index again when the check after a failed delete-all also fails", async () => {
+    let deleteAllFailures = 0;
+    let countFailures = 0;
+    const slow: RunQuery = async (sql) => {
+      if (sql.includes("VALUES('delete-all')") && deleteAllFailures === 0) {
+        deleteAllFailures += 1;
+        await run(sql);
+        throw new Error("Upstream service unavailable [code: 7009]");
+      }
+      if (sql.startsWith("SELECT COUNT(*) AS n FROM documents_search_fts_docsize") && countFailures === 0) {
+        countFailures += 1;
+        throw new Error("Upstream service unavailable [code: 7009]");
+      }
+      return run(sql);
+    };
+
+    const health = await rebuildSearchIndexes(slow, { step: 10, wait: noWait });
+
+    expect(countFailures).toBe(1);
+    expect(searchHealthProblems(health)).toEqual([]);
+    await exec("INSERT INTO documents_search_fts(documents_search_fts) VALUES('integrity-check')");
+  });
+
+  it("checks what was stored before it fills a range again", async () => {
+    for (const st of bulkTriggerDropStatements()) await exec(st.sql);
+    let isFirstFill = true;
+    let isFirstProbe = true;
+    const slow: RunQuery = async (sql) => {
+      if (isFirstFill && sql.startsWith("INSERT INTO documents_search_fts(rowid")) {
+        isFirstFill = false;
+        await run(sql);
+        throw new Error("Upstream service unavailable [code: 7009]");
+      }
+      if (isFirstProbe && sql.startsWith("SELECT COALESCE(MAX(id), 0) AS n FROM documents_search_fts_docsize")) {
+        isFirstProbe = false;
+        throw new Error("Upstream service unavailable [code: 7009]");
+      }
+      return run(sql);
+    };
+
+    const health = await rebuildSearchIndexes(slow, { step: 10, wait: noWait });
+
+    expect(isFirstProbe).toBe(false);
+    expect(health.fts_rows).toBe(25);
+    await exec("INSERT INTO documents_search_fts(documents_search_fts) VALUES('integrity-check')");
+    expect(await wordHits("security")).toBe(25);
+  });
+
+  it("stops after repeated failures of delete-all", async () => {
+    const broken: RunQuery = async (sql) => {
+      if (sql.includes("VALUES('delete-all')")) throw new Error("Upstream service unavailable [code: 7009]");
+      return run(sql);
+    };
+
+    await expect(rebuildSearchIndexes(broken, { step: 10, wait: noWait, attempts: 3 })).rejects.toThrow(
+      /documents_search_fts delete-all failed 3 times/,
+    );
+    expect((await searchHealth(run)).triggers).toBe(0);
+  });
+
   it("stops after repeated failures of one range", async () => {
     const broken: RunQuery = async (sql) => {
       if (sql.startsWith("INSERT INTO documents_search_trigram(rowid")) throw new Error("D1 DB is overloaded");

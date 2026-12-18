@@ -17,6 +17,18 @@ on:
         type: boolean
         required: false
         default: false
+      end_key:
+        description: "Stop after the page whose last key reaches this key (empty: walk to the last key)"
+        required: false
+        default: ""
+      limit:
+        description: "Rows in each page, 1-500 (empty: 300)"
+        required: false
+        default: ""
+      page_wait:
+        description: "Seconds to wait between pages, to lower the read load (empty: 0)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -51,6 +63,9 @@ jobs:
         env:
           ADMIN_TOKEN: ${{ secrets.CLOUDFLARE_ADMIN_TOKEN }}
           START_CURSOR: ${{ inputs.cursor }}
+          END_KEY: ${{ inputs.end_key }}
+          LIMIT: ${{ inputs.limit }}
+          PAGE_WAIT: ${{ inputs.page_wait }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           DRY_RUN_REPORT: dry-run.json
         run: tools/build_search.sh

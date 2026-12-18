@@ -40,13 +40,7 @@ function undatedOf(norm: string, id: Identifier | null): string {
   return undatedNorm(stripParsedDashYear(norm, id?.year));
 }
 
-/**
- * The lookup keys of a code. `undated` strips a parsed dash-year and every
- * delimited year (`:2015`, `(2001)`, `(R2020)`), never the digits of a
- * document number. The rule is `undatedNorm` of `@pubid/pubid`, mirrored in
- * tools/gen_corpus.rb and pinned by the corpus tests.
- */
-export function deriveKeys(code: string, flavor?: string): DerivedKeys {
+function lookupKeysOf(code: string, flavor: string | undefined): DerivedKeys {
   const id = parse(code, flavor);
   const canonical = id?.canonical ?? normalizeCode(code);
   const norm = normKey(canonical);
@@ -62,3 +56,12 @@ export function deriveKeys(code: string, flavor?: string): DerivedKeys {
   return { norm, undated, allparts, canonical };
 }
 
+/**
+ * The lookup keys of a code. `undated` strips a parsed dash-year and every
+ * delimited year (`:2015`, `(2001)`, `(R2020)`), never the digits of a
+ * document number. The rule is `undatedNorm` of `@pubid/pubid`, mirrored in
+ * tools/gen_corpus.rb and pinned by the corpus tests.
+ */
+export function deriveKeys(code: string, flavor?: string): DerivedKeys {
+  return lookupKeysOf(code, flavor);
+}

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { laneKeysFrom } from "@pubid/pubid/dist/lane-keys.js";
 import { lanesFor } from "../src/pubid/lanes";
-import { deriveKeys } from "../src/pubid/keys";
 
 describe("lanesFor (#188 dual read)", { timeout: 60_000 }, () => {
   it("gives the pubid lane keys of a parsed id", async () => {
@@ -11,22 +10,11 @@ describe("lanesFor (#188 dual read)", { timeout: 60_000 }, () => {
     expect(lanes.allParts).toContain("ISO9001");
   });
 
-  it("keeps the legacy keys next to the pubid keys", async () => {
-    const input = "IEC 60601-1-10:2013/AMD1:2016";
-    const legacy = deriveKeys(input);
-    const lanes = await lanesFor(input);
-    expect(lanes.allParts).toContain("IEC60601/AMD1");
-    expect(lanes.allParts).toContain(legacy.allparts);
-    expect(lanes.undated).toContain(legacy.undated);
-    expect(lanes.dated).toContain(legacy.norm);
-  });
-
-  it("probes the new undated key and the over-stripped key that stored rows carry", async () => {
+  it("probes no key of the rows stored before #188", async () => {
     const lanes = await lanesFor("ISO 19105:2022");
-    expect(lanes.undated).toContain("ISO19105");
-    expect(lanes.undated).toContain("ISO5");
-    expect(lanes.allParts).toContain("ISO19105");
-    expect(lanes.allParts).toContain("ISO5");
+    expect(lanes.undated).toEqual(["ISO19105"]);
+    expect(lanes.allParts).toEqual(["ISO19105"]);
+    expect(lanes.undated).not.toContain("ISO5");
   });
 
   it("reads the flavor hint: tgpp lane keys keep the 3GPP prefix", async () => {

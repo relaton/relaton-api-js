@@ -11,7 +11,6 @@ import {
 } from "../lib/build_search_changes";
 import { emptyTally, tallyRow, type StoredLaneKeys } from "../lib/lane_key_changes";
 import { workerLaneKeys } from "../pubid/lanes";
-import { laneKeysModeOf, type LaneKeysFor } from "../pubid/stored_lane_keys";
 import {
   projectClassifications,
   projectContributors,
@@ -128,7 +127,7 @@ adminRoutes.post("/admin/ingest-v2/:flavor", async (c) => {
   // consumers: this route executes the statements through D1 batched
   // prepared statements, and the CLI's --dump-sql mode renders the same
   // statements as literals for `wrangler d1 execute --remote --file` (relaton-api-js#137).
-  const stmts: SqlStatement[] = await buildIngestStatements(chunk, ingestedAt, laneKeysOfEnv(c.env));
+  const stmts: SqlStatement[] = await buildIngestStatements(chunk, ingestedAt, workerLaneKeys());
   const d1Stmts = stmts.map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));
 
   try {
@@ -152,10 +151,6 @@ function parseRecord(json: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
-}
-
-function laneKeysOfEnv(env: AppEnv["Bindings"]): LaneKeysFor {
-  return workerLaneKeys(laneKeysModeOf(env.LANE_KEYS));
 }
 
 interface BuildSearchSource {
@@ -194,7 +189,7 @@ adminRoutes.post("/admin/build-search", async (c) => {
   }
   const limit = Math.min(500, Number(c.req.query("limit") ?? "300") || 300);
   const cursor = c.req.query("cursor") ?? "";
-  const laneKeysFor = laneKeysOfEnv(c.env);
+  const laneKeysFor = workerLaneKeys();
 
   if (c.req.query("dry_run") === "1") {
     const { results } = await c.env.DB.prepare(

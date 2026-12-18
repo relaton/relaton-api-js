@@ -1,13 +1,11 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { SELF, createExecutionContext, env } from "cloudflare:test";
+import { SELF, env } from "cloudflare:test";
 import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import { splitSqlStatements } from "./split-sql";
-import { createRelatonApi } from "../src/index";
-import { deriveLegacyKeys } from "../src/pubid/keys";
 
 const TOKEN = (env as unknown as { ADMIN_TOKEN?: string }).ADMIN_TOKEN;
 
@@ -57,10 +55,11 @@ function buildSearch(query: string) {
   return SELF.fetch(`http://localhost/admin/build-search?${query}`, auth({ method: "POST" }));
 }
 
-const legacyOf = (docid: string): StoredKeys => {
-  const keys = deriveLegacyKeys(docid);
-  return { norm: keys.norm, undated_norm: keys.undated, allparts_norm: keys.allparts };
-};
+const PRE_REKEY_KEYS = {
+  "ISO 19115:2003": { norm: "ISO19115:2003", undated_norm: "ISO5", allparts_norm: "ISO5" },
+  "3GPP TR 21.905:REL-10/10.0.0": { norm: "3GPPTR21.905:REL-10/10.0.0", undated_norm: "3GPPTR21.905", allparts_norm: "3GPPTR21.905" },
+  "RFC 2045": { norm: "RFC2045", undated_norm: "RFC", allparts_norm: "RFC" },
+} satisfies Record<string, StoredKeys>;
 
 beforeAll(async () => {
   await applySchema(schemaSql);
@@ -83,33 +82,18 @@ describe("lane keys of the write paths (#188 PR B)", { timeout: 60_000 }, () => 
   });
 
   it("build-search writes the same keys as ingest", async () => {
-    const keys = ["ISO 19115:2003", "3GPP TR 21.905:REL-10/10.0.0", "RFC 2045"];
+    const keys = ["ISO 19115:2003", "3GPP TR 21.905:REL-10/10.0.0", "RFC 2045"] as const;
     const ingested = await Promise.all(keys.map(storedKeys));
-    for (const key of keys) await setStoredKeys(key, legacyOf(key));
+    for (const key of keys) await setStoredKeys(key, PRE_REKEY_KEYS[key]);
 
     const res = await buildSearch("limit=500");
     expect(res.status).toBe(200);
     expect(await Promise.all(keys.map(storedKeys))).toEqual(ingested);
   });
 
-  it("build-search with LANE_KEYS=legacy writes the deriveLegacyKeys keys", async () => {
-    const { app } = createRelatonApi({ name: "api.relaton.org" });
-    const res = await app.fetch(
-      new Request("http://localhost/admin/build-search?limit=500", auth({ method: "POST" })),
-      { ...env, LANE_KEYS: "legacy" },
-      createExecutionContext(),
-    );
-    expect(res.status).toBe(200);
-    expect(await storedKeys("ISO 19115:2003")).toEqual(legacyOf("ISO 19115:2003"));
-    expect(await storedKeys("ISO 19115:2003")).toMatchObject({ undated_norm: "ISO5" });
-
-    expect((await buildSearch("limit=500")).status).toBe(200);
-    expect(await storedKeys("ISO 19115:2003")).toMatchObject({ undated_norm: "ISO19115" });
-  });
-
   describe("dry_run=1", () => {
     it("counts the keys that change by flavor and column and writes nothing", async () => {
-      await setStoredKeys("ISO 19115:2003", legacyOf("ISO 19115:2003"));
+      await setStoredKeys("ISO 19115:2003", PRE_REKEY_KEYS["ISO 19115:2003"]);
       const before = await storedKeys("ISO 19115:2003");
 
       const res = await buildSearch("limit=500&dry_run=1");

@@ -30,7 +30,6 @@ export interface DerivedKeys {
 }
 
 const YEAR = /^(?:19|20)\d{2}$/;
-const LEGACY_UNDATED = /:?(?:19|20)\d{2}(?=[^-]*$)/g;
 
 function stripParsedDashYear(norm: string, year: string | undefined): string {
   if (!year || !YEAR.test(year)) return norm;
@@ -41,15 +40,17 @@ function undatedOf(norm: string, id: Identifier | null): string {
   return undatedNorm(stripParsedDashYear(norm, id?.year));
 }
 
-function legacyUndatedOf(norm: string): string {
-  return norm.replace(LEGACY_UNDATED, "");
-}
-
-function keysWith(code: string, flavor: string | undefined, undatedRule: (norm: string, id: Identifier | null) => string): DerivedKeys {
+/**
+ * The lookup keys of a code. `undated` strips a parsed dash-year and every
+ * delimited year (`:2015`, `(2001)`, `(R2020)`), never the digits of a
+ * document number. The rule is `undatedNorm` of `@pubid/pubid`, mirrored in
+ * tools/gen_corpus.rb and pinned by the corpus tests.
+ */
+export function deriveKeys(code: string, flavor?: string): DerivedKeys {
   const id = parse(code, flavor);
   const canonical = id?.canonical ?? normalizeCode(code);
   const norm = normKey(canonical);
-  const undated = undatedRule(norm, id);
+  const undated = undatedOf(norm, id);
   const part = id?.part;
   // Part stripping is structural: only a parsed part is stripped. The
   // regex fallback runs solely for codes pubid could not parse — a
@@ -61,21 +62,3 @@ function keysWith(code: string, flavor: string | undefined, undatedRule: (norm: 
   return { norm, undated, allparts, canonical };
 }
 
-/**
- * The lookup keys of a code. `undated` strips a parsed dash-year and every
- * delimited year (`:2015`, `(2001)`, `(R2020)`), never the digits of a
- * document number. The rule is `undatedNorm` of `@pubid/pubid`, mirrored in
- * tools/gen_corpus.rb and pinned by the corpus tests.
- */
-export function deriveKeys(code: string, flavor?: string): DerivedKeys {
-  return keysWith(code, flavor, undatedOf);
-}
-
-/**
- * The keys that rows stored before the delimited-year rule carry: the
- * undated key drops every 19xx/20xx run, also inside a number
- * (`ISO19115` → `ISO5`). Read them until the stored keys are backfilled.
- */
-export function deriveLegacyKeys(code: string, flavor?: string): DerivedKeys {
-  return keysWith(code, flavor, legacyUndatedOf);
-}

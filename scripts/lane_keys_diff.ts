@@ -2,7 +2,6 @@
 import { getStatus, makeFetchApi, queryDb, resolveAccount, type CfEnv } from "../packages/relaton-api/src/lib/flip.ts";
 import { tallyStoredRows, type StoredSearchRow } from "../packages/relaton-api/src/lib/lane_key_changes.ts";
 import { nodeLaneKeys } from "../packages/relaton-api/src/pubid/node_lane_keys.ts";
-import { laneKeysModeOf } from "../packages/relaton-api/src/pubid/stored_lane_keys.ts";
 
 const PAGE_SIZE = Number(process.env.PAGE_SIZE ?? 5000);
 const PAGE_SQL = `SELECT key, flavor, docid, norm, undated_norm, allparts_norm
@@ -19,5 +18,5 @@ const readPage = async (cursor: string, limit: number) => {
   return rows as unknown as StoredSearchRow[];
 };
 
-const tally = await tallyStoredRows(readPage, nodeLaneKeys(laneKeysModeOf(process.env.LANE_KEYS)), PAGE_SIZE);
+const tally = await tallyStoredRows(readPage, nodeLaneKeys(), PAGE_SIZE);
 console.log(JSON.stringify({ database: lane.live_name, ...tally }, null, 2));

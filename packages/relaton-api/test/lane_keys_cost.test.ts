@@ -12,7 +12,7 @@ const DOCIDS: [string, string][] = [
 const PAGE = Array.from({ length: 300 }, (_, i) => DOCIDS[i % DOCIDS.length]!);
 
 async function pageMilliseconds(): Promise<number> {
-  const laneKeysFor = workerLaneKeys("pubid");
+  const laneKeysFor = workerLaneKeys();
   const started = performance.now();
   for (const [flavor, docid] of PAGE) {
     await searchRowOf(docid, flavor, "data/x.yaml", { docidentifier: [{ content: docid, primary: true }] }, laneKeysFor);

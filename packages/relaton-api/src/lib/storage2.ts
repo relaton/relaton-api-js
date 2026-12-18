@@ -6,7 +6,7 @@
 // Deep paths: extension-free at the module level keeps plain node (CLI,
 // harness) able to load the derivation, while the worker bundle resolves
 // the same files.
-import { deriveLegacyKeys, normKey as normKeyOf } from "../pubid/keys.ts";
+import { normKey as normKeyOf } from "../pubid/keys.ts";
 import type { LaneKeys } from "@pubid/pubid/dist/lane-keys.js";
 import type { LaneKeysFor } from "../pubid/stored_lane_keys.ts";
 

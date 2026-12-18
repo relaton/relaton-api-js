@@ -175,9 +175,8 @@ function sqliteLiteral(v) {
 async function dumpSqlV2(flavor, values, outDir) {
   const { produceV2Chunks } = await import("../src/ingest/produce.ts");
   const { buildIngestStatements, buildReconcileStatements, bulkTriggerDropStatements } = await import("../src/lib/ingest_sql.ts");
-  const { laneKeysModeOf } = await import("../src/pubid/stored_lane_keys.ts");
   const { nodeLaneKeys } = await import("../src/pubid/node_lane_keys.ts");
-  const laneKeysFor = nodeLaneKeys(laneKeysModeOf(process.env.LANE_KEYS));
+  const laneKeysFor = nodeLaneKeys();
   const fs = await import("node:fs");
   fs.mkdirSync(outDir, { recursive: true });
   const before = new Date().toISOString();

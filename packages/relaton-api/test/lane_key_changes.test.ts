@@ -39,7 +39,7 @@ describe("tallyStoredRows", { timeout: 60_000 }, () => {
       cursors.push(cursor);
       return stored.filter((row) => row.key > cursor).sort((a, b) => (a.key < b.key ? -1 : 1)).slice(0, limit);
     };
-    const tally = await tallyStoredRows(readPage, workerLaneKeys("pubid"), 2);
+    const tally = await tallyStoredRows(readPage, workerLaneKeys(), 2);
     expect(tally.scanned).toBe(3);
     expect(cursors).toEqual(["", "ISO 19115:2003", "RFC 2045"]);
     expect(tally.changed).toEqual({

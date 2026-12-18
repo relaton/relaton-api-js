@@ -103,13 +103,13 @@ function multiRowUpsert(
   if (!tuples.length) return [];
   const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
   const rowSql = `(${columns.map(() => "?").join(", ")})`;
-  const updateSet = [
-    ...columns.filter((col) => col !== pk && !hold.includes(col)).map((col) => `${col} = excluded.${col}`),
-    ...extraSet,
-  ].join(", ");
+  const updatedColumns = columns.filter((col) => col !== pk && !hold.includes(col));
+  const updateSet = [...updatedColumns.map((col) => `${col} = excluded.${col}`), ...extraSet].join(", ");
+  const isChanged = `(${updatedColumns.map((col) => `${table}.${col} IS NOT excluded.${col}`).join(" OR ")})`;
+  const updateWhere = isOwnerOnly ? `${table}.flavor = excluded.flavor AND ${isChanged}` : isChanged;
   return groupTuples(tuples, maxRows).map((group) => ({
     sql: `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${group.map(() => rowSql).join(", ")}
-           ON CONFLICT (${pk}) DO UPDATE SET ${updateSet}${isOwnerOnly ? ` WHERE ${table}.flavor = excluded.flavor` : ""}`,
+           ON CONFLICT (${pk}) DO UPDATE SET ${updateSet} WHERE ${updateWhere}`,
     binds: group.flat(),
   }));
 }
@@ -138,15 +138,83 @@ function deleteByDocuments(table: string, keys: string[]): SqlStatement[] {
 
 const DATES_COLUMNS = ["document", "type", "on_date"];
 
+interface DocumentDates {
+  key: string;
+  tuples: unknown[][];
+}
+
+function distinctDatesOf(row: Pick<IngestRow, "key" | "data">): DocumentDates {
+  const seen = new Set<string>();
+  const tuples: unknown[][] = [];
+  for (const d of projectDates(row.data)) {
+    const tuple = [row.key, d.type, d.onDate];
+    const identity = JSON.stringify(tuple);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    tuples.push(tuple);
+  }
+  return { key: row.key, tuples };
+}
+
+function documentDatesBinds(documents: DocumentDates[]): number {
+  return documents.reduce((n, d) => n + 1 + d.tuples.length * DATES_COLUMNS.length, 0);
+}
+
+function documentDatesBytes(documents: DocumentDates[]): number {
+  return documents.reduce((n, d) => n + d.key.length + 4 + d.tuples.reduce<number>((m, t) => m + tupleBytes(t), 0), 0);
+}
+
+function groupDocumentDates(documents: DocumentDates[]): DocumentDates[][] {
+  const groups: DocumentDates[][] = [];
+  let group: DocumentDates[] = [];
+  for (const document of documents) {
+    const candidate = [...group, document];
+    if (group.length && (documentDatesBinds(candidate) > BIND_CAP || documentDatesBytes(candidate) > STMT_BYTE_CAP)) {
+      groups.push(group);
+      group = [document];
+    } else {
+      group = candidate;
+    }
+  }
+  if (group.length) groups.push(group);
+  return groups;
+}
+
+const SAME_DATE = (stored: string, incoming: string) =>
+  `${incoming}.document = ${stored}.document AND ${incoming}.type IS ${stored}.type AND ${incoming}.on_date IS ${stored}.on_date`;
+
+function datesDiffStatements(documents: DocumentDates[]): SqlStatement[] {
+  const keys = documents.map((d) => d.key);
+  const tuples = documents.flatMap((d) => d.tuples);
+  if (!tuples.length) return deleteByDocuments("dates", keys);
+  if (documentDatesBinds(documents) > BIND_CAP || documentDatesBytes(documents) > STMT_BYTE_CAP) {
+    return [...deleteByDocuments("dates", keys), ...multiRowInsert("dates", DATES_COLUMNS, tuples)];
+  }
+  const incoming = `WITH incoming (${DATES_COLUMNS.join(", ")}) AS (VALUES ${tuples.map(() => "(?, ?, ?)").join(", ")})`;
+  return [
+    {
+      sql: `${incoming}
+         DELETE FROM dates WHERE document IN (${keys.map(() => "?").join(", ")})
+           AND NOT EXISTS (SELECT 1 FROM incoming WHERE ${SAME_DATE("dates", "incoming")})`,
+      binds: [...tuples.flat(), ...keys],
+    },
+    {
+      sql: `${incoming}
+         INSERT INTO dates (${DATES_COLUMNS.join(", ")})
+         SELECT ${DATES_COLUMNS.join(", ")} FROM incoming
+         WHERE NOT EXISTS (SELECT 1 FROM dates WHERE ${SAME_DATE("dates", "incoming")})`,
+      binds: tuples.flat(),
+    },
+  ];
+}
+
 function datesTuples(rows: Pick<IngestRow, "key" | "data">[]): unknown[][] {
   return rows.flatMap((r) => projectDates(r.data).map((d) => [r.key, d.type, d.onDate]));
 }
 
+/** Statements that make the stored dates of each row equal to its projected dates, and write only the dates that differ. */
 export function buildDatesStatements(rows: Pick<IngestRow, "key" | "data">[]): SqlStatement[] {
-  return [
-    ...deleteByDocuments("dates", rows.map((r) => r.key)),
-    ...multiRowInsert("dates", DATES_COLUMNS, datesTuples(rows)),
-  ];
+  return groupDocumentDates(rows.map(distinctDatesOf)).flatMap(datesDiffStatements);
 }
 
 function decrementLosingFlavorCounts(flavor: string, keys: string[]): SqlStatement[] {
@@ -322,7 +390,6 @@ export async function buildIngestStatements(
         primaryRows.flatMap((r) => projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
       ["identifiers", ["document", "raw", "type", "is_primary"],
         primaryRows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
-      ["dates", DATES_COLUMNS, datesTuples(primaryRows)],
       ["contributors", ["document", "role", "name", "org_abbrev"],
         primaryRows.flatMap((r) => projectContributors(r.data).map((p) => [r.key, p.role, p.name, p.orgAbbrev]))],
       ["relations", ["document", "type", "target"],
@@ -334,6 +401,7 @@ export async function buildIngestStatements(
       stmts.push(...deleteByDocuments(table, primaryKeys));
       stmts.push(...multiRowInsert(table, columns, tuples));
     }
+    stmts.push(...buildDatesStatements(primaryRows));
   }
 
   // 6. For secondary realizations: if this flavor created the initial Work row

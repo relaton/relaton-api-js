@@ -131,6 +131,7 @@ async function ingest(...argv) {
       "token-env": { type: "string" },
       "dump-sql": { type: "string" },
       "data-clone": { type: "string" },
+      "fts-bypass": { type: "boolean" },
     },
   });
   if (!flavor) {
@@ -181,16 +182,8 @@ async function dumpSqlV2(flavor, values, outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const before = new Date().toISOString();
 
-  // A small wave gets no FTS bypass - its per-row trigger maintenance is
-  // cheap at that scale. The manifest's row count decides.
-  let corpus = true;
-  try {
-    const manifest = await fetch(`${values.pages ?? `https://relaton.github.io/relaton-data-${flavor}`}/index/manifest.json`).then((r) => r.json());
-    corpus = (manifest.count ?? Infinity) >= 10_000;
-    console.log(`${flavor}: manifest count=${manifest.count ?? "?"} -> ${corpus ? "corpus wave (FTS bypass)" : "small wave (per-row triggers)"}`);
-  } catch {
-    console.log(`${flavor}: manifest unreachable - assuming corpus wave`);
-  }
+  const isFtsBypass = Boolean(values["fts-bypass"]);
+  console.log(`${flavor}: ${isFtsBypass ? "FTS bypass (triggers dropped, repair after the import)" : "search triggers on"}`);
 
   // With --data-clone, dataset reads come off a local clone of the data
   // repo instead of raw.githubusercontent: an 80k-dataset walk over HTTP
@@ -243,11 +236,7 @@ async function dumpSqlV2(flavor, values, outDir) {
     }
   };
 
-  // FTS triggers off for the whole import (see bulkTriggerDropStatements):
-  // their per-row FTS5 maintenance stalls the import stream by the tail of
-  // a corpus-class file and wrangler silently drops the rest. Small waves
-  // skip the bypass entirely - per-row maintenance is cheap at that scale.
-  if (corpus) writeStmts(bulkTriggerDropStatements());
+  if (isFtsBypass) writeStmts(bulkTriggerDropStatements());
 
   let failedChunk = 0;
   let failedCount = 0;
@@ -301,7 +290,7 @@ async function dumpSqlV2(flavor, values, outDir) {
   console.log(`${flavor}: import with (numeric order — a glob sorts iso-10 before iso-2 and iso.sql last, which FK-fails):`);
   console.log(`  npx wrangler d1 execute api-relaton-org --remote --file=${outDir}/${flavor}.sql --yes`);
   console.log(`  i=2; while [ -f ${outDir}/${flavor}-$i.sql ]; do npx wrangler d1 execute api-relaton-org --remote --file=${outDir}/${flavor}-$i.sql --yes; i=$((i+1)); done`);
-  if (corpus) console.log(`  node --experimental-strip-types scripts/search_index_rebuild.ts api-relaton-org`);
+  if (isFtsBypass) console.log(`  node --experimental-strip-types scripts/search_index_rebuild.ts api-relaton-org`);
   console.log(`  npx wrangler d1 execute api-relaton-org --remote --file=${outDir}/${flavor}-reconcile.sql --yes`);
 }
 

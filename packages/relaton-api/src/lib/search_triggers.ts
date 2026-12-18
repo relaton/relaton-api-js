@@ -1,13 +1,5 @@
 import type { SqlStatement } from "./ingest_sql.ts";
 
-// Bulk-import FTS bypass: every documents_search upsert fires the FTS5
-// sync triggers (migration 0009), and the delete+insert pair grows with
-// the index - by the tail of a corpus-class import the batches stall past
-// the import API's patience and wrangler silently drops the rest of the
-// file ("Warning: leftover buffer", 2026-11-12 etsi legs, twice,
-// deterministically at the same statement). The bulk path drops the
-// triggers before the data files.
-// The worker POST path never touches these - its batches are small.
 // Trigger bodies mirror migration 0009; keep them in sync.
 export function bulkTriggerDropStatements(): SqlStatement[] {
   return [

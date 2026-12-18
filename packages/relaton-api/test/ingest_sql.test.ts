@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { laneKeysFrom } from "@pubid/pubid/dist/lane-keys.js";
-import { buildIngestStatements, buildReconcileStatements, type IngestChunkLike } from "../src/lib/ingest_sql";
+import { buildDatesStatements, buildIngestStatements, buildReconcileStatements, type IngestChunkLike } from "../src/lib/ingest_sql";
 
 // D1 rejects any single SQL statement longer than 100KB, and wrangler's
 // sql.ingest splitter stalls on statements near that size (the 2026-11-12
@@ -75,6 +75,47 @@ describe("buildIngestStatements", () => {
     for (const s of releases) expect(s.binds[0]).toBe("iso");
     const firstUpsert = stmts.findIndex((s) => s.sql.includes("INSERT INTO documents_v2"));
     expect(stmts.indexOf(releases.at(-1)!)).toBeLessThan(firstUpsert);
+  });
+});
+
+describe("the documents_search upsert", () => {
+  it("updates a stored row only when one of its updated columns differs", async () => {
+    const stmts = await build([row("ISO 1")]);
+    const upsert = stmts.find((s) => s.sql.includes("INSERT INTO documents_search"));
+    expect(upsert?.sql).toMatch(/WHERE \(documents_search\.flavor IS NOT excluded\.flavor OR .*documents_search\.norm IS NOT excluded\.norm/s);
+    expect(upsert?.sql).not.toContain("embedded_at IS NOT");
+  });
+
+  it("holds no trigger statement", async () => {
+    const stmts = await build([row("ISO 1")]);
+    expect(stmts.some((s) => /TRIGGER/i.test(s.sql))).toBe(false);
+  });
+});
+
+describe("buildDatesStatements", () => {
+  it("rewrites a document whose dates exceed the bind cap with a plain delete and insert", () => {
+    const dates = Array.from({ length: 40 }, (_, i) => ({ type: "updated", on: `${2000 + i}-01-01` }));
+    const stmts = buildDatesStatements([{ key: "ISO 1", data: { date: dates } }]);
+    expect(stmts[0]?.sql).toMatch(/^DELETE FROM dates WHERE document IN/);
+    expect(stmts.slice(1).every((s) => s.sql.startsWith("INSERT INTO dates"))).toBe(true);
+    expect(stmts.slice(1).flatMap((s) => s.binds)).toHaveLength(120);
+    for (const s of stmts) expect(s.binds.length).toBeLessThanOrEqual(90);
+  });
+
+  it("puts all dates of one document in the same diff statement", () => {
+    const rows = Array.from({ length: 30 }, (_, i) => ({
+      key: `ISO ${i}`,
+      data: { date: [{ type: "published", on: "2001-01-01" }, { type: "updated", on: "2002-01-01" }] },
+    }));
+    const deletes = buildDatesStatements(rows).filter((s) => s.sql.includes("DELETE FROM dates"));
+    const deletedKeys = deletes.flatMap((s) => {
+      const documentCount = s.binds.length / 7;
+      const tupleDocuments = s.binds.slice(0, documentCount * 6).filter((_, i) => i % 3 === 0);
+      const keys = s.binds.slice(documentCount * 6);
+      expect(new Set(tupleDocuments)).toEqual(new Set(keys));
+      return keys;
+    });
+    expect(deletedKeys).toEqual(rows.map((r) => r.key));
   });
 });
 

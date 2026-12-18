@@ -299,7 +299,7 @@ v3Routes.openapi(facetsRoute, async (c) => {
   const withWhere = conditions.length ? `${where} AND` : "WHERE";
   const facetOf = async (column: string) =>
     (await c.env.DB.prepare(
-      `SELECT ${column} AS value, COUNT(*) AS n FROM documents_search ${withWhere} ${column} IS NOT NULL GROUP BY ${column} ORDER BY n DESC LIMIT 15`,
+      `SELECT ${column} AS value, COUNT(*) AS n FROM documents_search ${withWhere} ${column} IS NOT NULL GROUP BY +${column} ORDER BY n DESC LIMIT 15`,
     ).bind(...binds).all<{ value: string | number; n: number }>()).results ?? [];
   const [publisher, doctype, flavor, years] = await Promise.all([
     facetOf("publisher"),

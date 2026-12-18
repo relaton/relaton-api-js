@@ -143,7 +143,7 @@ export async function facetFor(
   const notNull = `${textWhere.where ? textWhere.where + " AND " : "WHERE "}${dimension} IS NOT NULL`;
   const { results } = await db.prepare(
     `SELECT ${dimension} AS value, COUNT(*) AS count FROM documents_search ${notNull}
-     GROUP BY ${dimension} ORDER BY count DESC LIMIT 12`,
+     GROUP BY +${dimension} ORDER BY count DESC LIMIT 12`,
   ).bind(...textWhere.bind).all<{ value: string; count: number }>();
   return (results ?? []).map((r) => ({ value: r.value, count: r.count }));
 }
@@ -302,7 +302,7 @@ export async function rankedSearch(
     batchStmts.push(
       db.prepare(
         `SELECT ${dim} AS value, COUNT(*) AS count FROM documents_search ${notNull}
-         GROUP BY ${dim} ORDER BY count DESC LIMIT 12`,
+         GROUP BY +${dim} ORDER BY count DESC LIMIT 12`,
       ).bind(...textOnly.bind),
     );
   }
@@ -459,7 +459,7 @@ export async function searchDocuments(
       return db
         .prepare(
           `SELECT ${dim} AS value, COUNT(*) AS count FROM documents_search ${notNull}
-           GROUP BY ${dim} ORDER BY count DESC LIMIT 12`,
+           GROUP BY +${dim} ORDER BY count DESC LIMIT 12`,
         )
         .bind(...textOnly.bind);
     }),

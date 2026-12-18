@@ -44,6 +44,11 @@ on:
         type: string
         required: false
         default: ""
+      fts_bypass:
+        description: "Drop the search triggers during the import and rebuild the search indexes after it. Use it for a wave that rewrites most rows: a @pubid/pubid bump that changes the lane keys, or a meta reset."
+        type: boolean
+        required: false
+        default: false
   # relaton-data-* repos dispatch this on push (client_payload.flavor), so
   # dataset updates reach the API on their slice immediately instead of
   # waiting for the weekly sweep.
@@ -244,11 +249,13 @@ jobs:
         env:
           LIMIT: ${{ inputs.limit }}
           FROM_CHUNK: ${{ inputs.v2_from_chunk }}
+          FTS_BYPASS: ${{ inputs.fts_bypass }}
         run: |
           echo "before=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           args=""
           [ -n "$LIMIT" ] && args="$args --limit $LIMIT"
           [ -n "$FROM_CHUNK" ] && args="$args --from-chunk $FROM_CHUNK"
+          [ "$FTS_BYPASS" = "true" ] && args="$args --fts-bypass"
           node packages/relaton-api/bin/relaton-api.mjs ingest ${{ matrix.flavor }} \
             --v2 --dump-sql bulk-sql/ --data-clone data-clone $args
       # Imports, not chunked POSTs: d1 execute uploads the file and runs it

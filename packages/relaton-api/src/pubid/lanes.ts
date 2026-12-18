@@ -1,12 +1,14 @@
 import { laneKeysFrom, laneKeysOf, type LaneKeys } from "@pubid/pubid/dist/lane-keys.js";
 import { parseId, type ParseResult } from "./engine.ts";
 import { deriveKeys, deriveLegacyKeys } from "./keys.ts";
+import { supplementKeyOf } from "../lib/supplement_match.ts";
 import { laneKeysOfDerived, laneKeysWriter, type LaneKeysFor, type LaneKeysMode } from "./stored_lane_keys.ts";
 
 export interface LaneProbe {
   dated: string[];
   undated: string[];
   allParts: string[];
+  supplement?: string | null;
 }
 
 function pubidLaneKeys(input: string, parsed: ParseResult): LaneKeys[] {
@@ -35,6 +37,7 @@ export function lanesFromParse(input: string, parsed: ParseResult, extra: Partia
     dated: distinct([...all.map((keys) => keys.dated), ...(extra.dated ?? [])]),
     undated: distinct([...all.map((keys) => keys.undated), ...(extra.undated ?? [])]),
     allParts: distinct([...all.map((keys) => keys.all_parts), ...(extra.allParts ?? [])]),
+    supplement: supplementKeyOf(parsed),
   };
 }
 

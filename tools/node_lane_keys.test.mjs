@@ -25,7 +25,9 @@ const PINS = [
   ["etsi", "ETSI EN 300 386 V1.5.1 (2010-10)", {
     dated: "ETSIEN300386V1.5.1(2010-10)", undated: "ETSIEN300386V1.5.1", all_parts: "ETSIEN300386",
   }],
-  ["bsi", "BS 2742:Addendum No. 1:1972", { dated: "BS2742:ADDENDUMNO.1:1972" }],
+  ["bsi", "BS 2742:Addendum No. 1:1972", {
+    dated: "BS2742:ADDENDUMNO.1:1972", undated: "BS2742:ADDENDUMNO.1:1972", all_parts: "BS2742:ADDENDUMNO.1:1972",
+  }],
   ["ieee", "IEEE Std 844.1-2017/CSA C22.2 No. 293.1-17", {
     undated: "IEEESTD844.1/CSAC22.2NO.293.1", all_parts: "IEEESTD844/CSAC22.2NO.293.1",
   }],
@@ -40,6 +42,39 @@ const PINS = [
   }],
   ["ieee", "IEEE Std 144-1971 (ANSI C37.24-1971)", {
     dated: "IEEESTD144-1971(ANSIC37.24-1971)", undated: "IEEESTD144(ANSIC37.24)", all_parts: "IEEESTD144(ANSIC37.24)",
+  }],
+  ["bsi", "BS 6034:1981:Addendum No. 1:1986", {
+    undated: "BS6034:ADDENDUMNO.1:1986", all_parts: "BS6034:ADDENDUMNO.1:1986",
+  }],
+  ["bsi", "BS 449-2:1969 Addendum No. 1:1975", {
+    undated: "BS449-2ADDENDUMNO.1:1975", all_parts: "BS449ADDENDUMNO.1:1975",
+  }],
+  ["etsi", "ETSI ETS 300 092-1/A1/C1 ed.1 (1994-04)", {
+    undated: "ETSIETS300092-1/A1/C1ED.1", all_parts: "ETSIETS300092/A1/C1",
+  }],
+  ["ieee", "IEEE Std 802.16e-2005 and IEEE Std 802.16-2004/Cor. 1-2005", {
+    undated: "IEEESTD802.16EANDIEEESTD802.16/COR.1", all_parts: "IEEESTD802ANDIEEESTD802/COR.1",
+  }],
+  ["bsi", "BS 7671:2018+A2:2022", {
+    undated: "BS7671+A2:2022",
+  }],
+  ["cen_cenelec", "EN 13250:2000/A1:2005", {
+    undated: "EN13250/A1:2005",
+  }],
+  ["evs", "EVS 807:2016+A1+A2:2022", {
+    undated: "EVS807+A1+A2:2022",
+  }],
+  ["astm", "ASTM A945/A945M-16(2021)", {
+    undated: "ASTMA945/A945M(2021)",
+  }],
+  ["csa", "CAN/CSA-IEC 61000-4-14-01/A1:03 (R2022)", {
+    undated: "CAN/CSA-IEC61000-4-14-01/AMD1", all_parts: "CAN/CSA-IEC61000/AMD1",
+  }],
+  ["cie", "CIE 232:2019/Cor1:2020", {
+    undated: "CIE232-COR1",
+  }],
+  ["ashrae", "ASHRAE Standard 16-1983 (RA2009) Errata", {
+    undated: "ASHRAESTANDARD16ERRATA",
   }],
 ];
 

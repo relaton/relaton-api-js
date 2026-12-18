@@ -178,7 +178,7 @@ describe("parseId (worker-side @pubid/pubid grammars)", { timeout: 120_000 }, ()
   });
 });
 
-describe("parseId (worker entries of @pubid/pubid 0.1.101)", { timeout: 120_000 }, () => {
+describe("parseId (worker entries of @pubid/pubid)", { timeout: 120_000 }, () => {
   it("parses un, amca and isbn ids through their worker entries", async () => {
     const ids = [
       ["ECE/TRANS/WP.29/2019/1", "un"],
@@ -346,6 +346,16 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     const { body } = await resolve("q=Quality%20management%20systems");
     expect(body.candidates.some((c) => c.flavor === "ieee")).toBe(true);
     expect(body.reason).toBe("no_grammar");
+  });
+
+  it("stores a bsi amendment under an undated key that keeps the amendment year (Ruby exclude(:year))", async () => {
+    await ingest("bsi", [{ key: "BS 7671:2018+A2:2022", type: "BSI", year: "2022", title: "Wiring regulations" }]);
+    const stored = await env.DB.prepare("SELECT undated_norm, allparts_norm FROM documents_search WHERE key = ?")
+      .bind("BS 7671:2018+A2:2022").first<{ undated_norm: string; allparts_norm: string }>();
+    expect(stored).toEqual({ undated_norm: "BS7671+A2:2022", allparts_norm: "BS7671+A2:2022" });
+    const { body } = await resolve("q=BS%207671%2BA2%3A2022&flavor=bsi");
+    expect(body.parse_ok).toBe(true);
+    expect(body.candidates.find((c) => c.key === "BS 7671:2018+A2:2022")?.match).toBe("undated");
   });
 
   it("resolves an adoption (BS EN ISO) to its own record", async () => {

@@ -24,6 +24,7 @@ import { getDocument, getDocumentByDocid, getDocumentByLookupKey, type StorageV2
 import { normalizeCode, normKey } from "../pubid/keys.ts";
 import { lanesFromParse, placeholders } from "../pubid/lanes.ts";
 import { renderCitation, type CiteStyle } from "./cite";
+import { storedSupplementKeyOf, supplementRows } from "./supplement_match.ts";
 
 /** References per request. Each costs about 5–8 D1 queries (identity lanes
  * stop at the first hit), which keeps a full request far under the D1
@@ -37,6 +38,17 @@ const KEY_YEAR = "CASE WHEN key GLOB '*[0-9][0-9][0-9][0-9]' THEN CAST(substr(ke
 function keyYearOf(key: string): number {
   const m = key.match(/(\d{4})\D*$/);
   return m ? Number(m[1]) : -1;
+}
+
+function newestFirst<T extends { key: string }>(rows: T[]): T[] {
+  return [...rows].sort((a, b) => keyYearOf(b.key) - keyYearOf(a.key));
+}
+
+async function newerSupplement(
+  db: D1Database, supplementKey: string, thisYear: number,
+): Promise<{ key: string; docid: string | null } | null> {
+  const newest = newestFirst(await supplementRows(db, supplementKey)).find((r) => keyYearOf(r.key) > thisYear);
+  return newest ? { key: newest.key, docid: newest.docid } : null;
 }
 
 export type Verdict = "ok" | "warning" | "error";
@@ -164,7 +176,8 @@ async function validateOne(
   // with no held edition fails — nothing to validate against.
   let undatedAlternatives: string[] = [];
   if (checks.dated === false) {
-    const undatedKeys = lanesFromParse(reference, parse).undated;
+    const lanes = lanesFromParse(reference, parse);
+    const undatedKeys = lanes.undated;
     const { results } = await db
       .prepare(
         `SELECT key FROM documents_search WHERE undated_norm IN (${placeholders(undatedKeys)})
@@ -173,6 +186,9 @@ async function validateOne(
       .bind(...undatedKeys, MAX_ALTERNATIVES)
       .all<{ key: string }>();
     undatedAlternatives = (results ?? []).map((r) => r.key);
+    if (!undatedAlternatives.length && lanes.supplement) {
+      undatedAlternatives = newestFirst(await supplementRows(db, lanes.supplement)).slice(0, MAX_ALTERNATIVES).map((r) => r.key);
+    }
     checks.resolved.alternatives = undatedAlternatives;
     const currentEdition = undatedAlternatives[0];
     if (!currentEdition) {
@@ -220,15 +236,18 @@ async function validateOne(
     ).bind(docid ?? doc.key, doc.key),
   ];
   const thisYear = keyYearOf(doc.key);
-  if (row && thisYear >= 0) {
+  const docSupplement = row && thisYear >= 0 ? await storedSupplementKeyOf(docid ?? doc.key, doc.flavor) : null;
+  if (row && thisYear >= 0 && !docSupplement) {
     statements.push(db.prepare(
       `SELECT key, docid FROM documents_search WHERE undated_norm = ? AND ${KEY_YEAR} > ? ORDER BY ${KEY_YEAR} DESC LIMIT 1`,
     ).bind(row.undated_norm, thisYear));
   }
   const [out, inc, newerRes] = await db.batch(statements);
 
-  const newer = (newerRes?.results?.[0] ?? null) as { key: string; docid: string | null } | null;
-  if (newerRes) {
+  const newer = docSupplement
+    ? await newerSupplement(db, docSupplement, thisYear)
+    : (newerRes?.results?.[0] ?? null) as { key: string; docid: string | null } | null;
+  if (newerRes || docSupplement) {
     checks.current = { ok: !newer, latest: newer };
     if (newer) warn(`a newer edition exists: ${newer.docid ?? newer.key}`);
   }

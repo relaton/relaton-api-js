@@ -1,6 +1,14 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { buildDatesStatements, buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, type SqlStatement } from "../lib/ingest_sql";
+import {
+  isDatesChanged,
+  isSearchRowChanged,
+  STORED_SEARCH_SELECT,
+  storedDatesSignatures,
+  storedSearchRowOf,
+  UPDATED_SEARCH_COLUMNS,
+} from "../lib/build_search_changes";
 import { emptyTally, tallyRow, type StoredLaneKeys } from "../lib/lane_key_changes";
 import { workerLaneKeys } from "../pubid/lanes";
 import { laneKeysModeOf, type LaneKeysFor } from "../pubid/stored_lane_keys";
@@ -207,25 +215,33 @@ adminRoutes.post("/admin/build-search", async (c) => {
   }
 
   const { results } = await c.env.DB.prepare(
-    `SELECT key, flavor, file, data FROM documents_v2 WHERE key > ?1 ORDER BY key LIMIT ?2`,
-  ).bind(cursor, limit).all<BuildSearchSource>();
+    `SELECT d.key, d.flavor, d.file, d.data, ${STORED_SEARCH_SELECT}
+     FROM documents_v2 AS d LEFT JOIN documents_search AS s ON s.key = d.key
+     WHERE d.key > ?1 ORDER BY d.key LIMIT ?2`,
+  ).bind(cursor, limit).all<BuildSearchSource & Record<string, unknown>>();
 
   const scanned = results ?? [];
-  const rows = parsedRecords(scanned).map((r) => r.record);
+  const { lastKey } = pageOf(scanned, cursor, limit);
+  const { results: storedDates } = await c.env.DB.prepare(
+    `SELECT document, type, on_date FROM dates WHERE document > ?1 AND document <= ?2`,
+  ).bind(cursor, lastKey).all<{ document: string; type: string | null; on_date: string | null }>();
+  const datesByDocument = storedDatesSignatures(storedDates ?? []);
 
   const BIND_CAP = 90;
   const columns: readonly string[] = SEARCH_ROW_COLUMNS;
   const perStmt = Math.max(1, Math.floor(BIND_CAP / columns.length));
   const rowSql = `(${columns.map(() => "?").join(", ")})`;
   const updateSet = [
-    ...columns.filter((col) => col !== "key" && col !== "embedded_at" && col !== "publisher" && col !== "number" && col !== "part")
-      .map((col) => `${col} = excluded.${col}`),
+    ...UPDATED_SEARCH_COLUMNS.map((col) => `${col} = excluded.${col}`),
     EMBED_FRESHNESS_SET,
   ].join(", ");
   const stmts: D1PreparedStatement[] = [];
   const tuples: (string | number | null)[][] = [];
-  for (const r of rows) {
-    tuples.push(searchRowValues(await searchRowOf(r.key, r.flavor, r.file, r.data, laneKeysFor)));
+  const datedRecords: BuildSearchRecord[] = [];
+  for (const r of parsedRecords(scanned)) {
+    const row = await searchRowOf(r.key, r.flavor, r.file, r.record.data, laneKeysFor);
+    if (isSearchRowChanged(storedSearchRowOf(r), row)) tuples.push(searchRowValues(row));
+    if (isDatesChanged(datesByDocument.get(r.key), r.record.data)) datedRecords.push(r.record);
   }
   for (let i = 0; i < tuples.length; i += perStmt) {
     stmts.push(
@@ -235,7 +251,7 @@ adminRoutes.post("/admin/build-search", async (c) => {
       ).bind(...tuples.slice(i, i + perStmt).flat()),
     );
   }
-  const datesStmts = buildDatesStatements(rows).map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));
+  const datesStmts = buildDatesStatements(datedRecords).map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));
   try {
     for (let i = 0; i < stmts.length; i += 90) {
       await c.env.DB.batch(stmts.slice(i, i + 90));
@@ -246,7 +262,7 @@ adminRoutes.post("/admin/build-search", async (c) => {
     return c.text(`build-search failed: ${String(e)}`, 500);
   }
 
-  return c.json(pageOf(scanned, cursor, limit));
+  return c.json({ ...pageOf(scanned, cursor, limit), written: tuples.length, datesWritten: datedRecords.length });
 });
 
 // Embedding coverage (issue #179): how much of the census the semantic

@@ -167,3 +167,18 @@ test("without DRY_RUN the walk does not ask for a dry run", async () => {
     assert.doesNotMatch(output, /dry run summary/);
   });
 });
+
+test("the walk logs and totals the rows each page wrote", async () => {
+  const respond = (url) => ({
+    status: 200,
+    body: JSON.stringify(url.searchParams.get("cursor")
+      ? { scanned: 4, nextCursor: null, written: 0, datesWritten: 1 }
+      : { scanned: 300, nextCursor: "ISO 9001", written: 2, datesWritten: 3 }),
+  });
+  await withStubApi(respond, async (baseUrl) => {
+    const { code, output } = await runScript(baseUrl);
+    assert.equal(code, 0, output);
+    assert.match(output, /scanned=300 written=2 dates_written=3 total=300/);
+    assert.match(output, /build-search complete: 304 rows, 2 written, 4 dates written/);
+  });
+});

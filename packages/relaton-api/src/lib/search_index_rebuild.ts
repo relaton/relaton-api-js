@@ -64,11 +64,54 @@ async function indexedUpTo(run: RunQuery, table: string): Promise<number> {
   return Number(row?.n ?? 0);
 }
 
+async function indexedRowCount(run: RunQuery, table: string): Promise<number> {
+  const [row] = await run(`SELECT COUNT(*) AS n FROM ${table}_docsize`);
+  return Number(row?.n ?? 0);
+}
+
+async function emptyIndex(
+  run: RunQuery,
+  table: string,
+  attempts: number,
+  wait: (ms: number) => Promise<void>,
+  log: (line: string) => void,
+): Promise<void> {
+  let isUnknown = false;
+  for (let failures = 0; ; ) {
+    try {
+      if (isUnknown) {
+        if ((await indexedRowCount(run, table)) === 0) return;
+        isUnknown = false;
+      }
+      await run(`INSERT INTO ${table}(${table}) VALUES('delete-all')`);
+      return;
+    } catch (err) {
+      failures += 1;
+      isUnknown = true;
+      log(`${table}: delete-all failed (${String(err)}), checking whether the index is empty`);
+      await wait(30_000);
+      if (failures >= attempts) {
+        if (await isEmptyAfterFailure(run, table)) return;
+        throw new Error(`${table} delete-all failed ${attempts} times: ${String(err)}`);
+      }
+    }
+  }
+}
+
+async function isEmptyAfterFailure(run: RunQuery, table: string): Promise<boolean> {
+  try {
+    return (await indexedRowCount(run, table)) === 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Rebuild both search indexes from `documents_search` and restore the sync
  * triggers. A whole-table `rebuild` runs past the D1 request limit on a
  * corpus of a million rows (code 7009), so the indexes are emptied and then
- * filled in rowid ranges, one request each. FTS5 accepts the same rowid
+ * filled in rowid ranges, one request each. A failed `delete-all` can still
+ * finish on the server, so the retry first reads whether the index is empty. FTS5 accepts the same rowid
  * twice without an error, so after a failed request the fill reads how far
  * the index got before it tries the range again.
  */
@@ -79,18 +122,26 @@ export async function rebuildSearchIndexes(run: RunQuery, options: RebuildOption
   const log = options.log ?? (() => {});
 
   for (const st of bulkTriggerDropStatements()) await run(st.sql);
-  for (const index of SEARCH_INDEXES) {
-    await run(`INSERT INTO ${index.table}(${index.table}) VALUES('delete-all')`);
-  }
+  for (const index of SEARCH_INDEXES) await emptyIndex(run, index.table, attempts, wait, log);
   const [top] = await run("SELECT COALESCE(MAX(rowid), 0) AS n FROM documents_search");
   const maxRowid = Number(top?.n ?? 0);
 
   for (const index of SEARCH_INDEXES) {
     let from = 1;
     let failures = 0;
+    let isUnknown = false;
     while (from <= maxRowid) {
       const to = from + step - 1;
       try {
+        if (isUnknown) {
+          const isStored = (await indexedUpTo(run, index.table)) >= from;
+          isUnknown = false;
+          if (isStored) {
+            from = to + 1;
+            failures = 0;
+            continue;
+          }
+        }
         await run(
           `INSERT INTO ${index.table}(rowid, ${index.columns}) SELECT rowid, ${index.columns} FROM documents_search WHERE rowid BETWEEN ${from} AND ${to}`,
         );
@@ -99,12 +150,12 @@ export async function rebuildSearchIndexes(run: RunQuery, options: RebuildOption
         failures = 0;
       } catch (err) {
         failures += 1;
+        isUnknown = true;
         if (failures >= attempts) {
           throw new Error(`${index.table} rowid ${from}-${to} failed ${attempts} times: ${String(err)}`);
         }
         log(`${index.table}: rowid ${from}-${to} failed (${String(err)}), checking what was stored`);
         await wait(30_000);
-        if ((await indexedUpTo(run, index.table)) >= from) from = to + 1;
       }
     }
   }

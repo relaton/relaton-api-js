@@ -182,3 +182,68 @@ test("the walk logs and totals the rows each page wrote", async () => {
     assert.match(output, /build-search complete: 304 rows, 2 written, 4 dates written/);
   });
 });
+
+const keyedPage = (lastKey, nextCursor, scanned = 2) => ({
+  status: 200,
+  body: JSON.stringify({ scanned, lastKey, nextCursor, written: 0, datesWritten: 0 }),
+});
+
+test("the walk stops after the page that reaches END_KEY", async () => {
+  const respond = (url) => {
+    const cursor = url.searchParams.get("cursor");
+    if (cursor === "NIST HB") return keyedPage("NIST HB 2", "NIST HB 2");
+    if (cursor === "NIST HB 2") return keyedPage("NIST HD 1", "NIST HD 1");
+    return keyedPage("ZZZ", null);
+  };
+  await withStubApi(respond, async (baseUrl, requests) => {
+    const { code, output } = await runScript(baseUrl, { START_CURSOR: "NIST HB", END_KEY: "NIST HC" });
+    assert.equal(code, 0, output);
+    assert.deepEqual(requests, ["NIST HB", "NIST HB 2"]);
+    assert.match(output, /reached END_KEY=NIST HC at NIST HD 1/);
+    assert.match(output, /build-search complete: 4 rows/);
+  });
+});
+
+test("an empty END_KEY walks to the last page", async () => {
+  const respond = (url) => (url.searchParams.get("cursor") ? keyedPage("ZZZ", null) : keyedPage("NIST HD 1", "NIST HD 1"));
+  await withStubApi(respond, async (baseUrl, requests) => {
+    const { code, output } = await runScript(baseUrl, { END_KEY: "" });
+    assert.equal(code, 0, output);
+    assert.deepEqual(requests, ["", "NIST HD 1"]);
+  });
+});
+
+test("LIMIT sets the page size of each request", async () => {
+  const limits = [];
+  const respond = (url) => {
+    limits.push(url.searchParams.get("limit"));
+    return url.searchParams.get("cursor") ? page(null, 1) : page("ISO 1");
+  };
+  await withStubApi(respond, async (baseUrl) => {
+    const { code, output } = await runScript(baseUrl, { LIMIT: "100" });
+    assert.equal(code, 0, output);
+    assert.deepEqual(limits, ["100", "100"]);
+  });
+});
+
+test("PAGE_WAIT waits between pages, not after the last page", async () => {
+  const respond = (url) => (url.searchParams.get("cursor") ? page(null, 1) : page("ISO 1"));
+  await withStubApi(respond, async (baseUrl) => {
+    const started = Date.now();
+    const { code, output } = await runScript(baseUrl, { PAGE_WAIT: "1" });
+    const elapsed = Date.now() - started;
+    assert.equal(code, 0, output);
+    assert.ok(elapsed >= 1000, `elapsed ${elapsed} ms`);
+    assert.ok(elapsed < 1900, `elapsed ${elapsed} ms`);
+  });
+});
+
+test("a PAGE_WAIT or LIMIT that is not a whole number stops before the first request", async () => {
+  for (const env of [{ PAGE_WAIT: "two" }, { LIMIT: "0" }, { LIMIT: "x" }]) {
+    await withStubApi(() => page(null, 1), async (baseUrl, requests) => {
+      const { code } = await runScript(baseUrl, env);
+      assert.notEqual(code, 0, JSON.stringify(env));
+      assert.equal(requests.length, 0, JSON.stringify(env));
+    });
+  }
+});

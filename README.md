@@ -83,6 +83,16 @@ To count the stored keys that a change would rewrite, without a write:
 To move the stored rows to the current keys, run `backfill-search` without
 `dry_run`. It first writes the D1 Time Travel bookmark to the job summary.
 
+The walk writes only the rows that change, but it reads every row. On a
+database near its D1 limit, the reads can cause a 503 on the public API.
+Use these inputs to lower the read load:
+
+- `limit`: the rows in each page (1-500, default 300).
+- `page_wait`: the seconds to wait between pages (default 0).
+- `cursor` and `end_key`: walk only the keys after `cursor`, and stop after
+  the page whose last key reaches `end_key`. For example, `cursor=NIST HB`
+  and `end_key=NIST HC` read only the `NIST HB` keys.
+
 To roll back the keys, do one of these:
 
 1. Set `LANE_KEYS` to `legacy`, deploy, and run `backfill-search`.

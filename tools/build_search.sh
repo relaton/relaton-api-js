@@ -3,7 +3,9 @@
 # documents_v2 JSON, walking the paged /admin/build-search route until
 # exhausted. No flavor argument: the walk is key-ordered across flavors.
 # Requires ADMIN_TOKEN in the environment. START_CURSOR resumes the walk
-# after that key. A page that fails with a network error or a 5xx status
+# after that key. END_KEY stops the walk after the page whose last key
+# reaches it. PAGE_WAIT waits that many seconds between pages, to keep
+# the read load of the walk low. A page that fails with a network error or a 5xx status
 # is tried MAX_ATTEMPTS times, with a wait of RETRY_DELAY seconds that
 # doubles after each failure. Any other status stops the walk at once.
 set -euo pipefail
@@ -11,9 +13,13 @@ BASE_URL="${BASE_URL:-https://api.relaton.org}"
 LIMIT="${LIMIT:-300}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-5}"
 RETRY_DELAY="${RETRY_DELAY:-5}"
+PAGE_WAIT="${PAGE_WAIT:-0}"
+END_KEY="${END_KEY:-}"
 : "${ADMIN_TOKEN:?set ADMIN_TOKEN}"
 [[ "$MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || { echo "MAX_ATTEMPTS must be a positive integer" >&2; exit 1; }
 [[ "$RETRY_DELAY" =~ ^[0-9]+$ ]] || { echo "RETRY_DELAY must be a whole number of seconds" >&2; exit 1; }
+[[ "$PAGE_WAIT" =~ ^[0-9]+$ ]] || { echo "PAGE_WAIT must be a whole number of seconds" >&2; exit 1; }
+[[ "$LIMIT" =~ ^[1-9][0-9]*$ ]] || { echo "LIMIT must be a positive integer" >&2; exit 1; }
 
 DRY_RUN="${DRY_RUN:-}"
 body_file=$(mktemp)
@@ -52,7 +58,7 @@ page = json.loads(sys.argv[1])
 if sys.argv[2] in ('scanned', 'written', 'datesWritten'):
     print(int(page.get(sys.argv[2]) or 0))
 else:
-    print(page.get('nextCursor') or '', end='')
+    print(page.get(sys.argv[2]) or '', end='')
 " "$resp" "$1" 2>/dev/null
 }
 
@@ -85,7 +91,7 @@ while :; do
   if [ "$DRY_RUN" = "1" ]; then url="$url&dry_run=1"; fi
   [ -n "$cursor" ] && url="$url&cursor=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$cursor")"
   resp=$(fetch_page "$url")
-  if ! scanned=$(page_field scanned) || ! next=$(page_field nextCursor); then
+  if ! scanned=$(page_field scanned) || ! next=$(page_field nextCursor) || ! last_key=$(page_field lastKey); then
     echo "unreadable response at cursor=${cursor}: $resp" >&2
     exit 1
   fi
@@ -101,7 +107,12 @@ while :; do
     echo "cursor=${cursor:0:30} scanned=$scanned written=$written dates_written=$dates_written total=$total"
   fi
   [ -n "$next" ] || break
+  if [ -n "$END_KEY" ] && python3 -c "import sys; sys.exit(0 if sys.argv[1] >= sys.argv[2] else 1)" "$last_key" "$END_KEY"; then
+    echo "reached END_KEY=${END_KEY} at ${last_key}"
+    break
+  fi
   cursor=$next
+  [ "$PAGE_WAIT" = "0" ] || sleep "$PAGE_WAIT"
 done
 if [ "$DRY_RUN" = "1" ]; then
   echo "dry run summary: $(cat "$tally_file")"

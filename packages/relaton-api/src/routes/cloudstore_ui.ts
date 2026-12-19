@@ -115,6 +115,17 @@ export async function findEntryRow(
 }
 
 /**
+ * A record's media type: the bytes decide (Relaton XML opens with `<`),
+ * else the key's extension, else YAML (relaton-api-js#272).
+ */
+export function recordContentType(key: string, body: string): string {
+  if (body.replace(/^\uFEFF/, "").trimStart().startsWith("<")) return "text/xml";
+  if (key.endsWith(".json")) return "application/json";
+  if (key.endsWith(".xml")) return "text/xml";
+  return "application/yaml";
+}
+
+/**
  * A single record, framed for a browser: human-readable overview plus the
  * serializations, rendered by ui/record.ts on top of relaton-ts. Raw bytes
  * stay one click away.
@@ -134,10 +145,7 @@ export async function renderEntry(
   const body = await obj.text();
 
   if (rawRequested) {
-    const contentType = key.endsWith(".json")
-      ? "application/json"
-      : key.endsWith(".xml") ? "text/xml" : "application/yaml";
-    return { body, contentType };
+    return { body, contentType: recordContentType(key, body) };
   }
 
   const docid = row.docid ?? key;

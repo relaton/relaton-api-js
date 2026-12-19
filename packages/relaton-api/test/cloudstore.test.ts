@@ -108,6 +108,23 @@ describe("lutaml cloud store contract", () => {
     expect(await res.text()).toBe("id: RFC7231\n");
   });
 
+  it("names the content type of an XML record from its bytes, not the key suffix", async () => {
+    // relaton-api-js#272: the key carries no .xml suffix, but the stored
+    // bytes are Relaton XML.
+    const app = createApp({});
+    const env = makeEnv({
+      flavor: flavorRow,
+      entry: { docid: "RFC 7231", file: "data/rfc-7231.yaml" },
+      docids: ["RFC 7231"],
+      objects: {
+        "ietf/data/rfc-7231": "<bibdata type=\"standard\"><docidentifier type=\"IETF\">RFC 7231</docidentifier></bibdata>",
+      },
+    });
+    const res = await app.request("/collections/ietf/entries/rfc-7231", {}, env as never);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/xml");
+  });
+
   it("answers 404 definitively for unknown collections and entries", async () => {
     const app = createApp({});
     const unknownCollection = makeEnv({ flavor: null, entry: null, docids: [] });

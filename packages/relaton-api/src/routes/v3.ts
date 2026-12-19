@@ -827,6 +827,20 @@ function decodeSearchCursor(raw: string | undefined): number | null | undefined 
   return offset < RANK_CONTRACT.window ? offset : null;
 }
 
+// A search is the heaviest read the API runs (FTS + trigram + facet +
+// identity lanes over the whole corpus). Repeats of a query are served from
+// the Workers edge cache for a short window, so a burst of the same search
+// never reaches D1 again; a unique query still does. The key carries the
+// rank contract version, so a contract change never serves an old ranking.
+const SEARCH_CACHE = "public, max-age=120";
+
+function searchCacheKey(url: string): Request {
+  const canonical = new URL(url);
+  canonical.searchParams.sort();
+  canonical.searchParams.set("v", RANK_CONTRACT.version);
+  return new Request(canonical.toString(), { method: "GET" });
+}
+
 v3Routes.openapi(searchRoute, async (c) => {
   const q = c.req.valid("query");
   const text = q.q.trim();
@@ -835,6 +849,17 @@ v3Routes.openapi(searchRoute, async (c) => {
   if (offset === undefined) {
     return problem(c, 422, "Unprocessable Content", "cursor is not a valid token for this rank contract");
   }
+  const edge = (caches as unknown as { default: Cache }).default;
+  const cacheKey = searchCacheKey(c.req.url);
+  try {
+    const hit = await edge.match(cacheKey);
+    if (hit) {
+      const served = new Response(hit.body, hit);
+      served.headers.set("X-Relaton-Cache", "hit");
+      return served;
+    }
+  } catch { /* cache unavailable in this runtime — answer from D1 */ }
+
   const limit = q.limit ?? 25;
   const bindings = c.env as unknown as { AI?: Ai; VECTORIZE?: VectorizeIndex };
   const semanticEnv = bindings.AI && bindings.VECTORIZE ? { AI: bindings.AI, VECTORIZE: bindings.VECTORIZE } : undefined;
@@ -848,14 +873,14 @@ v3Routes.openapi(searchRoute, async (c) => {
     });
 
   const nextCursor = result.nextOffset === null ? null : encodeSearchCursor(result.nextOffset);
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { "Cache-Control": SEARCH_CACHE, "X-Relaton-Cache": "miss" };
   if (nextCursor) {
     const next = new URL(c.req.url);
     next.searchParams.set("cursor", nextCursor);
     next.searchParams.set("limit", String(limit));
     headers.Link = `<${next.pathname}${next.search}>; rel="next"`;
   }
-  return c.json({
+  const res = c.json({
     rank_contract: RANK_CONTRACT.version,
     q: text,
     semantic: result.semantic,
@@ -863,6 +888,10 @@ v3Routes.openapi(searchRoute, async (c) => {
     facets: result.facets,
     next_cursor: nextCursor,
   }, 200, headers);
+  try {
+    c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
+  } catch { /* no execution context — skip caching */ }
+  return res;
 });
 
 // --- timeline (epic #175, issue #178) -------------------------------------

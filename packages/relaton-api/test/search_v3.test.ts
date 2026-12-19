@@ -97,6 +97,19 @@ describe("GET /v3/search", () => {
     expect(last.body.next_cursor).toBeNull();
   });
 
+  it("serves a repeated search from the short edge cache", async () => {
+    // relaton#851: the same query spellings share one cached answer, so a
+    // burst of repeats never reaches D1 again.
+    const first = await search("q=cipher&limit=5");
+    expect(first.headers.get("X-Relaton-Cache")).toBe("miss");
+    expect(first.headers.get("cache-control")).toBe("public, max-age=120");
+
+    const repeat = await search("limit=5&q=cipher");
+    expect(repeat.headers.get("X-Relaton-Cache")).toBe("hit");
+    expect(keys(repeat.body)).toEqual(keys(first.body));
+    expect(repeat.body.facets).toEqual(first.body.facets);
+  });
+
   it("returns facets over the keyword match", async () => {
     const { body } = await search("q=protocol");
     expect(body.facets.flavor).toEqual([{ value: "ietf", count: 2 }]);

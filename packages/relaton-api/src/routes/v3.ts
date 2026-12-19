@@ -243,6 +243,16 @@ function encodeCursor(key: string): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+// The Workers edge-cache key of a GET: the request URL with its query
+// parameters sorted, so equivalent spellings share one cache entry. An
+// optional version pins the contract the answer was produced under.
+function edgeCacheKey(url: string, version?: string): Request {
+  const canonical = new URL(url);
+  canonical.searchParams.sort();
+  if (version) canonical.searchParams.set("v", version);
+  return new Request(canonical.toString(), { method: "GET" });
+}
+
 const resolveRoute = createRoute({
   method: "get",
   path: "/v3/resolve",
@@ -268,6 +278,16 @@ v3Routes.openapi(
     if (q.flavor && !RESOLVE_FLAVORS.has(q.flavor)) {
       return problem(c, 400, "Bad Request", `unknown flavor: ${q.flavor}`);
     }
+    const edge = (caches as unknown as { default: Cache }).default;
+    const cacheKey = edgeCacheKey(c.req.url);
+    try {
+      const hit = await edge.match(cacheKey);
+      if (hit) {
+        const served = new Response(hit.body, hit);
+        served.headers.set("X-Relaton-Cache", "hit");
+        return served;
+      }
+    } catch { /* cache unavailable in this runtime — answer from D1 */ }
     const result = await resolveId(c.env.DB, q.q, {
       flavor: q.flavor ?? null,
       limit: q.limit ?? 10,
@@ -277,7 +297,11 @@ v3Routes.openapi(
     if (!result.parse_ok && !c.req.header(PROBE_HEADER)) {
       recordGrammarMiss(c.env, q.q, result.reason ?? "no_grammar", q.flavor ?? null);
     }
-    return c.json(result, 200, { "Cache-Control": RESOLVE_CACHE });
+    const res = c.json(result, 200, { "Cache-Control": RESOLVE_CACHE, "X-Relaton-Cache": "miss" });
+    try {
+      c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
+    } catch { /* no execution context — skip caching */ }
+    return res;
   },
   (result, c) => {
     if (!result.success) {
@@ -480,6 +504,11 @@ v3Routes.openapi(keyRoute, async (c) => {
   return served;
 });
 
+// The key-ordered document listing is the other hot read (the `q=` text
+// search complements the ranked search); a short edge window serves repeats
+// without touching D1.
+const LIST_CACHE = "public, max-age=120";
+
 v3Routes.openapi(collectionRoute, async (c) => {
   const q = c.req.valid("query");
   const limit = q.limit ?? 25;
@@ -487,6 +516,16 @@ v3Routes.openapi(collectionRoute, async (c) => {
   if (cursor === (undefined as unknown as string)) {
     return problem(c, 422, "Unprocessable Content", "cursor is not a valid token");
   }
+  const edge = (caches as unknown as { default: Cache }).default;
+  const cacheKey = edgeCacheKey(c.req.url);
+  try {
+    const hit = await edge.match(cacheKey);
+    if (hit) {
+      const served = new Response(hit.body, hit);
+      served.headers.set("X-Relaton-Cache", "hit");
+      return served;
+    }
+  } catch { /* cache unavailable in this runtime — answer from D1 */ }
 
   const filters = { cursor, limit, flavor: q.flavor, year: q.year ?? null, doctype: q.doctype, status: q.status };
   const rows = q.q
@@ -527,18 +566,22 @@ v3Routes.openapi(collectionRoute, async (c) => {
       .map((m) => ({ key: m.key, flavor: m.flavor, docid: m.docid, title: m.title, highlight: m.highlight }));
   }
 
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { "Cache-Control": LIST_CACHE, "X-Relaton-Cache": "miss" };
   if (hasMore && page.length) {
     const next = new URL(c.req.url);
     next.searchParams.set("cursor", encodeCursor(page[page.length - 1]!.key));
     next.searchParams.set("limit", String(limit));
     headers.Link = `<${next.pathname}${next.search}>; rel="next"`;
   }
-  return c.json(
+  const res = c.json(
     { items, fuzzy_hits: fuzzy, next_cursor: hasMore ? encodeCursor(page[page.length - 1]!.key) : null },
     200,
     headers,
   );
+  try {
+    c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
+  } catch { /* no execution context — skip caching */ }
+  return res;
 });
 
 v3Routes.openapi(flavorsRoute, async (c) => {
@@ -834,13 +877,6 @@ function decodeSearchCursor(raw: string | undefined): number | null | undefined 
 // rank contract version, so a contract change never serves an old ranking.
 const SEARCH_CACHE = "public, max-age=120";
 
-function searchCacheKey(url: string): Request {
-  const canonical = new URL(url);
-  canonical.searchParams.sort();
-  canonical.searchParams.set("v", RANK_CONTRACT.version);
-  return new Request(canonical.toString(), { method: "GET" });
-}
-
 v3Routes.openapi(searchRoute, async (c) => {
   const q = c.req.valid("query");
   const text = q.q.trim();
@@ -850,7 +886,7 @@ v3Routes.openapi(searchRoute, async (c) => {
     return problem(c, 422, "Unprocessable Content", "cursor is not a valid token for this rank contract");
   }
   const edge = (caches as unknown as { default: Cache }).default;
-  const cacheKey = searchCacheKey(c.req.url);
+  const cacheKey = edgeCacheKey(c.req.url, RANK_CONTRACT.version);
   try {
     const hit = await edge.match(cacheKey);
     if (hit) {

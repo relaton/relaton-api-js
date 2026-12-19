@@ -219,6 +219,17 @@ describe("GET /v3/documents", () => {
     expect(res.status).toBe(422);
     expect(res.headers.get("content-type")).toContain("application/problem+json");
   });
+
+  it("serves a repeated listing from the short edge cache", async () => {
+    const first = await SELF.fetch("http://localhost/v3/documents?limit=1&flavor=iso");
+    expect(first.headers.get("X-Relaton-Cache")).toBe("miss");
+    expect(first.headers.get("cache-control")).toBe("public, max-age=120");
+    const body = await first.json();
+
+    const repeat = await SELF.fetch("http://localhost/v3/documents?flavor=iso&limit=1");
+    expect(repeat.headers.get("X-Relaton-Cache")).toBe("hit");
+    expect(await repeat.json()).toEqual(body);
+  });
 });
 
 describe("GET /v3/documents/keys", () => {

@@ -7,6 +7,7 @@ export const ResolveQuerySchema = z.object({
   q: z.string().trim().min(1).max(200).openapi({ description: "Any identifier string, e.g. `ISO 9001`, `ISO/IEC 27001:2022/Amd 1:2024`, `RFC 8446`", example: "ISO 9001" }),
   flavor: z.string().optional().openapi({ description: "Parse with this pubid flavor's grammar only (e.g. `iso`, `ietf`)" }),
   limit: z.coerce.number().int().min(1).max(50).optional().openapi({ description: "Maximum candidates (default 10)" }),
+  cursor: z.string().optional().openapi({ description: "Opaque cursor from the previous page's `next_cursor`" }),
 });
 
 export const ResolveCandidateSchema = z.object({
@@ -32,6 +33,7 @@ export const ResolveResponseSchema = z.object({
     description: "Why the parse failed: no worker grammar reads the input, or the flavor's engine (nist, ieee, oiml) cannot run in the worker",
   }),
   candidates: z.array(ResolveCandidateSchema).openapi({ description: "Ranked candidates - discovery aids, never an authoritative answer" }),
+  next_cursor: z.string().nullable().openapi({ description: "Cursor for the next page of candidates; null when this is the last page" }),
 }).openapi("ResolveResponse");
 
 export type ResolveQuery = z.infer<typeof ResolveQuerySchema>;

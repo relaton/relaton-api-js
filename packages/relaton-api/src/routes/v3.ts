@@ -7,6 +7,7 @@ import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from 
 // Deep path: self-contained and extension-free, loadable under plain node
 // as well as the bundler (same import discipline produce.ts uses).
 import { normKey } from "../pubid/keys.ts";
+import { decodeCursor, encodeCursor } from "../lib/cursor";
 import { parseSlugRender, resolveId } from "../lib/resolve";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { RANK_CONTRACT } from "../lib/rank";
@@ -220,29 +221,6 @@ const facetsRoute = createRoute({
 
 export const v3Routes = new OpenAPIHono<AppEnv>();
 
-function decodeCursor(raw: string | undefined): string | null {
-  if (!raw) return null;
-  try {
-    const binary = atob(raw.replace(/-/g, "+").replace(/_/g, "/"));
-    return utf8Of(binary) ?? binary;
-  } catch {
-    return undefined as unknown as string;
-  }
-}
-
-function utf8Of(binary: string): string | null {
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(binary, (ch) => ch.charCodeAt(0)));
-  } catch {
-    return null;
-  }
-}
-
-function encodeCursor(key: string): string {
-  const binary = Array.from(new TextEncoder().encode(key), (byte) => String.fromCharCode(byte)).join("");
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
 // The Workers edge-cache key of a GET: the request URL with its query
 // parameters sorted, so equivalent spellings share one cache entry. An
 // optional version pins the contract the answer was produced under.
@@ -259,10 +237,11 @@ const resolveRoute = createRoute({
   request: { query: ResolveQuerySchema },
   responses: {
     200: {
-      description: "The pubid parse of `q` and its ranked candidate records - discovery aids, never an authoritative answer (relaton#535)",
+      description: "The pubid parse of `q` and its ranked candidate records - discovery aids, never an authoritative answer (relaton#535); a Link header while the ranked list has more",
       content: { "application/json": { schema: ResolveResponseSchema } },
     },
     400: { description: "Missing or blank q, or an unknown flavor", content: { "application/problem+json": { schema: z.any() } } },
+    422: { description: "Malformed cursor", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
 
@@ -278,6 +257,11 @@ v3Routes.openapi(
     if (q.flavor && !RESOLVE_FLAVORS.has(q.flavor)) {
       return problem(c, 400, "Bad Request", `unknown flavor: ${q.flavor}`);
     }
+    const rawCursor = decodeCursor(q.cursor);
+    const offset = rawCursor === null ? 0 : /^\d+$/.test(String(rawCursor)) ? Number(rawCursor) : undefined;
+    if (rawCursor === undefined || offset === undefined) {
+      return problem(c, 422, "Unprocessable Content", "cursor is not a valid token");
+    }
     const edge = (caches as unknown as { default: Cache }).default;
     const cacheKey = edgeCacheKey(c.req.url);
     try {
@@ -288,16 +272,25 @@ v3Routes.openapi(
         return served;
       }
     } catch { /* cache unavailable in this runtime — answer from D1 */ }
+    const limit = q.limit ?? 10;
     const result = await resolveId(c.env.DB, q.q, {
       flavor: q.flavor ?? null,
-      limit: q.limit ?? 10,
+      limit,
+      offset,
     });
     // The contract suite's probes (hourly, fixed inputs) carry this header
     // so they never top the grammar-miss report.
-    if (!result.parse_ok && !c.req.header(PROBE_HEADER)) {
+    if (!result.parse_ok && offset === 0 && !c.req.header(PROBE_HEADER)) {
       recordGrammarMiss(c.env, q.q, result.reason ?? "no_grammar", q.flavor ?? null);
     }
-    const res = c.json(result, 200, { "Cache-Control": RESOLVE_CACHE, "X-Relaton-Cache": "miss" });
+    const headers: Record<string, string> = { "Cache-Control": RESOLVE_CACHE, "X-Relaton-Cache": "miss" };
+    if (result.next_cursor) {
+      const next = new URL(c.req.url);
+      next.searchParams.set("cursor", result.next_cursor);
+      next.searchParams.set("limit", String(limit));
+      headers.Link = `<${next.pathname}${next.search}>; rel="next"`;
+    }
+    const res = c.json(result, 200, headers);
     try {
       c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
     } catch { /* no execution context — skip caching */ }
@@ -342,7 +335,7 @@ v3Routes.openapi(
     const q = c.req.valid("query");
     const limit = q.limit ?? 10_000;
     const cursor = decodeCursor(q.cursor);
-    if (cursor === (undefined as unknown as string)) {
+    if (cursor === undefined) {
       return problem(c, 422, "Unprocessable Content", "cursor is not a valid token");
     }
 
@@ -513,7 +506,7 @@ v3Routes.openapi(collectionRoute, async (c) => {
   const q = c.req.valid("query");
   const limit = q.limit ?? 25;
   const cursor = decodeCursor(q.cursor);
-  if (cursor === (undefined as unknown as string)) {
+  if (cursor === undefined) {
     return problem(c, 422, "Unprocessable Content", "cursor is not a valid token");
   }
   const edge = (caches as unknown as { default: Cache }).default;

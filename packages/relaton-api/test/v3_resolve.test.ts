@@ -110,6 +110,7 @@ type Resolved = {
   canonical: string | null;
   reason: string | null;
   candidates: Candidate[];
+  next_cursor: string | null;
 };
 
 async function resolve(qs: string): Promise<{ status: number; body: Resolved; type: string | null }> {
@@ -390,6 +391,46 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     expect(body.candidates).toHaveLength(1);
   });
 
+  it("pages the ranked candidates with an opaque cursor and a Link header (relaton-api-js#269)", async () => {
+    const first = await SELF.fetch("http://localhost/v3/resolve?q=ISO%209001&limit=2");
+    expect(first.status).toBe(200);
+    const page1 = await first.json<Resolved>();
+    expect(page1.candidates.map((c) => c.key)).toEqual(["ISO 9001:2015", "ISO 9001:2008"]);
+    expect(page1.next_cursor).toBeTruthy();
+    expect(first.headers.get("link")).toContain('rel="next"');
+
+    const ranked = [...page1.candidates];
+    let cursor = page1.next_cursor;
+    let last: Response | null = null;
+    while (cursor) {
+      last = await SELF.fetch(`http://localhost/v3/resolve?q=ISO%209001&limit=2&cursor=${cursor}`);
+      expect(last.status).toBe(200);
+      const page = await last.json<Resolved>();
+      expect(page.candidates.length).toBeLessThanOrEqual(2);
+      ranked.push(...page.candidates);
+      cursor = page.next_cursor;
+    }
+    expect(ranked.length).toBeGreaterThan(2);
+    expect(new Set(ranked.map((c) => c.key)).size).toBe(ranked.length);
+    expect(ranked.map((c) => c.key)).toContain("ISO 9001-1:2016");
+    expect(last!.headers.get("link")).toBeNull();
+    // The pages together keep the ranked order: tier order, then score down.
+    const order = ["exact", "lookup", "slug", "docid", "dated", "undated", "subset", "supplement", "substring", "fuzzy"];
+    const tiers = ranked.map((c) => order.indexOf(c.match));
+    expect([...tiers].sort((a, b) => a - b)).toEqual(tiers);
+    const scores = ranked.map((c) => c.score);
+    expect([...scores].sort((a, b) => b - a)).toEqual(scores);
+  });
+
+  it("rejects a malformed cursor with problem+json", async () => {
+    for (const cursor of ["!!!", btoa("not-a-cursor")]) {
+      const res = await SELF.fetch(`http://localhost/v3/resolve?q=ISO%209001&cursor=${encodeURIComponent(cursor)}`);
+      expect(res.status, cursor).toBe(422);
+      expect(res.headers.get("content-type")).toContain("application/problem+json");
+      await res.text();
+    }
+  });
+
   it("serves a repeated resolve from the short edge cache", async () => {
     const first = await SELF.fetch("http://localhost/v3/resolve?q=ISO%209001&limit=3");
     expect(first.status).toBe(200);
@@ -413,7 +454,7 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     const res = await SELF.fetch("http://localhost/openapi.json");
     type Schema = { $ref?: string; properties?: Record<string, unknown> };
     const doc = await res.json<{
-      paths: Record<string, { get?: { responses: Record<string, { content: Record<string, { schema: Schema }> }> } }>;
+      paths: Record<string, { get?: { responses: Record<string, { content: Record<string, { schema: Schema }> }>; parameters?: { name: string }[] } }>;
       components?: { schemas?: Record<string, Schema> };
     }>();
     const ref = doc.paths["/v3/resolve"]?.get?.responses["200"]?.content["application/json"]?.schema;
@@ -421,5 +462,7 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     const schema = doc.components?.schemas?.ResolveResponse;
     expect(schema?.properties).toHaveProperty("candidates");
     expect(schema?.properties).toHaveProperty("parse_ok");
+    expect(schema?.properties).toHaveProperty("next_cursor");
+    expect((doc.paths["/v3/resolve"]?.get?.parameters ?? []).map((p) => p.name)).toContain("cursor");
   });
 });

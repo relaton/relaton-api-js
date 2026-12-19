@@ -80,8 +80,8 @@ walks and exports. Use `/v3/search` when the order must mean relevance.
 - `semantic` is `true` only when the semantic lane ran and answered. Without
   the AI and Vectorize bindings, or when they fail, the other lanes answer
   alone. This is never an error.
-- `facets` count the keyword match without the filters (the usual facet
-  rule), so a client can show what each filter would leave.
+- `facets` count the keyword-lane hits — the unfiltered top `depth` (100)
+  keyword matches — so a client can show what each filter would leave.
 - A `Link: rel="next"` header repeats `next_cursor`.
 
 ## Cursors

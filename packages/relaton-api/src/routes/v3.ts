@@ -577,11 +577,28 @@ v3Routes.openapi(collectionRoute, async (c) => {
   return res;
 });
 
+// Flavor coverage is polled constantly (clients pick a flavor and check
+// freshness) and changes only on ingest; a short edge window keeps that
+// read off D1.
+const FLAVORS_CACHE = "public, max-age=120";
+
 v3Routes.openapi(flavorsRoute, async (c) => {
+  const edge = (caches as unknown as { default: Cache }).default;
+  const cacheKey = edgeCacheKey(c.req.url);
+  try {
+    const hit = await edge.match(cacheKey);
+    if (hit) {
+      return c.json(await hit.json<{ flavors: unknown[] }>(), 200, { "Cache-Control": FLAVORS_CACHE, "X-Relaton-Cache": "hit" });
+    }
+  } catch { /* cache unavailable in this runtime — answer from D1 */ }
   const { results } = await c.env.DB.prepare(
     "SELECT flavor, repo, last_modified, indexed_at, doc_count FROM flavors_v2 ORDER BY flavor",
   ).all();
-  return c.json({ flavors: results ?? [] });
+  const res = c.json({ flavors: results ?? [] }, 200, { "Cache-Control": FLAVORS_CACHE, "X-Relaton-Cache": "miss" });
+  try {
+    c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
+  } catch { /* no execution context — skip caching */ }
+  return res;
 });
 
 v3Routes.openapi(versionRoute, async (c) => {

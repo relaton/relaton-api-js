@@ -313,6 +313,17 @@ describe("GET /v3/flavors and /v3/version", () => {
     expect(versionBody.relaton).toBe("3.0.4");
     expect(versionBody.release).toBeTruthy();
   });
+
+  it("serves a repeated flavors read from the short edge cache", async () => {
+    const url = "http://localhost/v3/flavors?cache=probe";
+    const first = await SELF.fetch(url);
+    expect(first.headers.get("X-Relaton-Cache")).toBe("miss");
+    expect(first.headers.get("cache-control")).toBe("public, max-age=120");
+    const body = await first.json();
+    const repeat = await SELF.fetch(url);
+    expect(repeat.headers.get("X-Relaton-Cache")).toBe("hit");
+    expect(await repeat.json()).toEqual(body);
+  });
 });
 
 describe("GET /v3/documents/{key}/graph and /v3/citations/{key}/chain", () => {

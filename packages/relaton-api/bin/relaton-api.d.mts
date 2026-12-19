@@ -34,12 +34,6 @@ export declare const __cli: {
     opts?: { attempts?: number },
   ): Promise<string>;
   reconcile(flavor: string, base: string, v2: boolean, token: string, before: string): Promise<void>;
-  ingestMachineIndex(
-    flavor: string,
-    pagesBase: string | undefined,
-    base: string,
-    token: string,
-  ): Promise<void>;
   ingestV2(
     flavor: string,
     values: Record<string, string | boolean | undefined>,

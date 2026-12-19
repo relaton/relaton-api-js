@@ -4,8 +4,8 @@
 //   check  — validate relaton-api.yaml and reachability of flavor indexes
 //   deploy — generate worker/wrangler.jsonc from the config, apply D1
 //            migrations, run `wrangler deploy`
-//   ingest — mirror a flavor's Pages machine index into the API, or post
-//            prebuilt ingest chunks (from the Ruby workflow) into D1
+//   ingest — ingest a flavor's dataset into D1 (storage v2; --dump-sql
+//            writes the SQL to import instead)
 
 import { mkdirSync, writeFileSync, existsSync, readFileSync, cpSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -21,8 +21,8 @@ function usage() {
   relaton-api init [dir]        scaffold a deployment
   relaton-api check             validate relaton-api.yaml in the current dir
   relaton-api deploy [dir]      generate wrangler.jsonc, migrate D1, deploy the worker
-  relaton-api ingest <flavor>   mirror the flavor's Pages machine index into the API
-                                (--chunks DIR posts prebuilt ingest chunks instead)
+  relaton-api ingest <flavor> --v2   ingest the flavor's dataset into the API
+                                     (--dump-sql DIR writes the SQL instead)
 `);
 }
 
@@ -120,9 +120,7 @@ async function ingest(...argv) {
   const { values } = parseArgs({
     args: argv.slice(1),
     options: {
-      chunks: { type: "string" },
       v2: { type: "boolean" },
-      pages: { type: "string" },
       "repo-base": { type: "string" },
       "from-chunk": { type: "string" },
       limit: { type: "string" },
@@ -134,20 +132,18 @@ async function ingest(...argv) {
       "fts-bypass": { type: "boolean" },
     },
   });
-  if (!flavor) {
-    console.error("usage: relaton-api ingest <flavor> [--v2] [--pages URL] [--base URL] [--token-env NAME]");
+  if (!flavor || !values.v2) {
+    console.error("usage: relaton-api ingest <flavor> --v2 [--dump-sql DIR] [--data-clone DIR] [--base URL] [--token-env NAME]");
     process.exit(1);
   }
   // CI runs the CLI from a repo checkout with no relaton-api.yaml; the
   // explicit --base/--token-env flags carry everything then. Dump mode
   // needs neither: it writes SQL locally and never talks to the API.
   const config = existsSync("relaton-api.yaml") ? loadConfig() : {};
-  if (values.v2 && values["dump-sql"]) return dumpSqlV2(flavor, values, values["dump-sql"]);
+  if (values["dump-sql"]) return dumpSqlV2(flavor, values, values["dump-sql"]);
   const base = apiBase(config, values.base);
   const token = adminToken(config, values["token-env"]);
-
-  if (values.v2) return ingestV2(flavor, values, base, token);
-  return ingestMachineIndex(flavor, values.pages, base, token);
+  return ingestV2(flavor, values, base, token);
 }
 
 // SQLite literal rendering for the bulk import (relaton-api-js#137): the
@@ -352,43 +348,6 @@ async function ingestV2(flavor, values, base, token) {
   await reconcile(flavor, base, token, before);
 }
 
-// Mirror the Pages machine index byte-for-byte: manifest + every shard that
-// answers, batched 64 per request (~2 MB, inside the Workers body limit).
-async function ingestMachineIndex(flavor, pagesBase, base, token) {
-  const pages = (pagesBase ?? `https://relaton.github.io/relaton-data-${flavor}`).replace(/\/+$/, "");
-
-  const manifest = await fetch(`${pages}/index/manifest.json`).then((r) => {
-    if (!r.ok) throw new Error(`no Pages machine index at ${pages} (HTTP ${r.status})`);
-    return r.arrayBuffer();
-  });
-  const { shards } = JSON.parse(Buffer.from(manifest).toString("utf8"));
-  if (!Number.isInteger(shards) || shards <= 0) throw new Error("manifest has no shard count");
-  console.log(`${flavor}: manifest ok, shards=${shards}`);
-
-  const files = [{ name: "manifest.json", body: Buffer.from(manifest).toString("base64") }];
-  const BATCH_PROBE = 24;
-  for (let i = 0; i < shards; i += BATCH_PROBE) {
-    const names = [];
-    for (let s = i; s < Math.min(i + BATCH_PROBE, shards); s++) names.push(`shard-${String(s).padStart(5, "0")}.json`);
-    const bodies = await Promise.all(
-      names.map((n) => fetch(`${pages}/index/${n}`).then((r) => (r.ok ? r.arrayBuffer() : null))),
-    );
-    names.forEach((n, j) => {
-      if (bodies[j]) files.push({ name: n, body: Buffer.from(bodies[j]).toString("base64") });
-    });
-  }
-  console.log(`${flavor}: ${files.length} files fetched (${files.length - 1} of ${shards} shards present)`);
-
-  const BATCH_POST = 64;
-  for (let i = 0; i < files.length; i += BATCH_POST) {
-    const batch = files.slice(i, i + BATCH_POST);
-    await postJson(`${base}/admin/ingest/${flavor}/machine-index`, token, JSON.stringify({ files: batch }));
-    process.stdout.write(`\r${flavor}: ${Math.min(i + BATCH_POST, files.length)}/${files.length} files posted`);
-  }
-  process.stdout.write("\n");
-  console.log(`${flavor}: machine index mirrored`);
-}
-
 // --- deploy -----------------------------------------------------------
 
 export function buildWranglerConfig(config, { apiVersion = "3.0.0" } = {}) {
@@ -545,7 +504,7 @@ async function check() {
 
 const commands = { init: scaffold, check, deploy, ingest, "": usage };
 
-export const __cli = { apiBase, adminToken, loadConfig, postJson, reconcile, ingestMachineIndex, ingestV2, resolveEnvValue };
+export const __cli = { apiBase, adminToken, loadConfig, postJson, reconcile, ingestV2, resolveEnvValue };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const fn = commands[command ?? ""];

@@ -52,7 +52,7 @@ Identifier grammar extensions come from [`@pubid/pubid`](https://www.npmjs.com/p
 npx relaton-api init     # scaffold relaton-api.yaml + worker entry + migrations
 npx relaton-api check    # validate config and index URLs
 npx relaton-api deploy   # generate wrangler.jsonc, apply D1 migrations, deploy
-npx relaton-api ingest <flavor>   # mirror a flavor's machine index into the API
+npx relaton-api ingest <flavor> --v2   # ingest a flavor's dataset (--dump-sql DIR writes the SQL)
 ```
 
 ## Contract fixtures

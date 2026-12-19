@@ -275,11 +275,25 @@ export async function rankedSearch(
   const kwIdx = match
     ? batchStmts.push(
         db.prepare(
-          `SELECT s.key, s.flavor, s.docid, s.title, s.year
-           FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
-           WHERE documents_search_fts MATCH ?${filter.sql}
-           ORDER BY bm25(documents_search_fts) LIMIT ${depth}`,
-        ).bind(match, ...filter.bind),
+          // Rank inside the FTS subquery, then join only the top rows to
+          // read the output columns: joining the whole match set reads every
+          // matched documents_search row (relaton-api-js#249). A filter must
+          // apply before the lane's limit, so a filtered query keeps the
+          // plain join.
+          filter.sql
+            ? `SELECT s.key, s.flavor, s.docid, s.title, s.year
+               FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
+               WHERE documents_search_fts MATCH ?${filter.sql}
+               ORDER BY bm25(documents_search_fts) LIMIT ${depth}`
+            : `SELECT s.key, s.flavor, s.docid, s.title, s.year
+               FROM (
+                 SELECT rowid, bm25(documents_search_fts) AS score
+                 FROM documents_search_fts
+                 WHERE documents_search_fts MATCH ?
+                 ORDER BY score LIMIT ${depth}
+               ) f JOIN documents_search s ON s.rowid = f.rowid
+               ORDER BY f.score`,
+        ).bind(match, ...(filter.sql ? filter.bind : [])),
       ) - 1
     : -1;
   const triIdx = hasTrigram

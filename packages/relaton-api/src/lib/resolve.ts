@@ -19,6 +19,7 @@
 // record.
 import { exactMatch, subsetMatch } from "@pubid/pubid/dist/model/subset-match.js";
 import { normKey } from "../pubid/keys.ts";
+import { encodeCursor } from "./cursor";
 import { lanesFromParse, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import {
   componentsOf,
@@ -407,7 +408,12 @@ async function textLanes(db: D1Database, input: string, limit: number): Promise<
 
 // --- ranking ----------------------------------------------------------------
 
-function rank(hits: { row: Row; match: MatchTier }[], limit: number): ResolveCandidate[] {
+// Text-lane queries have no grammar lane to bound the candidate pool, so
+// each lane reads up to this many rows; the ranked list pages past the
+// first page up to what the lanes returned.
+const TEXT_LANE_POOL = 50;
+
+function rank(hits: { row: Row; match: MatchTier }[]): ResolveCandidate[] {
   const best = dedupeCandidates(hits.map((h) => ({ key: h.row.key, match: h.match, row: h.row })));
   const byTier = new Map<MatchTier, Row[]>(TIER_ORDER.map((t) => [t, []]));
   for (const b of best) byTier.get(b.match)!.push(b.row);
@@ -424,13 +430,13 @@ function rank(hits: { row: Row; match: MatchTier }[], limit: number): ResolveCan
       match: tier, score: stepped(TIER_BASE[tier], i, step),
     }));
   }
-  return out.slice(0, limit);
+  return out;
 }
 
 export async function resolveId(
   db: D1Database,
   input: string,
-  opts: { flavor?: string | null; limit: number },
+  opts: { flavor?: string | null; limit: number; offset?: number },
 ): Promise<ResolveResult> {
   // Run identity lookup concurrently with grammar parsing so D1 RTT overlaps
   // with any cold PARG parse (relaton-api-js#246).
@@ -452,8 +458,12 @@ export async function resolveId(
     ...engineHits,
     ...idHits.map(({ row, tier }) => ({ row, match: tier })),
   ];
-  if (!hits.length) hits.push(...await textLanes(db, input, opts.limit));
-  const candidates = rank(hits, opts.limit);
+  if (!hits.length) hits.push(...await textLanes(db, input, TEXT_LANE_POOL));
+  const ranked = rank(hits);
+  const offset = opts.offset ?? 0;
+  const candidates = ranked.slice(offset, offset + opts.limit);
+  const nextOffset = offset + opts.limit < ranked.length ? offset + opts.limit : null;
+  const next_cursor = nextOffset === null ? null : encodeCursor(String(nextOffset));
   const realizationsByKey = await multiRealizationFlavorsByKey(
     db,
     candidates.map((c) => ({ key: c.key, flavor: c.flavor })),
@@ -468,7 +478,7 @@ export async function resolveId(
     // surface there at runtime) but the grammars themselves cover every
     // flavor since #187, so a miss is a grammar miss.
     const reason: ParseReason = (!parsed.ok && parsed.reason === "engine_unavailable") ? "engine_unavailable" : "no_grammar";
-    return { input, parse_ok: false, flavor: opts.flavor ?? null, parsed: null, canonical: null, reason, candidates };
+    return { input, parse_ok: false, flavor: opts.flavor ?? null, parsed: null, canonical: null, reason, candidates, next_cursor };
   }
   return {
     input,
@@ -478,5 +488,6 @@ export async function resolveId(
     canonical: view.human,
     reason: null,
     candidates,
+    next_cursor,
   };
 }

@@ -390,6 +390,17 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     expect(body.candidates).toHaveLength(1);
   });
 
+  it("serves a repeated resolve from the short edge cache", async () => {
+    const first = await SELF.fetch("http://localhost/v3/resolve?q=ISO%209001&limit=3");
+    expect(first.status).toBe(200);
+    expect(first.headers.get("X-Relaton-Cache")).toBe("miss");
+    const body = await first.json<Resolved>();
+
+    const repeat = await SELF.fetch("http://localhost/v3/resolve?limit=3&q=ISO%209001");
+    expect(repeat.headers.get("X-Relaton-Cache")).toBe("hit");
+    expect(await repeat.json<Resolved>()).toEqual(body);
+  });
+
   it("rejects a missing q and an unknown flavor with problem+json", async () => {
     for (const qs of ["", "q=%20%20", "q=ISO%209001&flavor=nope"]) {
       const { status, type } = await resolve(qs);

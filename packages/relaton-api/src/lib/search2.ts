@@ -246,6 +246,12 @@ interface HydratedRow {
 // D1 caps a statement at 100 bound parameters.
 const HYDRATE_CHUNK = 80;
 
+// The keyword lane carries the facet dimensions of its hits.
+interface KeywordRow extends HydratedRow {
+  doctype: string | null;
+  status: string | null;
+}
+
 function filterClause(p: RankedParams, alias: string): { sql: string; bind: unknown[] } {
   const parts: string[] = [];
   const bind: unknown[] = [];
@@ -281,11 +287,11 @@ export async function rankedSearch(
           // apply before the lane's limit, so a filtered query keeps the
           // plain join.
           filter.sql
-            ? `SELECT s.key, s.flavor, s.docid, s.title, s.year
+            ? `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status
                FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
                WHERE documents_search_fts MATCH ?${filter.sql}
                ORDER BY bm25(documents_search_fts) LIMIT ${depth}`
-            : `SELECT s.key, s.flavor, s.docid, s.title, s.year
+            : `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status
                FROM (
                  SELECT rowid, bm25(documents_search_fts) AS score
                  FROM documents_search_fts
@@ -301,33 +307,48 @@ export async function rankedSearch(
         db.prepare(
           // Highlights come from the display columns only (0 docid, 1 title):
           // column 2 is the internal normalized key, never shown to a reader.
-          `SELECT s.key, s.flavor, s.docid, s.title, s.year,
-                  snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
-                  snippet(documents_search_trigram, 1, '<mark>', '</mark>', '…', 12) AS hl_title
-           FROM documents_search_trigram t JOIN documents_search s ON s.rowid = t.rowid
-           WHERE documents_search_trigram MATCH ?${filter.sql}
-           ORDER BY rank LIMIT ${depth}`,
-        ).bind(ftsPhrase(q), ...filter.bind),
+          // As with the keyword lane, an unfiltered query ranks in the FTS
+          // subquery and joins only the top rows (relaton-api-js#249); a
+          // filter must apply before the lane's limit, so it joins first.
+          filter.sql
+            ? `SELECT s.key, s.flavor, s.docid, s.title, s.year,
+                      snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
+                      snippet(documents_search_trigram, 1, '<mark>', '</mark>', '…', 12) AS hl_title
+               FROM documents_search_trigram t JOIN documents_search s ON s.rowid = t.rowid
+               WHERE documents_search_trigram MATCH ?${filter.sql}
+               ORDER BY rank LIMIT ${depth}`
+            : `SELECT s.key, s.flavor, s.docid, s.title, s.year, f.hl_docid, f.hl_title
+               FROM (
+                 SELECT rowid AS rid, rank AS rnk,
+                        snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
+                        snippet(documents_search_trigram, 1, '<mark>', '</mark>', '…', 12) AS hl_title
+                 FROM documents_search_trigram
+                 WHERE documents_search_trigram MATCH ?
+                 ORDER BY rank LIMIT ${depth}
+               ) f JOIN documents_search s ON s.rowid = f.rid
+               ORDER BY f.rnk`,
+        ).bind(ftsPhrase(q), ...(filter.sql ? filter.bind : [])),
       ) - 1
     : -1;
   const facetStart = batchStmts.length;
+  let facetIdx = -1;
   if (match) {
-    // One scan for all three facet dimensions: a per-dimension query each
-    // re-joined the whole match set (relaton-api-js#249).
-    batchStmts.push(
-      db.prepare(
-        `WITH m AS MATERIALIZED (
-           SELECT s.flavor AS flavor, s.doctype AS doctype, s.status AS status
-           FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
-           WHERE documents_search_fts MATCH ?
-         )
-         SELECT 'flavor' AS dim, flavor AS value, COUNT(*) AS count FROM m WHERE flavor IS NOT NULL GROUP BY flavor
-         UNION ALL
-         SELECT 'doctype' AS dim, doctype AS value, COUNT(*) AS count FROM m WHERE doctype IS NOT NULL GROUP BY doctype
-         UNION ALL
-         SELECT 'status' AS dim, status AS value, COUNT(*) AS count FROM m WHERE status IS NOT NULL GROUP BY status`,
-      ).bind(match),
-    );
+    // Facets count the keyword-lane hits (the unfiltered top `depth` rows),
+    // not a scan of every match (relaton-api-js#249). Without filters the
+    // keyword lane rows already are that list; a filtered query asks for
+    // the unfiltered hit list separately.
+    if (filter.sql) {
+      facetIdx = batchStmts.push(
+        db.prepare(
+          `SELECT s.flavor, s.doctype, s.status FROM (
+             SELECT rowid, bm25(documents_search_fts) AS score
+             FROM documents_search_fts
+             WHERE documents_search_fts MATCH ?
+             ORDER BY score LIMIT ${depth}
+           ) f JOIN documents_search s ON s.rowid = f.rowid`,
+        ).bind(match),
+      ) - 1;
+    }
   } else {
     for (const dim of dims) {
       const notNull = `${textOnly.where ? textOnly.where + " AND " : "WHERE "}${dim} IS NOT NULL`;
@@ -353,7 +374,7 @@ export async function rankedSearch(
   const rows = new Map<string, HydratedRow>();
   const keyword: string[] = [];
   if (kwIdx >= 0) {
-    for (const r of (batchRes[kwIdx]?.results ?? []) as HydratedRow[]) {
+    for (const r of (batchRes[kwIdx]?.results ?? []) as KeywordRow[]) {
       keyword.push(r.key);
       rows.set(r.key, r);
     }
@@ -442,7 +463,11 @@ export async function rankedSearch(
   });
 
   const facets: FacetCountsV2 = match
-    ? facetRows((batchRes[facetStart]?.results ?? []) as { dim: string; value: string; count: number }[])
+    ? keywordFacets(
+        ((filter.sql ? batchRes[facetIdx]?.results : batchRes[kwIdx]?.results) ?? []) as {
+          flavor: string | null; doctype: string | null; status: string | null;
+        }[],
+      )
     : Object.fromEntries(
         dims.map((dim, i) => [
           dim,
@@ -455,16 +480,30 @@ export async function rankedSearch(
   return { items, semantic: semantic.length > 0, nextOffset: end < fused.length ? end : null, facets };
 }
 
-// The single-scan facet answer: (dim, value, count) rows across the three
-// dimensions, cut to the top 12 per dimension like the per-dimension query.
-function facetRows(rows: { dim: string; value: string; count: number }[]): FacetCountsV2 {
-  const out: FacetCountsV2 = Object.fromEntries(["flavor", "doctype", "status"].map((d) => [d, []]));
-  for (const r of rows) out[r.dim]?.push({ value: r.value, count: r.count });
-  for (const list of Object.values(out)) {
-    list.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
-    list.length = Math.min(list.length, 12);
+// The keyword-hit facets: count the top `depth` keyword matches by the three
+// dimensions, cut to the top 12 per dimension.
+function keywordFacets(
+  rows: { flavor: string | null; doctype: string | null; status: string | null }[],
+): FacetCountsV2 {
+  const dims = ["flavor", "doctype", "status"] as const;
+  const counts = new Map<string, Map<string, number>>(dims.map((d) => [d, new Map<string, number>()]));
+  for (const row of rows) {
+    for (const dim of dims) {
+      const value = row[dim];
+      if (value == null) continue;
+      const map = counts.get(dim)!;
+      map.set(value, (map.get(value) ?? 0) + 1);
+    }
   }
-  return out;
+  return Object.fromEntries(
+    dims.map((dim) => [
+      dim,
+      [...counts.get(dim)!.entries()]
+        .map(([value, count]) => ({ value, count }))
+        .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
+        .slice(0, 12),
+    ]),
+  );
 }
 
 export async function searchDocuments(

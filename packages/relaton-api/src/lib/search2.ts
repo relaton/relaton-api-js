@@ -311,14 +311,33 @@ export async function rankedSearch(
       ) - 1
     : -1;
   const facetStart = batchStmts.length;
-  for (const dim of dims) {
-    const notNull = `${textOnly.where ? textOnly.where + " AND " : "WHERE "}${dim} IS NOT NULL`;
+  if (match) {
+    // One scan for all three facet dimensions: a per-dimension query each
+    // re-joined the whole match set (relaton-api-js#249).
     batchStmts.push(
       db.prepare(
-        `SELECT ${dim} AS value, COUNT(*) AS count FROM documents_search ${notNull}
-         GROUP BY +${dim} ORDER BY count DESC LIMIT 12`,
-      ).bind(...textOnly.bind),
+        `WITH m AS MATERIALIZED (
+           SELECT s.flavor AS flavor, s.doctype AS doctype, s.status AS status
+           FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
+           WHERE documents_search_fts MATCH ?
+         )
+         SELECT 'flavor' AS dim, flavor AS value, COUNT(*) AS count FROM m WHERE flavor IS NOT NULL GROUP BY flavor
+         UNION ALL
+         SELECT 'doctype' AS dim, doctype AS value, COUNT(*) AS count FROM m WHERE doctype IS NOT NULL GROUP BY doctype
+         UNION ALL
+         SELECT 'status' AS dim, status AS value, COUNT(*) AS count FROM m WHERE status IS NOT NULL GROUP BY status`,
+      ).bind(match),
     );
+  } else {
+    for (const dim of dims) {
+      const notNull = `${textOnly.where ? textOnly.where + " AND " : "WHERE "}${dim} IS NOT NULL`;
+      batchStmts.push(
+        db.prepare(
+          `SELECT ${dim} AS value, COUNT(*) AS count FROM documents_search ${notNull}
+           GROUP BY +${dim} ORDER BY count DESC LIMIT 12`,
+        ).bind(...textOnly.bind),
+      );
+    }
   }
 
   const [idRows, batchRes, semantic] = await Promise.all([
@@ -422,16 +441,30 @@ export async function rankedSearch(
     return hit;
   });
 
-  const facets: FacetCountsV2 = Object.fromEntries(
-    dims.map((dim, i) => [
-      dim,
-      ((batchRes[facetStart + i]?.results ?? []) as { value: string; count: number }[])
-        .map((r) => ({ value: r.value, count: r.count })),
-    ]),
-  );
+  const facets: FacetCountsV2 = match
+    ? facetRows((batchRes[facetStart]?.results ?? []) as { dim: string; value: string; count: number }[])
+    : Object.fromEntries(
+        dims.map((dim, i) => [
+          dim,
+          ((batchRes[facetStart + i]?.results ?? []) as { value: string; count: number }[])
+            .map((r) => ({ value: r.value, count: r.count })),
+        ]),
+      );
 
   const end = p.offset + p.limit;
   return { items, semantic: semantic.length > 0, nextOffset: end < fused.length ? end : null, facets };
+}
+
+// The single-scan facet answer: (dim, value, count) rows across the three
+// dimensions, cut to the top 12 per dimension like the per-dimension query.
+function facetRows(rows: { dim: string; value: string; count: number }[]): FacetCountsV2 {
+  const out: FacetCountsV2 = Object.fromEntries(["flavor", "doctype", "status"].map((d) => [d, []]));
+  for (const r of rows) out[r.dim]?.push({ value: r.value, count: r.count });
+  for (const list of Object.values(out)) {
+    list.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+    list.length = Math.min(list.length, 12);
+  }
+  return out;
 }
 
 export async function searchDocuments(

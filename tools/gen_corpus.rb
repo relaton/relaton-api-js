@@ -75,6 +75,36 @@ def undated_norm(norm, years)
   stripped.gsub(DELIMITED_YEAR, "")
 end
 
+def part_record(id)
+  return id if id.respond_to?(:part) && id.part
+
+  id.respond_to?(:base) ? id.base : nil
+end
+
+def facet_of(record, name)
+  raw = record.respond_to?(name) ? record.public_send(name) : nil
+  return raw if raw.is_a?(String)
+
+  value = raw.respond_to?(:value) ? raw.value : nil
+  value.is_a?(String) || value.is_a?(Numeric) ? value.to_s : nil
+end
+
+def strip_trailing_segment(undated, segment)
+  digit_boundary = segment.match?(/[0-9]\z/) ? '(?![0-9])' : ''
+  pattern = /-#{Regexp.escape(segment.upcase)}#{digit_boundary}(?=[^-]*\z)/
+  undated.match?(pattern) ? undated.sub(pattern, '') : nil
+end
+
+def all_parts_norm(undated, part, subpart)
+  return undated if part.nil? || part.empty?
+
+  if subpart && !subpart.empty?
+    stripped = strip_trailing_segment(undated, "#{part}-#{subpart}")
+    return stripped if stripped
+  end
+  strip_trailing_segment(undated, part) || undated
+end
+
 inputs = []
 REPOS.each do |flavor, repo|
   files = Dir[File.join(repo, "data", "*.yaml")].sort
@@ -123,14 +153,8 @@ corpus = inputs.filter_map do |s|
   canonical = id.to_s
   norm = canonical.upcase.delete(" ")
   undated = undated_norm(norm, parsed_years(id))
-  raw_part = nil
-  begin
-    raw_part = id.part || (id.base && id.base.part)
-  rescue NoMethodError
-    nil
-  end
-  part = raw_part.is_a?(String) ? raw_part : raw_part&.value.to_s
-  allparts = part && !part.empty? ? undated.sub(/-#{Regexp.escape(part)}(?=[^-]*$)/, "") : undated
+  record = part_record(id)
+  allparts = all_parts_norm(undated, facet_of(record, :part), facet_of(record, :subpart))
   { flavor: s[:flavor], input: s[:input], parseable: true,
     canonical: canonical, year: id.year&.to_s,
     keys: { norm: norm, undated: undated, allparts: allparts } }

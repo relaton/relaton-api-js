@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { laneKeysFrom, laneKeysOf } from "@pubid/pubid/dist/lane-keys.js";
 import { parseId, RESOLVE_FLAVORS } from "../src/pubid/engine";
-import { deriveLegacyKeys } from "../src/pubid/keys";
 import { workerLaneKeys } from "../src/pubid/lanes";
-import { LANE_KEY_FLAVORS, laneKeysModeOf, pubidFlavorOf } from "../src/pubid/stored_lane_keys";
+import { LANE_KEY_FLAVORS, pubidFlavorOf } from "../src/pubid/stored_lane_keys";
 import { deriveSearchRow, searchRowOf } from "../src/lib/storage2";
 
-const pubidKeys = workerLaneKeys("pubid");
+const pubidKeys = workerLaneKeys();
 
 async function parsedKeys(docid: string, pubidFlavor: string) {
   const parsed = await parseId(docid, pubidFlavor);
@@ -33,16 +32,6 @@ describe("pubidFlavorOf", () => {
 
   it("lists the same flavors as the worker engine", () => {
     expect([...LANE_KEY_FLAVORS].sort()).toEqual([...RESOLVE_FLAVORS].sort());
-  });
-});
-
-describe("laneKeysModeOf", () => {
-  it("reads legacy only from the legacy setting", () => {
-    expect(laneKeysModeOf("legacy")).toBe("legacy");
-    expect(laneKeysModeOf(" Legacy ")).toBe("legacy");
-    expect(laneKeysModeOf("pubid")).toBe("pubid");
-    expect(laneKeysModeOf(undefined)).toBe("pubid");
-    expect(laneKeysModeOf("")).toBe("pubid");
   });
 });
 
@@ -158,13 +147,6 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
   it("gives the laneKeysFrom keys for a collection with no grammar", async () => {
     const docid = "Regulation (EU) 2016/679";
     expect(await pubidKeys(docid, "eu")).toEqual(laneKeysFrom(docid, {}));
-  });
-
-  it("writes the deriveLegacyKeys keys in the legacy mode", async () => {
-    const legacy = deriveLegacyKeys("ISO 19115:2003");
-    expect(await workerLaneKeys("legacy")("ISO 19115:2003", "iso")).toEqual({
-      dated: legacy.norm, undated: legacy.undated, all_parts: legacy.allparts,
-    });
   });
 });
 

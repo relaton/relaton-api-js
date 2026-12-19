@@ -1,5 +1,5 @@
 import type { LaneKeySource } from "@pubid/pubid/dist/lane-keys.js";
-import { laneKeysWriter, type LaneKeysFor, type LaneKeysMode } from "./stored_lane_keys.ts";
+import { laneKeysWriter, type LaneKeysFor } from "./stored_lane_keys.ts";
 
 interface NodeGrammar {
   parse(input: string): LaneKeySource | null | undefined;
@@ -39,6 +39,6 @@ async function parseWithNodeGrammar(docid: string, pubidFlavor: string): Promise
  * the node grammars of `@pubid/pubid`. Never import this module in the worker:
  * the node grammars read the filesystem.
  */
-export function nodeLaneKeys(mode: LaneKeysMode): LaneKeysFor {
-  return laneKeysWriter(mode, parseWithNodeGrammar);
+export function nodeLaneKeys(): LaneKeysFor {
+  return laneKeysWriter(parseWithNodeGrammar);
 }

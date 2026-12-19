@@ -13,7 +13,7 @@ import { workerLaneKeys } from "../src/pubid/lanes";
 import { findDocument } from "../src/lib/search2";
 import { validateReferences } from "../src/lib/validate";
 
-const storedKeys = workerLaneKeys("pubid");
+const storedKeys = workerLaneKeys();
 
 async function applySchema(sql: string) {
   await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));

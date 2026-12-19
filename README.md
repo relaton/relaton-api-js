@@ -67,11 +67,6 @@ All three use one derivation:
 - A docid that does not parse, or a collection with no pubid grammar, gets
   `laneKeysFrom(docid, {})`.
 
-The `LANE_KEYS` var in `wrangler.jsonc` selects the keys: `pubid` (the
-default) or `legacy` (the keys of the rows stored before #188). The CLI reads
-`LANE_KEYS` from its environment, and the `bulk-ingest` workflow copies the
-value from `wrangler.jsonc`.
-
 To count the stored keys that a change would rewrite, without a write:
 
 - Before a merge, run the `d1-diff` workflow on the branch with
@@ -93,12 +88,11 @@ Use these inputs to lower the read load:
   the page whose last key reaches `end_key`. For example, `cursor=NIST HB`
   and `end_key=NIST HC` read only the `NIST HB` keys.
 
-To roll back the keys, do one of these:
-
-1. Set `LANE_KEYS` to `legacy`, deploy, and run `backfill-search`.
-2. Restore the database that the job summary names to the bookmark:
-   `wrangler d1 time-travel restore <database> --bookmark=<bookmark>`.
-   This restores every table, so it also removes each ingest after the bookmark.
+To roll back the keys, restore the database that the job summary names to
+the bookmark: `wrangler d1 time-travel restore <database> --bookmark=<bookmark>`.
+This restores every table, so it also removes each ingest after the bookmark.
+A restore to a point before the re-key brings back rows with the legacy keys.
+These rows do not match a lookup until you run `backfill-search` on that database.
 
 ## Development
 

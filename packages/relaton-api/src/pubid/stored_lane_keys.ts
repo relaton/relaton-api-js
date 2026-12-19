@@ -1,5 +1,5 @@
 import { laneKeysFrom, laneKeysOf, type LaneKeys, type LaneKeySource } from "@pubid/pubid/dist/lane-keys.js";
-import { deriveLegacyKeys, type DerivedKeys } from "./keys.ts";
+import type { DerivedKeys } from "./keys.ts";
 
 /**
  * The pubid flavors whose grammar the worker engine loads (`RESOLVE_FLAVORS`
@@ -23,14 +23,6 @@ const PUBID_FLAVOR_ALIASES: Readonly<Record<string, string>> = {
 export function pubidFlavorOf(relatonFlavor: string): string | null {
   const flavor = PUBID_FLAVOR_ALIASES[relatonFlavor] ?? relatonFlavor;
   return LANE_KEY_FLAVORS.includes(flavor) ? flavor : null;
-}
-
-/** `pubid` writes `laneKeysOf` keys; `legacy` writes the keys of the rows stored before #188. */
-export type LaneKeysMode = "pubid" | "legacy";
-
-/** The mode of the `LANE_KEYS` setting: `legacy`, else `pubid`. */
-export function laneKeysModeOf(setting: string | null | undefined): LaneKeysMode {
-  return setting?.trim().toLowerCase() === "legacy" ? "legacy" : "pubid";
 }
 
 /** Parses a docid with one pubid flavor; null when the grammar does not read it. */
@@ -60,12 +52,11 @@ async function parseOrNull(parse: IdentifierParser, docid: string, pubidFlavor: 
 
 /**
  * The lane-key derivation of the write paths (ingest, `/admin/build-search`,
- * the CLI bulk dump). In the `pubid` mode a docid that the collection's
+ * the CLI bulk dump). A docid that the collection's
  * grammar reads gets `laneKeysOf(id)`; any other docid gets
  * `laneKeysFrom(docid, {})`, so the keys are never blank.
  */
-export function laneKeysWriter(mode: LaneKeysMode, parse: IdentifierParser): LaneKeysFor {
-  if (mode === "legacy") return async (docid) => laneKeysOfDerived(deriveLegacyKeys(docid));
+export function laneKeysWriter(parse: IdentifierParser): LaneKeysFor {
   return async (docid, relatonFlavor) => {
     const parsed = await parseOrNull(parse, docid, pubidFlavorOf(relatonFlavor));
     return parsedLaneKeys(parsed) ?? laneKeysFrom(docid, {});

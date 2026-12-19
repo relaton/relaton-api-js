@@ -2,9 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { laneKeysFrom } from "@pubid/pubid/dist/lane-keys.js";
 import { nodeLaneKeys } from "../packages/relaton-api/src/pubid/node_lane_keys.ts";
-import { deriveLegacyKeys } from "../packages/relaton-api/src/pubid/keys.ts";
 
-const pubidKeys = nodeLaneKeys("pubid");
+const pubidKeys = nodeLaneKeys();
 
 const PINS = [
   ["iso", "ISO 19115:2003", { dated: "ISO19115:2003", undated: "ISO19115", all_parts: "ISO19115" }],
@@ -88,11 +87,4 @@ for (const [collection, docid, pins] of PINS) {
 test("the node path gives the laneKeysFrom keys of a docid that does not parse", async () => {
   assert.deepEqual(await pubidKeys("not an identifier 2015", "iso"), laneKeysFrom("not an identifier 2015", {}));
   assert.deepEqual(await pubidKeys("Regulation (EU) 2016/679", "eu"), laneKeysFrom("Regulation (EU) 2016/679", {}));
-});
-
-test("the node path writes the deriveLegacyKeys keys in the legacy mode", async () => {
-  const legacy = deriveLegacyKeys("ISO 19115:2003");
-  assert.deepEqual(await nodeLaneKeys("legacy")("ISO 19115:2003", "iso"), {
-    dated: legacy.norm, undated: legacy.undated, all_parts: legacy.allparts,
-  });
 });

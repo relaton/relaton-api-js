@@ -87,6 +87,29 @@ export function createApp(configInput: unknown = {}) {
     allowHeaders: ["Content-Type"],
   }));
 
+  // D1 read replication is enabled on both databases
+  // (read_replication.mode = auto), but Cloudflare routes reads to a
+  // replica only through the Sessions API: a plain env.DB query still runs
+  // on the single-threaded primary, and a burst of searches exhausts its
+  // 10-second resource budget ("Dataset busy" 503, relaton#851). Each
+  // GET/HEAD request opens a fresh unconstrained session, so the read can
+  // be served from the replica nearest the client. The admin/ingest POST
+  // routes keep the plain binding and stay on the primary.
+  app.use("*", async (c, next) => {
+    const db = (c.env as { DB?: D1Database } | undefined)?.DB;
+    if (
+      db && typeof db.withSession === "function" &&
+      (c.req.method === "GET" || c.req.method === "HEAD")
+    ) {
+      // A derived env per request — c.env is the shared bindings object, and
+      // the prototype chain still resolves every other binding.
+      c.env = Object.create(c.env, {
+        DB: { value: db.withSession("first-unconstrained"), enumerable: true },
+      }) as typeof c.env;
+    }
+    await next();
+  });
+
   // Per-request observation (TODO.api/10): one Analytics Engine datapoint
   // per served response, written outside the response path.
   app.use("*", async (c, next) => {

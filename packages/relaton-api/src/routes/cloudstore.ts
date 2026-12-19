@@ -1,6 +1,6 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import type { AppEnv } from "../env";
-import { renderCollections, renderEntry, wantsHtml, findEntryRow } from "./cloudstore_ui";
+import { renderCollections, renderEntry, recordContentType, wantsHtml, findEntryRow } from "./cloudstore_ui";
 import { renderNotFound } from "./ui/chrome";
 import { renderSearchPage } from "./search";
 import * as v2 from "../lib/search2";
@@ -63,12 +63,6 @@ const entryRoute = createRoute({
     404: { description: "No such entry (definitive)", content: { "text/plain": { schema: z.string() } } },
   },
 });
-
-function contentTypeFor(key: string): string {
-  if (key.endsWith(".json")) return "application/json";
-  if (key.endsWith(".xml")) return "text/xml";
-  return "application/yaml";
-}
 
 export const cloudStoreRoutes = new OpenAPIHono<AppEnv>();
 
@@ -252,7 +246,7 @@ cloudStoreRoutes.openapi(entryRoute, async (c) => {
 
   const body = await obj.text();
   return c.text(body, 200, {
-    "content-type": contentTypeFor(row.r2_key),
+    "content-type": recordContentType(row.r2_key, body),
     etag: `"${collection}/${key}"`,
     "cache-control": "public, max-age=300, stale-while-revalidate=86400",
   });

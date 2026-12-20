@@ -7,6 +7,7 @@ import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
+import storeJournalSnapshotSql from "../migrations/0021_store_journal_snapshot.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { canonicalJson, digestOf, entityTagOf } from "../src/lib/store_protocol";
 
@@ -73,7 +74,7 @@ async function objectPut(key: string, body: unknown, headers: Record<string, str
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql, storeJournalSnapshotSql]) {
     const statements = splitSqlStatements(sql);
     await env.DB.batch(statements.map((s) => env.DB.prepare(s)));
   }
@@ -216,6 +217,26 @@ describe("GET /v3/store/journal", () => {
     const deletes = lines.filter((l: { op: string }) => l.op === "delete");
     expect(deletes).toHaveLength(1);
     expect(deletes[0]).toMatchObject({ key: "ISO 77777:1999", digest: null, op: "delete" });
+  });
+
+  it("backfills a NULL digest through /admin/build-store-digests without journaling", async () => {
+    const legacy = DOC("ISO 70001:2001", "2001", "Legacy");
+    await env.DB.prepare(
+      "INSERT INTO documents_v2 (key, flavor, file, data, digest, indexed_at) VALUES (?1, 'iso', ?2, ?3, NULL, ?4)",
+    ).bind("ISO 70001:2001", "data/legacy.yaml", JSON.stringify(legacy), "2021-01-01T00:00:00Z").run();
+    const before = await lastSeq();
+
+    const res = await SELF.fetch("http://localhost/admin/build-store-digests?limit=1000", auth({ method: "POST" }));
+    expect(res.status).toBe(200);
+    const body = await res.json<{ scanned: number; updated: number; next_cursor: string | null }>();
+    expect(body.updated).toBe(1);
+    expect(body.next_cursor).toBeNull();
+
+    const row = await env.DB.prepare("SELECT digest FROM documents_v2 WHERE key = ?1")
+      .bind("ISO 70001:2001").first<{ digest: string | null }>();
+    expect(row?.digest).toBe(await digestOf(legacy));
+    // Migration 0021: a NULL -> digest write is the initial snapshot, not a change.
+    expect(await lastSeq()).toBe(before);
   });
 });
 

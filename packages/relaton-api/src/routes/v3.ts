@@ -43,14 +43,18 @@ function problem(c: any, status: number, title: string, detail?: string) {
   });
 }
 
-function negotiate(accept: string | undefined, format: string | undefined): string {
+// The representation the request asks for, or null when an Accept header
+// names only types this route cannot serve (406).
+function negotiate(accept: string | undefined, format: string | undefined): string | null {
   if (format === "xml" || format === "yaml" || format === "json") {
     return { xml: XML_TYPE, yaml: YAML_TYPE, json: JSON_TYPE }[format];
   }
-  const offered = (accept ?? "").split(",").map((t) => t.split(";")[0]!.trim().toLowerCase());
+  const offered = (accept ?? "").split(",").map((t) => t.split(";")[0]!.trim().toLowerCase()).filter(Boolean);
+  if (!offered.length) return JSON_TYPE;
   if (offered.includes(XML_TYPE)) return XML_TYPE;
   if (offered.includes(YAML_TYPE)) return YAML_TYPE;
-  return JSON_TYPE;
+  if (offered.includes(JSON_TYPE) || offered.includes("application/*") || offered.includes("*/*")) return JSON_TYPE;
+  return null;
 }
 
 function blobKeyOf(flavor: string, file: string): string {
@@ -93,7 +97,7 @@ const keyRoute = createRoute({
     200: { description: "The document in the negotiated representation", content: { "*/*": { schema: z.any() } } },
     304: { description: "Not modified (ETag match)" },
     404: { description: "Unknown key or unknown flavor realization", content: { "application/problem+json": { schema: z.any() } } },
-    406: { description: "XML requested but no bibdata XML is stored", content: { "application/problem+json": { schema: z.any() } } },
+    406: { description: "XML requested but no bibdata XML is stored, or an Accept header names only unsupported types", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
 
@@ -423,7 +427,7 @@ v3Routes.openapi(keyRoute, async (c) => {
     }
   }
   const realizations = await listRealizations(c.env.DB, doc.key, primaryFlavor ?? doc.flavor, prefetchedExact);
-  const realizationHeaders: Record<string, string> = { "X-Relaton-Flavor": doc.flavor };
+  const realizationHeaders: Record<string, string> = { "X-Relaton-Flavor": doc.flavor, Vary: "Accept" };
   if (realizations.length > 1) {
     realizationHeaders["X-Relaton-Realizations"] = realizations.map((r) => r.flavor).join(",");
     const alts = realizations
@@ -433,6 +437,9 @@ v3Routes.openapi(keyRoute, async (c) => {
   }
 
   const type = negotiate(c.req.header("Accept"), format);
+  if (!type) {
+    return problem(c, 406, "Not Acceptable", `cannot serve Accept: ${c.req.header("Accept")}`);
+  }
 
   const edge = (caches as unknown as { default: Cache }).default;
   const cacheKeyOf = (doc_: StorageV2Doc, type_: string): Request => {
@@ -594,7 +601,15 @@ v3Routes.openapi(flavorsRoute, async (c) => {
   const { results } = await c.env.DB.prepare(
     "SELECT flavor, repo, last_modified, indexed_at, doc_count FROM flavors_v2 ORDER BY flavor",
   ).all();
-  const res = c.json({ flavors: results ?? [] }, 200, { "Cache-Control": FLAVORS_CACHE, "X-Relaton-Cache": "miss" });
+  const { results: shas } = await c.env.DB.prepare(
+    "SELECT key, value FROM meta WHERE key LIKE 'index_sha256:%'",
+  ).all<{ key: string; value: string }>();
+  const shaOf = new Map((shas ?? []).map((row) => [row.key.slice("index_sha256:".length), row.value]));
+  const flavors = (results ?? []).map((row) => ({
+    ...(row as Record<string, unknown>),
+    index_sha256: shaOf.get((row as { flavor: string }).flavor) ?? null,
+  }));
+  const res = c.json({ flavors }, 200, { "Cache-Control": FLAVORS_CACHE, "X-Relaton-Cache": "miss" });
   try {
     c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
   } catch { /* no execution context — skip caching */ }

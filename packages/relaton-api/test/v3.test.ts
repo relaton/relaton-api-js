@@ -97,6 +97,19 @@ describe("GET /v3/documents/{key}", () => {
     expect(body.title).toBe("Not Acceptable");
   });
 
+  it("varies on Accept and answers 406 for an Accept header it cannot serve", async () => {
+    const ok = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1:2014");
+    expect(ok.headers.get("Vary")).toBe("Accept");
+    await ok.text();
+
+    const res = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1:2014", {
+      headers: { Accept: "image/png" },
+    });
+    expect(res.status).toBe(406);
+    const body = await res.json<Record<string, unknown>>();
+    expect(body.title).toBe("Not Acceptable");
+  });
+
   it("sets a strong ETag with immutable caching and answers 304", async () => {
     const first = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1:2014");
     const etag = first.headers.get("ETag")!;
@@ -306,7 +319,7 @@ describe("GET /v3/flavors and /v3/version", () => {
   it("reports coverage and versions", async () => {
     const flavors = await SELF.fetch("http://localhost/v3/flavors");
     const flavorBody = await flavors.json<{ flavors: { flavor: string; doc_count: number }[] }>();
-    expect(flavorBody.flavors).toEqual([{ flavor: "iso", repo: "relaton/relaton-data-iso", last_modified: null, indexed_at: expect.any(String), doc_count: 3 }]);
+    expect(flavorBody.flavors).toEqual([{ flavor: "iso", repo: "relaton/relaton-data-iso", last_modified: null, indexed_at: expect.any(String), doc_count: 3, index_sha256: null }]);
 
     const version = await SELF.fetch("http://localhost/v3/version");
     const versionBody = await version.json<{ release: string; relaton: string }>();
@@ -323,6 +336,15 @@ describe("GET /v3/flavors and /v3/version", () => {
     const repeat = await SELF.fetch(url);
     expect(repeat.headers.get("X-Relaton-Cache")).toBe("hit");
     expect(await repeat.json()).toEqual(body);
+  });
+
+  it("reports the index_sha256 generation marker per flavor", async () => {
+    await env.DB.prepare(
+      "INSERT INTO meta (key, value) VALUES ('index_sha256:iso', 'sha-iso') ON CONFLICT(key) DO UPDATE SET value='sha-iso'",
+    ).run();
+    const res = await SELF.fetch("http://localhost/v3/flavors?marker=1");
+    const body = await res.json<{ flavors: { flavor: string; index_sha256: string | null }[] }>();
+    expect(body.flavors[0]).toMatchObject({ flavor: "iso", index_sha256: "sha-iso" });
   });
 });
 

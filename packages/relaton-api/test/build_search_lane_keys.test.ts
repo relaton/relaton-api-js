@@ -5,6 +5,7 @@ import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 
 const TOKEN = (env as unknown as { ADMIN_TOKEN?: string }).ADMIN_TOKEN;
@@ -67,6 +68,7 @@ beforeAll(async () => {
   await applySchema(searchV2Sql);
   await applySchema(dropV1Sql);
   await applySchema(realizationsSql);
+  await applySchema(storeProtocolSql);
   await ingest("iso", [record("ISO 19115:2003", "ISO 19115:2003")]);
   await ingest("3gpp", [record("3GPP TR 21.905:REL-10/10.0.0", "3GPP TR 21.905:REL-10/10.0.0")]);
   await ingest("ietf", [record("RFC 2045", "RFC 2045")]);

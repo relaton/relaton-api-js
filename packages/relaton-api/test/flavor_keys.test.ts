@@ -5,6 +5,7 @@ import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 
 const DOC = (key: string) => ({
@@ -47,7 +48,7 @@ async function docCounts(): Promise<Record<string, number>> {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, realizationsSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, realizationsSql, storeProtocolSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
   }
   await ingest("iso", ["ISO 1:2002", "ISO 2:1998", "ISO/IEC 27001:2022"]);

@@ -6,6 +6,7 @@ import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { insertLaneRow } from "./lane-rows";
 import { laneKeysOf } from "@pubid/pubid/dist/lane-keys.js";
@@ -56,7 +57,7 @@ async function ingest(flavor: string, rows: IngestRow[]) {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql]) {
     const statements = splitSqlStatements(sql);
     await env.DB.batch(statements.map((s) => env.DB.prepare(s)));
   }

@@ -5,6 +5,7 @@ import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { getDocument, getDocumentByDocid, getDocumentByLookupKey, searchDocumentPages } from "../src/lib/storage2";
 
@@ -52,6 +53,7 @@ beforeAll(async () => {
   await applySchema(searchV2Sql);
   await applySchema(dropV1Sql);
   await applySchema(realizationsSql);
+  await applySchema(storeProtocolSql);
 });
 
 async function postChunk(rows: unknown[], extra: Record<string, unknown> = {}) {

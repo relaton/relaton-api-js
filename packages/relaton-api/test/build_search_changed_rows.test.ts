@@ -6,6 +6,7 @@ import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { SEARCH_HEALTH_SQL, searchHealth, searchHealthProblems } from "../src/lib/search_index_rebuild";
 
@@ -106,7 +107,7 @@ async function searchProblems(): Promise<string[]> {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql]) await applySchema(sql);
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql]) await applySchema(sql);
   await ingest("iso", [
     record("ISO 19115:2003", [{ type: "published", on: "2003-05-01" }]),
     record("ISO 9001:2015", [{ type: "published", on: "2015-09-15" }, { type: "updated", on: "2016-01-01" }]),

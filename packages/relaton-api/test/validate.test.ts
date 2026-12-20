@@ -7,6 +7,7 @@ import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import relTargetSql from "../migrations/0014_relations_target_index.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { insertLaneRow } from "./lane-rows";
 import { MAX_REFERENCES, referenceId, splitReferences } from "../src/lib/validate";
@@ -64,7 +65,7 @@ async function seed(): Promise<Response> {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, relTargetSql, realizationsSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, relTargetSql, realizationsSql, storeProtocolSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
   }
   const res = await seed();

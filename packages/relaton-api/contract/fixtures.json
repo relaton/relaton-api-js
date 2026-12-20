@@ -1,6 +1,6 @@
 {
  "name": "relaton-api contract fixtures",
- "version": "2.3.0",
+ "version": "2.4.0",
  "description": "Executable contract (TODO.api/12), v3-only since the /api/v1 cutover: every fixture is a GET against a base URL, unless it names a `method` (a `body` is sent as JSON). Assertions are the stable contract surface only \u2014 status, headers, and pinned identifiers \u2014 never titles or dates, which drift with the datasets.",
  "baseUrlEnv": "RELATON_API_BASE_URL",
  "fixtures": [
@@ -454,6 +454,14 @@
     "bodyContains": [
      "RFC 8446"
     ]
+   }
+  },
+  {
+   "name": "contributions: an unknown contribution is problem+json",
+   "path": "/v3/contributions/NOPE",
+   "expect": {
+    "status": 404,
+    "contentType": "application/problem+json"
    }
   }
  ]

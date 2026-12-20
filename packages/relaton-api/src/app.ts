@@ -5,6 +5,7 @@ import type { AppEnv } from "./env";
 import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "./lib/import_status";
 import { adminRoutes } from "./routes/admin";
 import { storeRoutes } from "./routes/store";
+import { contributionRoutes } from "./routes/contributions";
 import { v3Routes } from "./routes/v3";
 import { schemaRoutes } from "./routes/schema";
 import { cloudStoreRoutes } from "./routes/cloudstore";
@@ -30,6 +31,7 @@ IHO, OGC, …) with identifier parsing that matches the pubid gem.
 - GET /v3/documents/keys?flavor=…&cursor=…&limit=… — every document key of a flavor, key-ordered, up to 50000 a page → {keys, next_cursor, total}
 - GET /v3/search?q=…&flavor=…&doctype=…&status=…&year=…&cursor=…&limit=… — relevance-ranked hybrid search (identifier pin, then keyword + trigram + semantic lanes fused; per-lane ranks in "lanes"; rank contract version in "rank_contract")
 - POST /v3/validate {"references": ["ISO 9001:2008", …]} or {"text": "one reference per line"} (+ "style" for a citation) — citation validation: per reference, parsed? resolved? current edition? superseded? correctly cited? (max 50; an undated reference is a warning that lists its editions, never resolved to one; ?format=markdown for a report table)
+- POST /v3/contributions {"flavor": "iso", "key": "ISO 9001:2015", "kind": "correction", "payload": {"changes": {"abstract": "…"}}} — propose a metadata correction or relation addition (a GitHub access token as the bearer credential); moderated, approved contributions open a pull request against the data repo (GET /v3/contributions/{id})
 - GET /v3/resolve?q=…&flavor=…&limit=…&cursor=… — any identifier string → pubid parse + ranked candidate record keys, one per record at its best tier (exact > lookup/slug/docid > dated > undated > subset > supplement > substring > fuzzy), cursor paging via next_cursor; candidates, never authority
 - GET /verify?code=10.17487/RFC8446 — live DOI (CrossRef) / ISBN (OpenLibrary) resolution
 - GET /collections — browsable collections; /collections/{flavor}/entries/{key} — record pages
@@ -137,6 +139,8 @@ export function createApp(configInput: unknown = {}) {
   app.use("/create/preview", rateLimitGuard);
   // Batch POST: one request fans out to up to 50 reference checks.
   app.use("/v3/validate", rateLimitGuard);
+  // Contribution submissions are authenticated but still public-write.
+  app.use("/v3/contributions", rateLimitGuard);
 
   app.get("/", async (c) =>
     c.html(await renderHome(c.env.DB, c.env.API_VERSION ?? "dev", config.name), 200, {
@@ -185,6 +189,7 @@ export function createApp(configInput: unknown = {}) {
 
   app.route("/", v3Routes);
   app.route("/", storeRoutes);
+  app.route("/", contributionRoutes);
   app.route("/", schemaRoutes);
   app.route("/", cloudStoreRoutes);
   app.route("/", adminRoutes);
@@ -223,6 +228,7 @@ function routeLabel(path: string): string {
   return path
     .replace(/\/v3\/documents\/.+/, "/v3/documents/:key")
     .replace(/\/v3\/store\/objects\/.+/, "/v3/store/objects/:key")
+    .replace(/\/v3\/contributions\/.+/, "/v3/contributions/:id")
     .replace(/\/collections\/[^/]+\/entries\/.+/, "/collections/:flavor/entries/:key")
     .replace(/^\/([a-z0-9-]+)\/documents\/.+/, "/:flavor/documents/:key");
 }

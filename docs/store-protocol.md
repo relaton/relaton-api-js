@@ -43,7 +43,9 @@ every write path lands in it with no extra statement builder:
 
 - an inserted document with a digest journals a `put`;
 - an update whose digest changes journals a `put` (re-ingesting a document
-  whose canonical digest is unchanged journals nothing);
+  whose canonical digest is unchanged journals nothing); a `NULL` digest
+  taking its first value — the backfill — journals nothing (migration 0021:
+  the initial epoch snapshot is read from the key listing, not the journal);
 - a deleted document journals a `delete` tombstone (`digest` null);
 - a generation bump journals a `generation` record (`key` and `digest` null).
 
@@ -55,10 +57,11 @@ generation it does not hold adopts the corrected generation wholesale
 (re-lists the keys and reconciles) instead of merging records across epochs.
 
 The journal starts with a generation marker at `seq` 1 (migration 0020). The
-digest backfill (`scripts/store_digests.ts <database-name>`) writes
-`documents_v2.digest` for rows that predate the column; the update fires the
-triggers, so the journal gains one put per existing key — the initial epoch
-snapshot.
+digest backfill (`scripts/store_digests.ts [base-url] [live|shadow]`,
+`ADMIN_TOKEN`) walks `documents_v2` in key order through
+`POST /admin/build-store-digests`, which computes each document's canonical
+digest and writes it in batched D1 updates (`?target=shadow` runs against
+the blue-green shadow binding).
 
 ## Sync walk
 
@@ -79,7 +82,8 @@ snapshot.
   conditional-header parsing.
 - `packages/relaton-api/src/routes/store.ts` — the routes.
 - `packages/relaton-api/migrations/0020_store_protocol.sql` — `documents_v2.digest`,
-  `store_journal`, the triggers, the initial generation marker.
+  `store_journal`, the triggers, the initial generation marker; `0021_store_journal_snapshot.sql`
+  makes the NULL → digest backfill journal nothing.
 - `packages/relaton-api/src/lib/ingest_sql.ts` — computes the digest at ingest.
-- `scripts/store_digests.ts` — backfills digests on an existing database
-  (run against both blue-green databases).
+- `POST /admin/build-store-digests` + `scripts/store_digests.ts` — backfills
+  digests on an existing database (`live` and `shadow`).

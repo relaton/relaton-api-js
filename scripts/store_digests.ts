@@ -1,77 +1,59 @@
 #!/usr/bin/env node
 // Backfill documents_v2.digest for the store protocol (relaton-api-js#160).
 //
-// Walks the database in key order, computes each document's canonical digest
-// (lib/store_protocol), and writes it where it differs (a NULL digest, or one
-// computed before a canonicalization change). The updates fire the
-// store_journal triggers, so the journal gains one put per existing key —
-// the initial epoch snapshot. Run against both blue-green databases.
-import { makeFetchApi, queryDb, resolveAccount, type CfEnv } from "../packages/relaton-api/src/lib/flip.ts";
-import { canonicalJson, digestOfCanonical } from "../packages/relaton-api/src/lib/store_protocol.ts";
+// Walks the database in key order through the admin route
+// (POST /admin/build-store-digests): the worker computes each document's
+// canonical digest and writes it in batched D1 updates. The updates journal
+// nothing (migration 0021) — the backfill is the initial epoch snapshot,
+// which a client reads from the key listing on its first adopt.
+//
+// Usage: ADMIN_TOKEN=... node --experimental-strip-types scripts/store_digests.ts [base-url] [live|shadow]
 
-const databaseName = process.argv[2];
-if (!databaseName) {
-  console.error("usage: store_digests.ts <database-name>");
+const base = (process.argv[2] ?? process.env.RELATON_API_BASE_URL ?? "https://api.relaton.org").replace(/\/+$/, "");
+const target = process.argv[3];
+if (target && !["live", "shadow"].includes(target)) {
+  console.error("usage: store_digests.ts [base-url] [live|shadow]");
   process.exit(2);
 }
 
-const env: CfEnv = process.env;
-const fetchApi = makeFetchApi(env);
-const { accountId } = resolveAccount(env);
-const databases = (await fetchApi(`/accounts/${accountId}/d1/database?per_page=100`)) as Array<{
-  uuid: string;
-  name: string;
-}>;
-const database = databases.find((db) => db.name === databaseName);
-if (!database) {
-  console.error(`no D1 database named ${databaseName}`);
+const adminToken = process.env.ADMIN_TOKEN;
+if (!adminToken) {
+  console.error("ADMIN_TOKEN is required");
   process.exit(2);
 }
 
-const STEP = Number(process.env.STORE_DIGEST_STEP ?? 200);
-const BATCH = Number(process.env.STORE_DIGEST_BATCH ?? 40);
-
-async function applyBatch(updates: { key: string; digest: string }[]): Promise<void> {
-  for (let i = 0; i < updates.length; i += BATCH) {
-    const group = updates.slice(i, i + BATCH);
-    const values = group.map((_, j) => `(?${j * 2 + 1}, ?${j * 2 + 2})`).join(", ");
-    await queryDb(
-      fetchApi,
-      accountId,
-      database!.uuid,
-      `WITH incoming(key, digest) AS (VALUES ${values})
-       UPDATE documents_v2
-          SET digest = (SELECT digest FROM incoming WHERE incoming.key = documents_v2.key)
-        WHERE key IN (SELECT key FROM incoming)`,
-      group.flatMap((u) => [u.key, u.digest]),
-    );
-  }
-}
+// The route caps a page at 1000 rows.
+const STEP = process.env.STORE_DIGEST_STEP ?? "500";
 
 let cursor = "";
 let scanned = 0;
 let updated = 0;
+let pages = 0;
 for (;;) {
-  const rows = await queryDb(
-    fetchApi,
-    accountId,
-    database.uuid,
-    "SELECT key, digest, data FROM documents_v2 WHERE key > ?1 ORDER BY key LIMIT ?2",
-    [cursor, String(STEP)],
-  );
-  if (!rows.length) break;
-  const updates: { key: string; digest: string }[] = [];
-  for (const row of rows) {
-    const key = String(row.key);
-    const digest = await digestOfCanonical(canonicalJson(JSON.parse(String(row.data))));
-    if (row.digest !== digest) updates.push({ key, digest });
-    cursor = key;
-    scanned += 1;
+  const url = new URL("/admin/build-store-digests", base);
+  url.searchParams.set("limit", STEP);
+  if (cursor) url.searchParams.set("cursor", cursor);
+  if (target === "shadow") url.searchParams.set("target", "shadow");
+  let res: Response | undefined;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      res = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${adminToken}` } });
+      if (res.ok || res.status < 500 || attempt >= 3) break;
+    } catch (e) {
+      if (attempt >= 3) throw e;
+    }
+    await new Promise((r) => setTimeout(r, 2000 * attempt));
   }
-  if (updates.length) {
-    await applyBatch(updates);
-    updated += updates.length;
+  if (!res?.ok) {
+    console.error(`build-store-digests failed: ${res?.status} ${(await res?.text())?.slice(0, 300)}`);
+    process.exit(1);
   }
-  console.log(`${databaseName}: scanned ${scanned}, updated ${updated}`);
+  const body = (await res.json()) as { scanned: number; updated: number; next_cursor: string | null };
+  scanned += body.scanned;
+  updated += body.updated;
+  pages += 1;
+  if (pages % 10 === 1) console.log(`${base}${target ? ` (${target})` : ""}: scanned ${scanned}, updated ${updated}`);
+  if (!body.next_cursor) break;
+  cursor = body.next_cursor;
 }
-console.log(`${databaseName}: done — scanned ${scanned}, updated ${updated}`);
+console.log(`${base}${target ? ` (${target})` : ""}: done — scanned ${scanned}, updated ${updated}`);

@@ -12,6 +12,7 @@ import {
 import { emptyTally, tallyRow, type StoredLaneKeys } from "../lib/lane_key_changes";
 import { workerLaneKeys } from "../pubid/lanes";
 import { tokenMatches } from "../lib/admin_auth";
+import { digestOf } from "../lib/store_protocol";
 import {
   projectClassifications,
   projectContributors,
@@ -371,6 +372,60 @@ adminRoutes.post("/admin/reconcile-v2/:flavor", async (c) => {
   }
 
   return c.json({ flavor, before, deleted: doomed?.n ?? 0 });
+});
+
+// Store-protocol digest backfill (relaton-api-js#160): walks documents_v2 in
+// key order, computes each document's canonical digest and writes it where
+// it is missing or differs. Paged — the script loops with the returned
+// cursor. Migration 0021 makes a NULL → digest write journal nothing: the
+// backfill is the initial epoch snapshot, read from the key listing, not a
+// stream of journal puts.
+adminRoutes.post("/admin/build-store-digests", async (c) => {
+  if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
+    return c.text("Forbidden.", 403);
+  }
+  const target = c.req.query("target") === "shadow" ? c.env.SHADOW : c.env.DB;
+  if (!target) return c.text("no shadow binding.", 400);
+  const limit = Math.min(1000, Math.max(1, Number(c.req.query("limit") ?? "200") || 200));
+  const cursor = c.req.query("cursor") ?? "";
+  const { results } = await target.prepare(
+    "SELECT key, digest, data FROM documents_v2 WHERE key > ?1 ORDER BY key LIMIT ?2",
+  ).bind(cursor, limit).all<{ key: string; digest: string | null; data: string }>();
+  const rows = results ?? [];
+
+  const computed = await Promise.all(rows.map(async (row) => {
+    try {
+      return [row.key, await digestOf(JSON.parse(row.data))] as const;
+    } catch {
+      return [row.key, null] as const;
+    }
+  }));
+  const updates = computed.filter(([, digest], i) => digest !== null && digest !== rows[i]!.digest) as [string, string][];
+
+  // Multi-row conditional UPDATEs: 45 pairs × 2 binds = 90 binds per statement.
+  const stmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < updates.length; i += 45) {
+    const group = updates.slice(i, i + 45);
+    const values = group.map((_, j) => `(?${j * 2 + 1}, ?${j * 2 + 2})`).join(", ");
+    stmts.push(
+      target.prepare(
+        `WITH incoming(key, digest) AS (VALUES ${values})
+         UPDATE documents_v2
+            SET digest = (SELECT digest FROM incoming WHERE incoming.key = documents_v2.key)
+          WHERE key IN (SELECT key FROM incoming)`,
+      ).bind(...group.flat()),
+    );
+  }
+  for (let i = 0; i < stmts.length; i += 90) {
+    await target.batch(stmts.slice(i, i + 90));
+  }
+
+  const lastKey = rows.length ? rows[rows.length - 1]!.key : null;
+  return c.json({
+    scanned: rows.length,
+    updated: updates.length,
+    next_cursor: rows.length === limit ? lastKey : null,
+  });
 });
 
 // Store protocol generation bump (relaton-api-js#160): a quality, fidelity

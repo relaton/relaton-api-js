@@ -33,8 +33,9 @@ describe("buildIngestStatements", () => {
   it("splits groups by the bind cap for small rows", async () => {
     const stmts = await build(Array.from({ length: 200 }, (_, i) => row(`ISO ${i}`)));
     const docUpserts = stmts.filter((s) => s.sql.includes("INSERT INTO documents_v2"));
-    // 5 columns x 90 binds = 18 rows per statement: 200 rows -> 12
-    expect(docUpserts.length).toBe(12);
+    // 6 columns (key, flavor, file, data, digest, indexed_at) x 90 binds = 15
+    // rows per statement: 200 rows -> 14
+    expect(docUpserts.length).toBe(14);
     for (const s of stmts) expect(rendered(s)).toBeLessThan(STMT_BYTE_CAP + 5000);
   });
 
@@ -47,7 +48,7 @@ describe("buildIngestStatements", () => {
     expect(docUpserts.length).toBeGreaterThan(18);
     for (const s of docUpserts) expect(rendered(s)).toBeLessThan(120_000);
     // every row present exactly once
-    const inserted = docUpserts.flatMap((s) => s.binds.filter((_, i) => i % 5 === 0));
+    const inserted = docUpserts.flatMap((s) => s.binds.filter((_, i) => i % 6 === 0));
     expect(inserted).toHaveLength(200);
   });
 

@@ -4,6 +4,7 @@ import { parseConfig, type RelatonApiConfig } from "./config";
 import type { AppEnv } from "./env";
 import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "./lib/import_status";
 import { adminRoutes } from "./routes/admin";
+import { storeRoutes } from "./routes/store";
 import { v3Routes } from "./routes/v3";
 import { schemaRoutes } from "./routes/schema";
 import { cloudStoreRoutes } from "./routes/cloudstore";
@@ -183,6 +184,7 @@ export function createApp(configInput: unknown = {}) {
 
 
   app.route("/", v3Routes);
+  app.route("/", storeRoutes);
   app.route("/", schemaRoutes);
   app.route("/", cloudStoreRoutes);
   app.route("/", adminRoutes);
@@ -220,6 +222,7 @@ export function createApp(configInput: unknown = {}) {
 function routeLabel(path: string): string {
   return path
     .replace(/\/v3\/documents\/.+/, "/v3/documents/:key")
+    .replace(/\/v3\/store\/objects\/.+/, "/v3/store/objects/:key")
     .replace(/\/collections\/[^/]+\/entries\/.+/, "/collections/:flavor/entries/:key")
     .replace(/^\/([a-z0-9-]+)\/documents\/.+/, "/:flavor/documents/:key");
 }

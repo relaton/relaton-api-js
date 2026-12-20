@@ -1,6 +1,6 @@
 {
  "name": "relaton-api contract fixtures",
- "version": "2.2.4",
+ "version": "2.3.0",
  "description": "Executable contract (TODO.api/12), v3-only since the /api/v1 cutover: every fixture is a GET against a base URL, unless it names a `method` (a `body` is sent as JSON). Assertions are the stable contract surface only \u2014 status, headers, and pinned identifiers \u2014 never titles or dates, which drift with the datasets.",
  "baseUrlEnv": "RELATON_API_BASE_URL",
  "fixtures": [
@@ -421,6 +421,39 @@
     "json": {
      "service": "relaton-api"
     }
+   }
+  },
+  {
+   "name": "store: the generation endpoint reports the epoch and journal head",
+   "path": "/v3/store/generation",
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "json": {
+     "generation": ">0"
+    }
+   }
+  },
+  {
+   "name": "store: the journal serves NDJSON records from a generation marker",
+   "path": "/v3/store/journal?since=0",
+   "expect": {
+    "status": 200,
+    "contentType": "application/x-ndjson",
+    "bodyContains": [
+     "\"op\":\"generation\""
+    ]
+   }
+  },
+  {
+   "name": "store: the object route serves canonical JSON with a digest ETag",
+   "path": "/v3/store/objects/RFC%208446",
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "bodyContains": [
+     "RFC 8446"
+    ]
    }
   }
  ]

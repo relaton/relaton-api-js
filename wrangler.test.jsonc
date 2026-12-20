@@ -6,7 +6,9 @@
   "migrations_dir": "packages/relaton-api/migrations",
   // The admin routes are token-gated; tests post with this var's value.
   "vars": {
-    "ADMIN_TOKEN": "test-token"
+    "ADMIN_TOKEN": "test-token",
+    // The contribution PR token (relaton-api-js#181); the tests fake GitHub.
+    "GITHUB_TOKEN": "ghp_test_token"
   },
   "d1_databases": [
     {

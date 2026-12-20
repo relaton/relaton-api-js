@@ -11,6 +11,7 @@ import {
 } from "../lib/build_search_changes";
 import { emptyTally, tallyRow, type StoredLaneKeys } from "../lib/lane_key_changes";
 import { workerLaneKeys } from "../pubid/lanes";
+import { tokenMatches } from "../lib/admin_auth";
 import {
   projectClassifications,
   projectContributors,
@@ -22,19 +23,6 @@ import {
   searchRowOf,
   searchRowValues,
 } from "../lib/storage2";
-
-
-function fixedTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  let diff = 0;
-  for (let i = 0; i < a.byteLength; i++) diff |= a[i]! ^ b[i]!;
-  return diff === 0;
-}
-
-function tokenMatches(header: string | undefined, token: string): boolean {
-  if (!header?.startsWith("Bearer ")) return false;
-  return fixedTimeEqual(new TextEncoder().encode(header.slice(7)), new TextEncoder().encode(token));
-}
 
 export const adminRoutes = new Hono<AppEnv>();
 
@@ -383,6 +371,33 @@ adminRoutes.post("/admin/reconcile-v2/:flavor", async (c) => {
   }
 
   return c.json({ flavor, before, deleted: doomed?.n ?? 0 });
+});
+
+// Store protocol generation bump (relaton-api-js#160): a quality, fidelity
+// or scheme correction of the served corpus opens a new epoch. Clients that
+// see a generation they do not hold adopt the corrected generation wholesale
+// instead of merging records across epochs. The marker rides the journal in
+// wire order (key and digest null).
+adminRoutes.post("/admin/store-generation/bump", async (c) => {
+  if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
+    return c.text("Forbidden.", 403);
+  }
+  const current = await c.env.DB.prepare(
+    `SELECT value FROM meta WHERE key = 'store_generation'`,
+  ).first<{ value: string }>();
+  const next = (Number(current?.value) || 1) + 1;
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO meta (key, value) VALUES ('store_generation', ?1)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    ).bind(String(next)),
+    c.env.DB.prepare(
+      `INSERT INTO store_journal (key, digest, op, generation)
+       VALUES (NULL, NULL, 'generation', ?1)`,
+    ).bind(next),
+  ]);
+  const head = await c.env.DB.prepare(`SELECT MAX(seq) AS seq FROM store_journal`).first<{ seq: number | null }>();
+  return c.json({ generation: next, seq: head?.seq ?? null });
 });
 
 async function putBlobs(bucket: R2Bucket, blobs: Record<string, string>, concurrency = 25): Promise<void> {

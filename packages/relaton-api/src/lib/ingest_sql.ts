@@ -23,6 +23,7 @@ import {
   searchRowValues,
 } from "./storage2.ts";
 import { isSecondaryRealization, PRIMARY_REALIZATION_DATA } from "./realizations.ts";
+import { digestOf } from "./store_protocol.ts";
 
 export interface IngestRow {
   key: string;
@@ -304,20 +305,28 @@ export async function buildIngestStatements(
 
   stmts.push(...restoreLosingRealizationData(flavor, primaryKeys));
 
+  // The store protocol's digest (relaton-api-js#160) rides documents_v2: the
+  // journal triggers compare it (an unchanged digest journals nothing), and
+  // the key listing serves it without touching the document JSON.
+  const digests = new Map<string, string>();
+  await Promise.all(chunk.rows.map(async (r) => {
+    digests.set(r.key, await digestOf(r.data));
+  }));
+
   // 2. Primary-owned rows upsert documents_v2 & documents_search normally.
   if (primaryRows.length) {
-    const columns = ["key", "flavor", "file", "data", "indexed_at"];
+    const columns = ["key", "flavor", "file", "data", "digest", "indexed_at"];
     const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
     const rowSql = `(${columns.map(() => "?").join(", ")})`;
-    const tuples = primaryRows.map((r) => [r.key, r.file, JSON.stringify(r.data)]);
+    const tuples = primaryRows.map((r) => [r.key, r.file, JSON.stringify(r.data), digests.get(r.key)!]);
     for (const group of groupTuples(tuples, maxRows)) {
       stmts.push({
-        sql: `INSERT INTO documents_v2 (key, flavor, file, data, indexed_at)
+        sql: `INSERT INTO documents_v2 (key, flavor, file, data, digest, indexed_at)
            VALUES ${group.map(() => rowSql).join(", ")}
            ON CONFLICT (key) DO UPDATE SET
              flavor = excluded.flavor, file = excluded.file, data = excluded.data,
-             indexed_at = excluded.indexed_at`,
-        binds: group.flatMap((t) => [t[0], flavor, t[1], t[2], ingestedAt]),
+             digest = excluded.digest, indexed_at = excluded.indexed_at`,
+        binds: group.flatMap((t) => [t[0], flavor, t[1], t[2], t[3], ingestedAt]),
       });
     }
 
@@ -332,18 +341,19 @@ export async function buildIngestStatements(
   }
 
   if (secondaryRows.length) {
-    const columns = ["key", "flavor", "file", "data", "indexed_at"];
+    const columns = ["key", "flavor", "file", "data", "digest", "indexed_at"];
     const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
     const rowSql = `(${columns.map(() => "?").join(", ")})`;
-    const tuples = secondaryRows.map((r) => [r.key, r.file, JSON.stringify(r.data)]);
+    const tuples = secondaryRows.map((r) => [r.key, r.file, JSON.stringify(r.data), digests.get(r.key)!]);
     for (const group of groupTuples(tuples, maxRows)) {
       stmts.push({
-        sql: `INSERT INTO documents_v2 (key, flavor, file, data, indexed_at)
+        sql: `INSERT INTO documents_v2 (key, flavor, file, data, digest, indexed_at)
            VALUES ${group.map(() => rowSql).join(", ")}
            ON CONFLICT (key) DO UPDATE SET
-             file = excluded.file, data = excluded.data, indexed_at = excluded.indexed_at
+             file = excluded.file, data = excluded.data, digest = excluded.digest,
+             indexed_at = excluded.indexed_at
            WHERE documents_v2.flavor = excluded.flavor`,
-        binds: group.flatMap((t) => [t[0], flavor, t[1], t[2], ingestedAt]),
+        binds: group.flatMap((t) => [t[0], flavor, t[1], t[2], t[3], ingestedAt]),
       });
     }
 

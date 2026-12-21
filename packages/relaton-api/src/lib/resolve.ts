@@ -438,21 +438,25 @@ export async function resolveId(
   input: string,
   opts: { flavor?: string | null; limit: number; offset?: number },
 ): Promise<ResolveResult> {
-  // Run identity lookup concurrently with grammar parsing so D1 RTT overlaps
-  // with any cold PARG parse (relaton-api-js#246).
-  const [parsed, idHits] = await Promise.all([
-    parseId(input, opts.flavor),
-    identifierCandidateRows(db, input),
-  ]);
+  // Identity lookup runs concurrently with grammar parsing, and the engine
+  // lanes start as soon as the parse is in — the two D1 batches overlap
+  // instead of queueing behind each other (relaton-api-js#295).
+  const idHitsPromise = identifierCandidateRows(db, input);
+  // If the parse throws before the Promise.all below observes it, the
+  // identity batch must not surface as an unhandled rejection.
+  idHitsPromise.catch(() => undefined);
+  const parsed = await parseId(input, opts.flavor);
   const view = parsed.ok ? safe(() => ({ hash: parsed.id.toHash(), human: parsed.id.toHuman() })) : null;
 
-  const engineHits = parsed.ok && view
-    ? await (async () => {
+  const engineHitsPromise: Promise<{ row: Row; match: MatchTier }[]> = parsed.ok && view
+    ? (async () => {
         const refDated = view.hash.year != null;
         const rows = await prefilter(db, parsed.id, refDated, confirmMax(opts.limit), lanesFromParse(input, parsed));
         return confirm(parsed.id, refDated, parsed.flavor, rows);
       })()
-    : [];
+    : Promise.resolve([]);
+
+  const [idHits, engineHits] = await Promise.all([idHitsPromise, engineHitsPromise]);
 
   const hits = [
     ...engineHits,

@@ -528,9 +528,29 @@ v3Routes.openapi(collectionRoute, async (c) => {
   } catch { /* cache unavailable in this runtime — answer from D1 */ }
 
   const filters = { cursor, limit, flavor: q.flavor, year: q.year ?? null, doctype: q.doctype, status: q.status };
-  const rows = q.q
-    ? await searchCollectionByText(c.env.DB, { ...filters, q: q.q })
-    : await searchCollectionPages(c.env.DB, filters);
+  // The fuzzy-snippet lane depends only on the query, so it rides in the
+  // same round trip as the text search instead of queueing behind it
+  // (relaton-api-js#295). Phrase-quoted (wave-1 follow-up): a bare
+  // `ISO 9001:2015` reads as an FTS5 column filter and 500s the lane — the
+  // resolve endpoint already quotes its MATCH input for the same reason.
+  type FuzzyRow = { key: string; flavor: string; docid: string; title: string; highlight: string };
+  const fuzzyPromise: Promise<{ results?: FuzzyRow[] }> = q.q && q.q.length >= 3
+    ? c.env.DB.prepare(
+        `SELECT s.key, s.flavor, s.docid, s.title,
+                snippet(documents_search_trigram, -1, '<mark>', '</mark>', '…', 12) AS highlight
+         FROM documents_search_trigram t
+         JOIN documents_search s ON s.rowid = t.rowid
+         WHERE documents_search_trigram MATCH ?
+         ORDER BY rank LIMIT ?`,
+      ).bind(ftsPhrase(q.q), limit * 2).all<FuzzyRow>()
+    : Promise.resolve({ results: [] });
+
+  const [rows, fuzzyMatches] = await Promise.all([
+    q.q
+      ? searchCollectionByText(c.env.DB, { ...filters, q: q.q })
+      : searchCollectionPages(c.env.DB, filters),
+    fuzzyPromise,
+  ]);
 
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
@@ -545,22 +565,8 @@ v3Routes.openapi(collectionRoute, async (c) => {
 
   let fuzzy: { key: string; flavor: string; docid: string; title: string | null; highlight: string }[] = [];
   if (q.q && q.q.length >= 3 && items.length < limit) {
-    // Phrase-quoted (wave-1 follow-up): a bare `ISO 9001:2015` reads as an
-    // FTS5 column filter and 500s the lane — the resolve endpoint already
-    // quotes its MATCH input for the same reason.
-    const phrase = ftsPhrase(q.q);
-    const matches = await c.env.DB.prepare(
-      `SELECT s.key, s.flavor, s.docid, s.title,
-              snippet(documents_search_trigram, -1, '<mark>', '</mark>', '…', 12) AS highlight
-       FROM documents_search_trigram t
-       JOIN documents_search s ON s.rowid = t.rowid
-       WHERE documents_search_trigram MATCH ?
-       ORDER BY rank LIMIT ?`,
-    ).bind(phrase, limit * 2).all<{
-      key: string; flavor: string; docid: string; title: string; highlight: string;
-    }>();
     const seen = new Set(items.map((i) => i.key));
-    fuzzy = (matches.results ?? [])
+    fuzzy = (fuzzyMatches.results ?? [])
       .filter((m) => !seen.has(m.key))
       .slice(0, limit)
       .map((m) => ({ key: m.key, flavor: m.flavor, docid: m.docid, title: m.title, highlight: m.highlight }));

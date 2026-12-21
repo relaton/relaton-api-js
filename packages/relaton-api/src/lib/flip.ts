@@ -42,6 +42,8 @@
 //                              dark side was converged by hand)
 //   degrade                    set degraded (the workflow calls this when
 //                              a catch-up replay exhausts its retries)
+//   deploy <src> <dst>         deploy this checkout's code with the lane
+//                              that the settings name, under the lane lock
 //   config <src> <dst> [--shadow]
 //                              emit a wrangler config whose D1 binding
 //                              and state vars match live settings; with
@@ -53,11 +55,18 @@
 
 import { normKey } from "../pubid/norm_key.ts";
 import { searchHealth, searchHealthProblems } from "./search_index_rebuild.ts";
+import { withLaneLock, type LockQuery } from "./lane_lock.ts";
 
 export const WORKER_NAME = "api-relaton-org";
 const ARM_COVERAGE = 0.95;
 const ARM_SHORTFALL_TOLERANCE = 10;
 export const STATE_VARS = { live: "LIVE_DB_ID", state: "BLUEGREEN" } as const;
+
+/** The Worker var that names the commit whose code is deployed. */
+export const DEPLOYED_SHA_VAR = "DEPLOYED_SHA";
+
+/** The database that holds the lane lock: a fixed name, whichever side is live. */
+const LANE_LOCK_DATABASE = "api-relaton-org";
 
 export type CfEnv = { CLOUDFLARE_ACCOUNT_ID?: string; CLOUDFLARE_API_TOKEN?: string };
 
@@ -139,6 +148,11 @@ export function bindingOf(settings: CfSettings): CfBinding & { id: string } {
     throw new Error("no d1 binding named DB in worker settings");
   }
   return binding as CfBinding & { id: string };
+}
+
+function varOf(settings: CfSettings, name: string): string | undefined {
+  const binding = settings.bindings.find((b) => b.type === "plain_text" && b.name === name);
+  return typeof binding?.text === "string" ? binding.text : undefined;
 }
 
 export function stateOf(settings: CfSettings): string {
@@ -241,12 +255,12 @@ export function patchSettings(
 export async function getStatus(
   opts: { fetchApi?: CFApi } = {},
   env: CfEnv,
-): Promise<Lane> {
+): Promise<Lane & { deployed_sha: string | null }> {
   const fetchApi = opts.fetchApi ?? makeFetchApi(env);
   const { accountId } = resolveAccount(env);
   const pair = await listPair(fetchApi, accountId);
   const settings = await getSettings(fetchApi, accountId);
-  return laneOf(settings, pair);
+  return { ...laneOf(settings, pair), deployed_sha: varOf(settings, DEPLOYED_SHA_VAR) ?? null };
 }
 
 export interface FlipIo {
@@ -271,6 +285,22 @@ export interface WriteOpts {
   io?: FlipIo;
   srcPath?: string;
   dstPath?: string;
+  /** Takes the lane lock under this owner name before the settings are read. */
+  lockOwner?: string;
+  lockWaitMs?: number;
+  lockPollMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  /** The commit of the checkout that deploys; it becomes the DEPLOYED_SHA var. */
+  localSha?: string;
+  /** Deploys this checkout even when another commit is deployed (for `degrade`). */
+  anyCommit?: boolean;
+  log?: (line: string) => void;
+}
+
+/** The checkout is not the deployed commit; a fresh checkout of that commit can try again. */
+export class StaleCheckoutError extends Error {
+  override name = "StaleCheckoutError";
 }
 
 function writeCtx(opts: WriteOpts, env: CfEnv): { fetchApi: CFApi; accountId: string } {
@@ -303,42 +333,98 @@ function renderConfigFrom(
     ...config.vars,
     [STATE_VARS.live]: lane.live_id,
     [STATE_VARS.state]: lane.bluegreen,
+    ...(opts.localSha ? { [DEPLOYED_SHA_VAR]: opts.localSha } : {}),
   };
   opts.io.writeFileSync(opts.dstPath, JSON.stringify(config, null, 2) + "\n");
 }
 
+function checkDeployedCommit(settings: CfSettings, opts: WriteOpts): void {
+  const deployed = varOf(settings, DEPLOYED_SHA_VAR);
+  if (!deployed) {
+    opts.log?.("the deployed commit is not known (no DEPLOYED_SHA var); deploying this checkout");
+    return;
+  }
+  if (deployed === opts.localSha) return;
+  if (opts.anyCommit) {
+    opts.log?.(`the lane change deploys ${opts.localSha ?? "(unknown)"} in place of ${deployed}`);
+    return;
+  }
+  throw new StaleCheckoutError(
+    `checkout ${opts.localSha ?? "(unknown)"} is not the deployed commit ${deployed}: ` +
+      "a lane change would deploy other code. Run git pull and npm ci, or wait for deploy.yml",
+  );
+}
+
+type Mutation = { dbId: string; bluegreen?: string };
+
 async function mutateViaDeploy(
-  mut: { dbId: string; bluegreen?: string },
+  plan: (lane: Lane, settings: CfSettings) => Mutation,
   opts: WriteOpts,
   env: CfEnv,
-): Promise<Lane> {
+  isCodeDeploy = false,
+): Promise<{ before: Lane; after: Lane }> {
   if (!opts.deploy) {
     throw new Error(
       "state changes require a deploy callback — they ship via a patched-config wrangler deploy",
     );
   }
+  const deploy = opts.deploy;
   const { fetchApi, accountId } = writeCtx(opts, env);
   const pair = await listPair(fetchApi, accountId);
-  const settings = await getSettings(fetchApi, accountId);
-  const next = patchSettings(settings, mut);
-  const lane = laneOf(next, pair);
-  renderConfigFrom(next, lane, pair, opts);
-  await opts.deploy(opts.dstPath!);
-  // The deploy carries the new settings; verify they took (retries cover
-  // propagation lag).
-  for (let attempt = 0; ; attempt++) {
-    const after = await getSettings(fetchApi, accountId);
-    const got = laneOf(after, pair);
-    if (got.live_id === lane.live_id && got.bluegreen === lane.bluegreen) {
-      return got;
+  const mutate = async () => {
+    const settings = await getSettings(fetchApi, accountId);
+    const before = laneOf(settings, pair);
+    if (!isCodeDeploy) checkDeployedCommit(settings, opts);
+    const next = patchSettings(settings, plan(before, settings));
+    const lane = laneOf(next, pair);
+    renderConfigFrom(next, lane, pair, opts);
+    await deploy(opts.dstPath!);
+    // The deploy carries the new settings; verify they took (retries cover
+    // propagation lag).
+    for (let attempt = 0; ; attempt++) {
+      const after = await getSettings(fetchApi, accountId);
+      const got = laneOf(after, pair);
+      if (got.live_id === lane.live_id && got.bluegreen === lane.bluegreen) {
+        return { before, after: got };
+      }
+      if (attempt >= 3) {
+        throw new Error(
+          `deploy did not take: expected live=${lane.live_id} bluegreen=${lane.bluegreen}, got live=${got.live_id} bluegreen=${got.bluegreen}`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, 2000));
     }
-    if (attempt >= 3) {
-      throw new Error(
-        `deploy did not take: expected live=${lane.live_id} bluegreen=${lane.bluegreen}, got live=${got.live_id} bluegreen=${got.bluegreen}`,
-      );
-    }
-    await new Promise((r) => setTimeout(r, 2000));
-  }
+  };
+  if (!opts.lockOwner) return mutate();
+  const lockDatabase = pair.find((db) => db.name === LANE_LOCK_DATABASE)!;
+  const query: LockQuery = (sql, params) => queryDb(fetchApi, accountId, lockDatabase.uuid, sql, params, []);
+  return withLaneLock(
+    query,
+    {
+      owner: opts.lockOwner,
+      waitMs: opts.lockWaitMs,
+      pollMs: opts.lockPollMs,
+      now: opts.now,
+      sleep: opts.sleep,
+      log: opts.log,
+    },
+    mutate,
+  );
+}
+
+/**
+ * Deploy this checkout's Worker code with the lane that the settings name
+ * now. It reads the lane under the lane lock, so a promote or a state
+ * change that lands while it waits is kept, not overwritten.
+ */
+export async function deployWorker(opts: WriteOpts, env: CfEnv): Promise<Lane> {
+  const { after } = await mutateViaDeploy(
+    (lane) => ({ dbId: lane.live_id, bluegreen: lane.bluegreen }),
+    opts,
+    env,
+    true,
+  );
+  return after;
 }
 
 /**
@@ -350,14 +436,17 @@ export async function promote(
   opts: WriteOpts & { requireArmed?: boolean } = {},
   env: CfEnv,
 ): Promise<{ promoted: string; previous_live: string; bluegreen: string }> {
-  const { fetchApi, accountId } = writeCtx(opts, env);
-  const pair = await listPair(fetchApi, accountId);
-  const lane = laneOf(await getSettings(fetchApi, accountId), pair);
-  if (opts.requireArmed && lane.bluegreen !== "armed") {
-    throw new Error(`refusing to promote while bluegreen is "${lane.bluegreen}" (need "armed")`);
-  }
-  await mutateViaDeploy({ dbId: lane.dark_id }, opts, env);
-  return { promoted: lane.dark_name, previous_live: lane.live_name, bluegreen: lane.bluegreen };
+  const { before } = await mutateViaDeploy(
+    (lane) => {
+      if (opts.requireArmed && lane.bluegreen !== "armed") {
+        throw new Error(`refusing to promote while bluegreen is "${lane.bluegreen}" (need "armed")`);
+      }
+      return { dbId: lane.dark_id };
+    },
+    opts,
+    env,
+  );
+  return { promoted: before.dark_name, previous_live: before.live_name, bluegreen: before.bluegreen };
 }
 
 // The REST query lane trips D1's 10-second CPU window under load — the
@@ -602,7 +691,16 @@ export async function arm(
     throw new Error(`dark search indexes incomplete, refusing to arm: ${searchProblems.join(", ")}`);
   }
   const total = (counts: Map<string, number>) => [...counts.values()].reduce((acc, n) => acc + n, 0);
-  await mutateViaDeploy({ dbId: lane.live_id, bluegreen: "armed" }, opts, env);
+  await mutateViaDeploy(
+    (locked) => {
+      if (locked.live_id !== lane.live_id) {
+        throw new Error("the live database changed while arm checked the dark side; run arm again");
+      }
+      return { dbId: locked.live_id, bluegreen: "armed" };
+    },
+    opts,
+    env,
+  );
   return {
     armed: true,
     flavors: dark.documents_v2.size,
@@ -617,9 +715,7 @@ export async function setState(
   opts: WriteOpts = {},
   env: CfEnv,
 ): Promise<{ bluegreen: string }> {
-  const { fetchApi, accountId } = writeCtx(opts, env);
-  const settings = await getSettings(fetchApi, accountId);
-  await mutateViaDeploy({ dbId: bindingOf(settings).id, bluegreen }, opts, env);
+  await mutateViaDeploy((_lane, settings) => ({ dbId: bindingOf(settings).id, bluegreen }), opts, env);
   return { bluegreen };
 }
 

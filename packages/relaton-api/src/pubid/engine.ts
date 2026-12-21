@@ -156,11 +156,25 @@ function loadEngine(flavor: string): Promise<GrammarImpl | undefined> {
 
 type EngineLookup = { impl: GrammarImpl } | { impl: null; failed: boolean };
 
-async function engineFor(flavor: string): Promise<EngineLookup> {
+/** Work counters of one parseId call (relaton-api-js#295): the grammars
+ * that read the input, the engines loaded on the way, and a cache hit. */
+export interface ParseStats {
+  grammarsTried: number;
+  enginesLoaded: number;
+  cacheHits: number;
+}
+
+export function emptyParseStats(): ParseStats {
+  return { grammarsTried: 0, enginesLoaded: 0, cacheHits: 0 };
+}
+
+async function engineFor(flavor: string, stats?: ParseStats): Promise<EngineLookup> {
   const ready = readyEngines.get(flavor);
   if (ready) return { impl: ready };
+  const startsLoad = !loadingEngines.has(flavor);
   try {
     const impl = await loadEngine(flavor);
+    if (impl && startsLoad && stats) stats.enginesLoaded++;
     return impl ? { impl } : { impl: null, failed: false };
   } catch {
     return { impl: null, failed: true };
@@ -243,9 +257,10 @@ function cacheParseId(cacheKey: string, result: ParseResult): ParseResult {
 //   pass 1: the render normalizes back to the input;
 //   pass 2: the render starts with the input's publisher spelling
 //           (e.g. a `/Amd.1` input whose render is `/Amd 1`).
-export async function parseId(input: string, flavor?: string | null): Promise<ParseResult> {
+export async function parseId(input: string, flavor?: string | null, stats?: ParseStats): Promise<ParseResult> {
   const cacheKey = `${flavor ?? ""}\u0000${input}`;
   if (parseIdCache.has(cacheKey)) {
+    if (stats) stats.cacheHits++;
     const hit = parseIdCache.get(cacheKey)!;
     parseIdCache.delete(cacheKey);
     parseIdCache.set(cacheKey, hit);
@@ -253,19 +268,21 @@ export async function parseId(input: string, flavor?: string | null): Promise<Pa
   }
 
   if (flavor) {
-    const engine = await engineFor(flavor);
+    const engine = await engineFor(flavor, stats);
     if (!engine.impl && engine.failed) return { ok: false, reason: "engine_unavailable" };
+    if (engine.impl && stats) stats.grammarsTried++;
     const id = engine.impl ? tryParse(engine.impl, input) : null;
     return cacheParseId(cacheKey, id ? { ok: true, flavor, id } : { ok: false, reason: "no_grammar" });
   }
   const gate = renderAgreement(input);
   let anyEngineFailed = false;
   for (const [f] of ENGINE_FACTORIES) {
-    const engine = await engineFor(f);
+    const engine = await engineFor(f, stats);
     if (!engine.impl) {
       anyEngineFailed ||= engine.failed;
       continue;
     }
+    if (stats) stats.grammarsTried++;
     const r = gate.accepted(f, engine.impl);
     if (r) return cacheParseId(cacheKey, r);
   }

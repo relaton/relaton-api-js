@@ -12,6 +12,8 @@ import { insertLaneRow } from "./lane-rows";
 import { laneKeysOf } from "@pubid/pubid/dist/lane-keys.js";
 import { parseId } from "../src/pubid/engine";
 import { recordGrammarMiss } from "../src/lib/obs";
+import { resolveId } from "../src/lib/resolve";
+import { PhaseTimings } from "../src/lib/timing";
 import type { Env } from "../src/env";
 
 // GET /v3/resolve (relaton-api-js#176): an id string -> the @pubid/pubid
@@ -113,6 +115,23 @@ type Resolved = {
   candidates: Candidate[];
   next_cursor: string | null;
 };
+
+function serverTimingMetrics(header: string | null): Map<string, { dur?: number; desc?: string }> {
+  const metrics = new Map<string, { dur?: number; desc?: string }>();
+  for (const entry of (header ?? "").split(",").map((part) => part.trim()).filter(Boolean)) {
+    const [name, ...params] = entry.split(";");
+    const metric: { dur?: number; desc?: string } = {};
+    for (const param of params) {
+      const separator = param.indexOf("=");
+      const field = separator < 0 ? param : param.slice(0, separator);
+      const value = separator < 0 ? "" : param.slice(separator + 1);
+      if (field === "dur") metric.dur = Number(value);
+      if (field === "desc") metric.desc = value.replace(/^"|"$/g, "");
+    }
+    metrics.set(name!, metric);
+  }
+  return metrics;
+}
 
 async function resolve(qs: string): Promise<{ status: number; body: Resolved; type: string | null }> {
   const res = await SELF.fetch(`http://localhost/v3/resolve?${qs}`);
@@ -441,6 +460,56 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     const repeat = await SELF.fetch("http://localhost/v3/resolve?limit=3&q=ISO%209001");
     expect(repeat.headers.get("X-Relaton-Cache")).toBe("hit");
     expect(await repeat.json<Resolved>()).toEqual(body);
+  });
+
+  it("adds the resolve phases and counters as Server-Timing", async () => {
+    const res = await SELF.fetch("http://localhost/v3/resolve?q=ISO%2014001%3A2015&limit=4");
+    expect(res.status).toBe(200);
+    await res.text();
+    const metrics = serverTimingMetrics(res.headers.get("Server-Timing"));
+    for (const name of ["parse", "identity", "prefilter", "confirm", "realizations", "d1", "grammars", "engines"]) {
+      expect(metrics.has(name), name).toBe(true);
+    }
+    expect(metrics.get("parse")!.dur).toBeGreaterThanOrEqual(0);
+    expect(metrics.get("d1")!.desc).toMatch(/^rows_read=\d+$/);
+    expect(Number(metrics.get("grammars")!.desc)).toBeGreaterThanOrEqual(1);
+  });
+
+  it("counts more grammars for an id late in the try order than for an iso id", async () => {
+    const iso = await SELF.fetch("http://localhost/v3/resolve?q=ISO%209002%3A2016");
+    const ieee = await SELF.fetch("http://localhost/v3/resolve?q=IEEE%20802.3-2018");
+    await iso.text();
+    await ieee.text();
+    const grammars = (res: Response) => Number(serverTimingMetrics(res.headers.get("Server-Timing")).get("grammars")!.desc);
+    expect(grammars(iso)).toBe(1);
+    expect(grammars(ieee)).toBeGreaterThan(grammars(iso));
+  });
+
+  it("times the text lanes of an input that no grammar reads", async () => {
+    const res = await SELF.fetch("http://localhost/v3/resolve?q=Avian%20carriers%20nonsense");
+    await res.text();
+    const metrics = serverTimingMetrics(res.headers.get("Server-Timing"));
+    expect(metrics.has("text")).toBe(true);
+    expect(metrics.has("prefilter")).toBe(false);
+  });
+
+  it("marks an edge cache hit in Server-Timing without the phases of the first answer", async () => {
+    const first = await SELF.fetch("http://localhost/v3/resolve?q=RFC%201149&limit=2");
+    await first.text();
+    expect(serverTimingMetrics(first.headers.get("Server-Timing")).has("identity")).toBe(true);
+    const repeat = await SELF.fetch("http://localhost/v3/resolve?limit=2&q=RFC%201149");
+    await repeat.text();
+    expect(repeat.headers.get("X-Relaton-Cache")).toBe("hit");
+    expect(repeat.headers.get("Server-Timing")).toBe("edge;desc=\"hit\"");
+  });
+
+  it("returns the same answer with and without phase timings", async () => {
+    const inputs = ["ISO 9001:2015", "ISO 9001", "RFC 1", "IEEE 802.11-2020", "BS EN ISO 9001:2015", "Quality management", "nonsense id 123"];
+    for (const input of inputs) {
+      const plain = await resolveId(env.DB, input, { limit: 10 });
+      const timed = await resolveId(env.DB, input, { limit: 10, timings: new PhaseTimings() });
+      expect(timed, input).toEqual(plain);
+    }
   });
 
   it("rejects a missing q and an unknown flavor with problem+json", async () => {

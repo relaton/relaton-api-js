@@ -9,6 +9,7 @@
 //     URI, and publisher-qualified reference such as "ISO/IEC DIR 1 (IEC)") is a
 //     distinct Manifestation stored losslessly in document_realizations(key, flavor).
 import type { StorageV2Doc } from "./storage2.ts";
+import type { PhaseTimings } from "./timing";
 
 // Leading SDO token (uppercase) -> canonical Relaton flavor.
 // Only prefixes that unambiguously name one primary publisher belong here.
@@ -349,6 +350,7 @@ export async function listRealizations(
 export async function multiRealizationFlavorsByKey(
   db: D1Database,
   keys: { key: string; flavor: string }[],
+  timings?: PhaseTimings,
 ): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
   if (!keys.length) return out;
@@ -399,6 +401,7 @@ export async function multiRealizationFlavorsByKey(
     }
 
     const batchRes = await db.batch<{ key: string; flavor: string }>(stmts);
+    timings?.d1(batchRes);
     for (const idx of exactChunks) {
       for (const r of batchRes[idx]?.results ?? []) addFlavor(r.key, r.flavor);
     }

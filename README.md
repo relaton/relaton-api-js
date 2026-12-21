@@ -247,6 +247,35 @@ run inconclusive, and the issue stays as it is. No data for every route
 fails the job. Run it on demand with an `hours` input. It uses the same
 `CLOUDFLARE_API_TOKEN` as the grammar-misses workflow.
 
+Phase timing (#295): the datapoint has more fields after the ones above.
+`blob4` is `cold` for the first request of an isolate, else `warm`. `blob5`
+is the edge cache result (`hit`, `miss`, or empty when the route has no edge
+cache). `double3` is the grammars tried by the input parse, `double4` the
+engines that the input parse loaded, `double5` the sum of the D1
+`meta.duration` (ms), and `double6` the sum of the D1 `meta.rows_read`.
+The row parses of `/v3/resolve` have their own counters in `Server-Timing`
+only (`row_parses`, `row_cache_hits`, `row_engines`). The D1 totals of
+`/v3/documents` without `q` stay 0: the page query does not report them. The answers of `/v3/resolve`
+and `/v3/documents` from D1 also have a `Server-Timing` header with the
+wall time of each phase, the D1 totals, and the counters. An edge cache hit
+has `Server-Timing: edge;desc="hit"`. The Workers clock moves only on I/O,
+so a phase of CPU work only (the parse) shows 0 ms: read its counters.
+Split the p95 by cold or warm isolate and by edge cache result:
+
+```sql
+SELECT index1 AS route, blob4 AS isolate, blob5 AS edge,
+       quantileWeighted(0.95, double2, _sample_interval) AS p95,
+       quantileWeighted(0.95, double5, _sample_interval) AS d1_p95,
+       SUM(double3 * _sample_interval) / SUM(_sample_interval) AS grammars,
+       SUM(double4 * _sample_interval) / SUM(_sample_interval) AS engines,
+       SUM(double6 * _sample_interval) / SUM(_sample_interval) AS rows_read,
+       SUM(_sample_interval) AS requests
+FROM relaton_api_requests
+WHERE index1 IN ('/v3/documents', '/v3/resolve', '/v3/search') AND double1 = 200
+  AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY route, isolate, edge ORDER BY route, p95 DESC;
+```
+
 Grammar misses: every `/v3/resolve` input that no worker grammar parses
 also writes a datapoint with index `grammar_miss` (contract probes, which
 send `X-Relaton-Probe`, are skipped) (blob1 = input, capped at

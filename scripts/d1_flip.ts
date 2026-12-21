@@ -5,9 +5,11 @@
 // (see that file for the modes and the state machine)
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { hostname } from "node:os";
 import {
   arm,
+  deployWorker,
   diff,
   parseArmWaivers,
   getStatus,
@@ -15,6 +17,7 @@ import {
   promote,
   renderConfig,
   setState,
+  StaleCheckoutError,
   type CfEnv,
   type DeployFn,
   type FlipIo,
@@ -24,6 +27,8 @@ import {
 const io: FlipIo = { readFileSync, writeFileSync };
 const env: CfEnv = process.env;
 const srcPath = "wrangler.jsonc";
+/** scripts/lane_run.sh tries again from a fresh checkout on this exit code. */
+const STALE_CHECKOUT_EXIT_CODE = 3;
 const dstPath = "wrangler.flip-deploy.jsonc";
 
 /** State changes ship as a wrangler deploy of the patched config. */
@@ -39,8 +44,31 @@ const deploy: DeployFn = (configPath) =>
     child.on("error", reject);
   });
 
+function checkoutSha(): string | undefined {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+function lockOwner(): string {
+  const owner = process.env.GITHUB_RUN_ID
+    ? `gha:${process.env.GITHUB_RUN_ID}:${process.env.GITHUB_JOB ?? "job"}`
+    : `local:${hostname()}`;
+  return owner.replace(/[^A-Za-z0-9:._-]/g, "_");
+}
+
 function writeOpts(): WriteOpts {
-  return { deploy, io, srcPath, dstPath };
+  return {
+    deploy,
+    io,
+    srcPath,
+    dstPath,
+    lockOwner: lockOwner(),
+    localSha: checkoutSha(),
+    log: (line) => console.error(line),
+  };
 }
 
 async function main(argv: string[]): Promise<void> {
@@ -93,8 +121,15 @@ async function main(argv: string[]): Promise<void> {
       break;
     }
     case "degrade": {
-      await setState("degraded", writeOpts(), env);
+      await setState("degraded", { ...writeOpts(), anyCommit: true }, env);
       console.log("bluegreen=degraded");
+      break;
+    }
+    case "deploy": {
+      const [src, dst] = rest;
+      if (!src || !dst) throw new Error("usage: deploy <src> <dst>");
+      const lane = await deployWorker({ ...writeOpts(), srcPath: src, dstPath: dst }, env);
+      console.log(`deployed with live=${lane.live_name} bluegreen=${lane.bluegreen}`);
       break;
     }
     case "config": {
@@ -124,6 +159,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     } else {
       console.error(text);
     }
-    process.exitCode = 1;
+    process.exitCode = err instanceof StaleCheckoutError ? STALE_CHECKOUT_EXIT_CODE : 1;
   });
 }

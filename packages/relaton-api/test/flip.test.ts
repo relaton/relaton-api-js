@@ -5,10 +5,13 @@ import {
   pickPair,
   promote,
   arm,
+  deployWorker,
   diff,
+  getStatus,
   probe,
   renderConfig,
   setState,
+  StaleCheckoutError,
   stripJsonc,
   parseArmWaivers,
   type CfBinding,
@@ -757,5 +760,175 @@ describe("arm per flavor and per lookup table", () => {
       /partial shadow/,
     );
     expect(deployed).toHaveLength(0);
+  });
+});
+
+/**
+ * A fake CF API that also emulates the lane lock row in the meta table of
+ * the database named api-relaton-org. `onSleep` runs on each lock wait, so a
+ * test can let the holder change the settings and then release the lock.
+ */
+function lockedApi(initial: CfSettings, holder: string | null) {
+  const { api: baseApi, settings } = fakeApi(initial);
+  const lock: { value: { owner: string; expires_at: number } | null } = {
+    value: holder ? { owner: holder, expires_at: Number.MAX_SAFE_INTEGER } : null,
+  };
+  const api = vi.fn(async (path: string, opts: { method?: string; body?: unknown } = {}) => {
+    const body = opts.body as { sql?: string; params?: string[] } | undefined;
+    const sql = body?.sql ?? "";
+    if (path === `/accounts/acct/d1/database/${LIVE.uuid}/query` && sql.includes("meta")) {
+      const params = body?.params ?? [];
+      if (sql.startsWith("INSERT INTO meta")) {
+        const next = JSON.parse(params[1]!);
+        if (!lock.value || lock.value.expires_at < Number(params[2]) || lock.value.owner === params[3]) lock.value = next;
+        return [{ results: [] }];
+      }
+      if (sql.startsWith("SELECT value FROM meta")) {
+        return [{ results: lock.value ? [{ value: JSON.stringify(lock.value) }] : [] }];
+      }
+      if (sql.startsWith("DELETE FROM meta")) {
+        if (lock.value?.owner === params[1]) lock.value = null;
+        return [{ results: [] }];
+      }
+    }
+    return baseApi(path, opts);
+  });
+  return { api, settings, lock };
+}
+
+function promotedBy(cell: { current: CfSettings }, dbId: string, bluegreen: string) {
+  cell.current = {
+    ...cell.current,
+    bindings: cell.current.bindings.map((b) => {
+      if (b.type === "d1" && b.name === "DB") return { ...b, id: dbId };
+      if (b.type === "plain_text" && b.name === "LIVE_DB_ID") return { ...b, text: dbId };
+      if (b.type === "plain_text" && b.name === "BLUEGREEN") return { ...b, text: bluegreen };
+      return b;
+    }),
+  };
+}
+
+const shaVar = (sha: string): CfBinding => ({ type: "plain_text", name: "DEPLOYED_SHA", text: sha });
+
+describe("lane lock around the settings writers", () => {
+  it("a state change reads the lane only after it holds the lock", async () => {
+    const { api, settings, lock } = lockedApi(settingsWith(LIVE.uuid, "armed"), "gha:9:ingest");
+    const { writeOpts } = fakeDeploy(settings);
+    const sleep = async () => {
+      promotedBy(settings, SHADOW.uuid, "armed");
+      lock.value = null;
+    };
+
+    await setState("degraded", { fetchApi: api, ...writeOpts, lockOwner: "local:mac", sleep }, env);
+
+    expect(settings.current.bindings.find((b) => b.name === "DB")!.id).toBe(SHADOW.uuid);
+    expect(settings.current.bindings.find((b) => b.name === "BLUEGREEN")!.text).toBe("degraded");
+    expect(lock.value).toBeNull();
+  });
+
+  it("a deploy keeps a promote that lands while it waits for the lock", async () => {
+    const { api, settings, lock } = lockedApi(settingsWith(LIVE.uuid, "armed"), "gha:9:ingest");
+    const { writeOpts, writes } = fakeDeploy(settings);
+    let isReleased = false;
+    const sleep = async () => {
+      promotedBy(settings, SHADOW.uuid, "armed");
+      lock.value = null;
+      isReleased = true;
+    };
+
+    const ownersDuringDeploy: Array<string | undefined> = [];
+    const deploy: DeployFn = async (configPath) => {
+      ownersDuringDeploy.push(lock.value?.owner);
+      await writeOpts.deploy(configPath);
+    };
+
+    const lane = await deployWorker({ fetchApi: api, ...writeOpts, deploy, lockOwner: "gha:1:deploy", sleep }, env);
+
+    expect(isReleased).toBe(true);
+    expect(ownersDuringDeploy).toEqual(["gha:1:deploy"]);
+    expect(lock.value).toBeNull();
+    expect(lane.live_id).toBe(SHADOW.uuid);
+    const shipped = JSON.parse(writes.get("wrangler.flip.jsonc")!);
+    expect(shipped.d1_databases.find((b: { binding: string }) => b.binding === "DB").database_id).toBe(SHADOW.uuid);
+  });
+
+  it("promote takes the dark side from the lane it reads under the lock", async () => {
+    const { api, settings, lock } = lockedApi(settingsWith(LIVE.uuid, "armed"), "gha:9:deploy");
+    const { writeOpts } = fakeDeploy(settings);
+    const sleep = async () => {
+      promotedBy(settings, SHADOW.uuid, "armed");
+      lock.value = null;
+    };
+
+    const result = await promote({ requireArmed: true, fetchApi: api, ...writeOpts, lockOwner: "gha:2:ingest", sleep }, env);
+
+    expect(result).toEqual({ promoted: "api-relaton-org", previous_live: "api-relaton-org-shadow", bluegreen: "armed" });
+  });
+});
+
+describe("deployed commit guard", () => {
+  it("refuses a lane change from a checkout that is not the deployed commit", async () => {
+    const { api, settings } = fakeApi(settingsWith(LIVE.uuid, "armed", [shaVar("abc123")]));
+    const { writeOpts, deployed } = fakeDeploy(settings);
+
+    const refusal = setState("arming", { fetchApi: api, ...writeOpts, localSha: "def456" }, env);
+
+    await expect(refusal).rejects.toThrow(/checkout def456 is not the deployed commit abc123/);
+    await expect(refusal).rejects.toBeInstanceOf(StaleCheckoutError);
+    expect(deployed).toHaveLength(0);
+  });
+
+  it("degrades from any checkout, because a lost degrade is worse than older code", async () => {
+    const { api, settings } = fakeApi(settingsWith(LIVE.uuid, "armed", [shaVar("abc123")]));
+    const { writeOpts, writes } = fakeDeploy(settings);
+    const lines: string[] = [];
+
+    await setState(
+      "degraded",
+      { fetchApi: api, ...writeOpts, localSha: "def456", anyCommit: true, log: (line) => lines.push(line) },
+      env,
+    );
+
+    expect(settings.current.bindings.find((b) => b.name === "BLUEGREEN")!.text).toBe("degraded");
+    expect(JSON.parse(writes.get("wrangler.flip.jsonc")!).vars.DEPLOYED_SHA).toBe("def456");
+    expect(lines.join("\n")).toMatch(/deploys def456 in place of abc123/);
+  });
+
+  it("keeps the deployed commit in the config of a lane change from the same commit", async () => {
+    const { api, settings } = fakeApi(settingsWith(LIVE.uuid, "armed", [shaVar("abc123")]));
+    const { writeOpts, writes } = fakeDeploy(settings);
+
+    await setState("arming", { fetchApi: api, ...writeOpts, localSha: "abc123" }, env);
+
+    expect(JSON.parse(writes.get("wrangler.flip.jsonc")!).vars.DEPLOYED_SHA).toBe("abc123");
+  });
+
+  it("allows a lane change with a warning when no deployed commit is known", async () => {
+    const { api, settings } = fakeApi(settingsWith(LIVE.uuid, "armed"));
+    const { writeOpts, deployed } = fakeDeploy(settings);
+    const lines: string[] = [];
+
+    await setState("arming", { fetchApi: api, ...writeOpts, localSha: "def456", log: (line) => lines.push(line) }, env);
+
+    expect(deployed).toHaveLength(1);
+    expect(lines.join("\n")).toMatch(/deployed commit is not known/);
+  });
+
+  it("a code deploy replaces the deployed commit and keeps the lane", async () => {
+    const { api, settings } = fakeApi(settingsWith(SHADOW.uuid, "arming", [shaVar("abc123")]));
+    const { writeOpts, writes } = fakeDeploy(settings);
+
+    const lane = await deployWorker({ fetchApi: api, ...writeOpts, localSha: "def456" }, env);
+
+    const shipped = JSON.parse(writes.get("wrangler.flip.jsonc")!);
+    expect(shipped.vars.DEPLOYED_SHA).toBe("def456");
+    expect(shipped.vars.BLUEGREEN).toBe("arming");
+    expect(lane.live_id).toBe(SHADOW.uuid);
+  });
+
+  it("status reports the deployed commit", async () => {
+    const { api } = fakeApi(settingsWith(LIVE.uuid, "armed", [shaVar("abc123")]));
+
+    expect((await getStatus({ fetchApi: api }, env)).deployed_sha).toBe("abc123");
   });
 });

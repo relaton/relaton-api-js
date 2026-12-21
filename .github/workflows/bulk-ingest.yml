@@ -159,8 +159,10 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          set -e
-          node --experimental-strip-types scripts/d1_flip.ts promote --require-armed | tee promote.txt
+          set -eo pipefail
+          # The promote is a Worker deploy: it runs from the deployed
+          # commit, under the lane lock.
+          scripts/lane_run.sh promote --require-armed | tee promote.txt
           echo "previous_live=$(sed -n 's/^previous_live=//p' promote.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Catch up the previous live database
@@ -203,7 +205,7 @@ jobs:
           fi
           if [ "$ok" != "1" ]; then
             echo "catch-up failed after retries - degrading bluegreen"
-            node --experimental-strip-types scripts/d1_flip.ts degrade
+            scripts/lane_run.sh degrade
             exit 1
           fi
           echo "previous live caught up"

@@ -1,4 +1,5 @@
 import type { SearchRow } from "./storage2";
+import type { PhaseTimings } from "./timing";
 
 export const TRIGRAM_LENGTH = 3;
 
@@ -93,12 +94,17 @@ function filterConditions(
 export async function searchCollectionByText(
   db: D1Database,
   filters: CollectionTextFilters,
+  timings?: PhaseTimings,
 ): Promise<SearchRow[]> {
+  const rowsOf = async (statement: D1PreparedStatement): Promise<SearchRow[]> => {
+    const lane = await statement.all<SearchRow>();
+    timings?.d1(lane);
+    return lane.results ?? [];
+  };
   const q = withoutControlCharacters(filters.q);
   if ([...q].length < TRIGRAM_LENGTH) {
     const query = collectionTextQuery(filters);
-    const { results } = await db.prepare(query.sql).bind(...query.binds).all<SearchRow>();
-    return results ?? [];
+    return rowsOf(db.prepare(query.sql).bind(...query.binds));
   }
 
   const phrase = trigramPhrase(q);
@@ -109,6 +115,7 @@ export async function searchCollectionByText(
     )
     .bind(phrase, ADAPTIVE_JOIN_MAX + 1)
     .all<{ rowid: number }>();
+  timings?.d1(probe);
   const rowids = (probe.results ?? []).map((r) => r.rowid);
   if (rowids.length === 0) return [];
 
@@ -119,8 +126,7 @@ export async function searchCollectionByText(
     const conditions = [`s.rowid IN (${idPlaceholders})`, ...filterConditions(filters, bind)];
     const sql = `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s
       WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`;
-    const { results } = await db.prepare(sql).bind(...binds).all<SearchRow>();
-    return results ?? [];
+    return rowsOf(db.prepare(sql).bind(...binds));
   }
 
   if (rowids.length <= ADAPTIVE_JOIN_MAX) {
@@ -130,11 +136,9 @@ export async function searchCollectionByText(
     const sql = `SELECT s.key, s.flavor, s.file, s.docid, s.title
       FROM documents_search_trigram t JOIN documents_search s ON s.rowid = t.rowid
       WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`;
-    const { results } = await db.prepare(sql).bind(...binds).all<SearchRow>();
-    return results ?? [];
+    return rowsOf(db.prepare(sql).bind(...binds));
   }
 
   const query = collectionTextQuery(filters);
-  const { results } = await db.prepare(query.sql).bind(...query.binds).all<SearchRow>();
-  return results ?? [];
+  return rowsOf(db.prepare(query.sql).bind(...query.binds));
 }

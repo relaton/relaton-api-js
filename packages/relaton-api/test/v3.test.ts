@@ -531,6 +531,22 @@ describe("GET /v3/documents (fuzzy lane) and /v3/documents/facets", () => {
     expect(hit.highlight).toContain("<mark>");
   });
 
+  it("adds the search and trigram phases of a text query as Server-Timing", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents?q=Metadata&limit=7");
+    expect(res.status).toBe(200);
+    await res.text();
+    const names = (res.headers.get("Server-Timing") ?? "").split(",").map((part) => part.trim().split(";")[0]);
+    expect(names).toEqual(expect.arrayContaining(["search", "trigram", "d1"]));
+  });
+
+  it("adds only the page phase to a listing without q", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents?limit=9");
+    await res.text();
+    const names = (res.headers.get("Server-Timing") ?? "").split(",").map((part) => part.trim().split(";")[0]);
+    expect(names).toContain("search");
+    expect(names).not.toContain("trigram");
+  });
+
   it("answers facets for the current query", async () => {
     const res = await SELF.fetch("http://localhost/v3/documents/facets");
     expect(res.status).toBe(200);

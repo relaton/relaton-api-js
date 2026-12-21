@@ -23,12 +23,15 @@ import { encodeCursor } from "./cursor";
 import { lanesFromParse, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import {
   componentsOf,
+  emptyParseStats,
   parseId,
   rootDocument,
   undatedHuman,
   type ParseReason,
+  type ParseStats,
   type PubidId,
 } from "../pubid/engine";
+import { PARSE_COUNTERS, PhaseTimings } from "./timing";
 import { getDocument, getDocumentByDocid, getDocumentByLookupKey, type StorageV2Doc } from "./storage2";
 import { multiRealizationFlavorsByKey } from "./realizations";
 // The pubid-scheme slug resolver: the flavor-type registrations (worker-safe
@@ -77,15 +80,16 @@ function confirmMax(limit: number): number {
 // insertion order: re-inserting on a hit moves the entry to the end.
 const PARSE_CACHE_MAX = 2000;
 const parseCache = new Map<string, PubidId | null>();
-async function parseRow(docid: string, flavor: string): Promise<PubidId | null> {
+async function parseRow(docid: string, flavor: string, stats: ParseStats): Promise<PubidId | null> {
   const key = `${flavor}\u0000${docid}`;
   if (parseCache.has(key)) {
+    stats.cacheHits++;
     const hit = parseCache.get(key)!;
     parseCache.delete(key);
     parseCache.set(key, hit);
     return hit;
   }
-  const parsed = await parseId(docid, flavor);
+  const parsed = await parseId(docid, flavor, stats);
   if (!parsed.ok && parsed.reason === "engine_unavailable") return null;
   const id = parsed.ok ? parsed.id : null;
   parseCache.set(key, id);
@@ -148,6 +152,7 @@ export async function getDocumentBySlug(db: D1Database, keyText: string): Promis
 export async function identifierCandidateRows(
   db: D1Database,
   q: string,
+  timings?: PhaseTimings,
 ): Promise<{ row: ResolveRow; tier: ResolveTier }[]> {
   const norm = normKey(q);
   const noHyphen = norm.replace(/-/g, "");
@@ -220,6 +225,7 @@ export async function identifierCandidateRows(
   );
 
   const results = await db.batch<ResolveRow>(stmts);
+  timings?.d1(results);
   const out: { row: ResolveRow; tier: ResolveTier }[] = [];
   let slugAdded = false;
   for (let i = 0; i < results.length; i++) {
@@ -253,6 +259,7 @@ async function prefilter(
   refDated: boolean,
   max: number,
   probe: LaneProbe,
+  timings: PhaseTimings,
 ): Promise<Row[]> {
   const dated = safe(() => normKey(ref.toHuman())) ?? "";
   const undatedRender = safe(() => undatedHuman(ref));
@@ -284,6 +291,7 @@ async function prefilter(
   }
   if (!stmts.length) return [];
   const lanes = await db.batch<Row>(stmts);
+  timings.d1(lanes);
   const seen = new Set<string>();
   const rows: Row[] = [];
   for (const lane of lanes) {
@@ -322,10 +330,15 @@ async function confirm(
   refDated: boolean,
   flavor: string,
   rows: Row[],
+  timings: PhaseTimings,
 ): Promise<{ row: Row; match: MatchTier }[]> {
   // The row's own id, read by the grammar that read the input. A row
   // of another family is never a subset match of it.
-  const ids = await Promise.all(rows.map((row) => (row.docid ? parseRow(row.docid, flavor) : null)));
+  const stats = emptyParseStats();
+  const ids = await Promise.all(rows.map((row) => (row.docid ? parseRow(row.docid, flavor, stats) : null)));
+  timings.add("row_parses", stats.grammarsTried);
+  timings.add("row_cache_hits", stats.cacheHits);
+  timings.add("row_engines", stats.enginesLoaded);
   const out: { row: Row; match: MatchTier }[] = [];
   rows.forEach((row, i) => {
     const id = ids[i];
@@ -348,12 +361,17 @@ function likeEscape(s: string): string {
 // plain-text phrases ("quality management systems") use word-tokenized
 // documents_search_fts first (~45ms vs ~330ms on 24-trigram intersection,
 // relaton-api-js#246) and fall back to trigram only when FTS yields no rows.
-async function textLanes(db: D1Database, input: string, limit: number): Promise<{ row: Row; match: MatchTier }[]> {
+async function textLanes(
+  db: D1Database,
+  input: string,
+  limit: number,
+  timings: PhaseTimings,
+): Promise<{ row: Row; match: MatchTier }[]> {
   if (input.length >= MIN_FUZZY) {
     const quoted = `"${input.replace(/"/g, '""')}"`;
     if (/\s/.test(input) && !/[:/]/.test(input)) {
       try {
-        const [subFts, fuzzyFts] = await db.batch<Row>([
+        const ftsLanes = await db.batch<Row>([
           db.prepare(
             `SELECT s.key, s.flavor, s.docid, s.title, s.year
              FROM documents_search_fts f
@@ -369,6 +387,8 @@ async function textLanes(db: D1Database, input: string, limit: number): Promise<
              ORDER BY bm25(documents_search_fts) LIMIT ?`,
           ).bind(quoted, limit),
         ]);
+        timings.d1(ftsLanes);
+        const [subFts, fuzzyFts] = ftsLanes;
         const ftsHits = [
           ...(subFts?.results ?? []).map((row) => ({ row, match: "substring" as const })),
           ...(fuzzyFts?.results ?? []).map((row) => ({ row, match: "fuzzy" as const })),
@@ -378,7 +398,7 @@ async function textLanes(db: D1Database, input: string, limit: number): Promise<
         // Minimal test schemas may omit documents_search_fts — fall through to trigram.
       }
     }
-    const [substring, fuzzy] = await db.batch<Row>([
+    const trigramLanes = await db.batch<Row>([
       db.prepare(
         `SELECT s.key, s.flavor, s.docid, s.title, s.year
          FROM documents_search_trigram t
@@ -394,15 +414,19 @@ async function textLanes(db: D1Database, input: string, limit: number): Promise<
          ORDER BY rank LIMIT ?`,
       ).bind(quoted, limit),
     ]);
+    timings.d1(trigramLanes);
+    const [substring, fuzzy] = trigramLanes;
     return [
       ...(substring?.results ?? []).map((row) => ({ row, match: "substring" as const })),
       ...(fuzzy?.results ?? []).map((row) => ({ row, match: "fuzzy" as const })),
     ];
   }
-  const { results } = await db
+  const substringLane = await db
     .prepare(`SELECT ${COLS} FROM documents_search WHERE docid LIKE ? ESCAPE '\\' LIMIT ?`)
     .bind(`%${likeEscape(input)}%`, limit)
     .all<Row>();
+  timings.d1(substringLane);
+  const { results } = substringLane;
   return (results ?? []).map((row) => ({ row, match: "substring" as const }));
 }
 
@@ -436,23 +460,28 @@ function rank(hits: { row: Row; match: MatchTier }[]): ResolveCandidate[] {
 export async function resolveId(
   db: D1Database,
   input: string,
-  opts: { flavor?: string | null; limit: number; offset?: number },
+  opts: { flavor?: string | null; limit: number; offset?: number; timings?: PhaseTimings },
 ): Promise<ResolveResult> {
+  const timings = opts.timings ?? new PhaseTimings();
   // Identity lookup runs concurrently with grammar parsing, and the engine
   // lanes start as soon as the parse is in — the two D1 batches overlap
   // instead of queueing behind each other (relaton-api-js#295).
-  const idHitsPromise = identifierCandidateRows(db, input);
+  const idHitsPromise = timings.measure("identity", () => identifierCandidateRows(db, input, timings));
   // If the parse throws before the Promise.all below observes it, the
   // identity batch must not surface as an unhandled rejection.
   idHitsPromise.catch(() => undefined);
-  const parsed = await parseId(input, opts.flavor);
+  const parseStats = emptyParseStats();
+  const parsed = await timings.measure("parse", () => parseId(input, opts.flavor, parseStats));
+  timings.add(PARSE_COUNTERS.grammars, parseStats.grammarsTried);
+  timings.add(PARSE_COUNTERS.engines, parseStats.enginesLoaded);
   const view = parsed.ok ? safe(() => ({ hash: parsed.id.toHash(), human: parsed.id.toHuman() })) : null;
 
   const engineHitsPromise: Promise<{ row: Row; match: MatchTier }[]> = parsed.ok && view
     ? (async () => {
         const refDated = view.hash.year != null;
-        const rows = await prefilter(db, parsed.id, refDated, confirmMax(opts.limit), lanesFromParse(input, parsed));
-        return confirm(parsed.id, refDated, parsed.flavor, rows);
+        const rows = await timings.measure("prefilter", () =>
+          prefilter(db, parsed.id, refDated, confirmMax(opts.limit), lanesFromParse(input, parsed), timings));
+        return timings.measure("confirm", () => confirm(parsed.id, refDated, parsed.flavor, rows, timings));
       })()
     : Promise.resolve([]);
 
@@ -462,16 +491,17 @@ export async function resolveId(
     ...engineHits,
     ...idHits.map(({ row, tier }) => ({ row, match: tier })),
   ];
-  if (!hits.length) hits.push(...await textLanes(db, input, TEXT_LANE_POOL));
+  if (!hits.length) hits.push(...await timings.measure("text", () => textLanes(db, input, TEXT_LANE_POOL, timings)));
   const ranked = rank(hits);
   const offset = opts.offset ?? 0;
   const candidates = ranked.slice(offset, offset + opts.limit);
   const nextOffset = offset + opts.limit < ranked.length ? offset + opts.limit : null;
   const next_cursor = nextOffset === null ? null : encodeCursor(String(nextOffset));
-  const realizationsByKey = await multiRealizationFlavorsByKey(
+  const realizationsByKey = await timings.measure("realizations", () => multiRealizationFlavorsByKey(
     db,
     candidates.map((c) => ({ key: c.key, flavor: c.flavor })),
-  );
+    timings,
+  ));
   for (const c of candidates) {
     const r = realizationsByKey.get(c.key);
     if (r) c.realizations = r;

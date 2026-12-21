@@ -3,6 +3,7 @@
 // never turn a good response into a 500 — and both no-op when the binding
 // is absent, so tests and un-configured deployments run without them.
 import type { Env } from "../env";
+import type { TimingTotals } from "./timing";
 
 export interface RequestObservation {
   route: string;
@@ -12,18 +13,35 @@ export interface RequestObservation {
   flavor?: string | null;
   key?: string | null;
   cacheHit?: boolean;
+  cold?: boolean;
+  totals?: TimingTotals;
+}
+
+function cacheLabel(cacheHit: boolean | undefined): string {
+  if (cacheHit === undefined) return "";
+  return cacheHit ? "hit" : "miss";
 }
 
 export function recordRequest(env: Env, obs: RequestObservation): void {
   const dataset = (env as { AE?: AnalyticsEngineDataset }).AE;
   if (!dataset) return;
-  // Index: route (the aggregation key). Blobs: method + key/flavor context.
-  // Doubles: status, duration (ms).
+  // Index: route (the aggregation key). Blobs: method, key, flavor, cold or
+  // warm isolate, edge cache hit or miss. Doubles: status, duration (ms),
+  // grammars tried, engines loaded, D1 duration (ms), D1 rows read
+  // (relaton-api-js#295). New fields go at the end only.
+  const totals = obs.totals;
   try {
     dataset.writeDataPoint({
       indexes: [obs.route],
-      blobs: [obs.method, obs.key ?? "", obs.flavor ?? ""],
-      doubles: [obs.status, Math.round(obs.ms)],
+      blobs: [obs.method, obs.key ?? "", obs.flavor ?? "", obs.cold ? "cold" : "warm", cacheLabel(obs.cacheHit)],
+      doubles: [
+        obs.status,
+        Math.round(obs.ms),
+        totals?.grammarsTried ?? 0,
+        totals?.enginesLoaded ?? 0,
+        totals?.d1Ms ?? 0,
+        totals?.rowsRead ?? 0,
+      ],
     });
   } catch (e) {
     console.error(JSON.stringify({ event: "ae_write_failed", route: obs.route, error: String(e) }));

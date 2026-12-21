@@ -9,6 +9,7 @@ import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from 
 import { normKey } from "../pubid/keys.ts";
 import { decodeCursor, encodeCursor } from "../lib/cursor";
 import { parseSlugRender, resolveId } from "../lib/resolve";
+import { timingsFor } from "../lib/timing";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
@@ -252,6 +253,7 @@ const resolveRoute = createRoute({
 // Resolve answers change only when the index does; a short shared cache
 // absorbs repeated lookups without pinning a stale answer for long.
 const RESOLVE_CACHE = "public, max-age=300";
+const EDGE_HIT_TIMING = 'edge;desc="hit"';
 const PROBE_HEADER = "x-relaton-probe";
 
 v3Routes.openapi(
@@ -273,21 +275,28 @@ v3Routes.openapi(
       if (hit) {
         const served = new Response(hit.body, hit);
         served.headers.set("X-Relaton-Cache", "hit");
+        served.headers.set("Server-Timing", EDGE_HIT_TIMING);
         return served;
       }
     } catch { /* cache unavailable in this runtime — answer from D1 */ }
     const limit = q.limit ?? 10;
+    const timings = timingsFor(c.req.raw);
     const result = await resolveId(c.env.DB, q.q, {
       flavor: q.flavor ?? null,
       limit,
       offset,
+      timings,
     });
     // The contract suite's probes (hourly, fixed inputs) carry this header
     // so they never top the grammar-miss report.
     if (!result.parse_ok && offset === 0 && !c.req.header(PROBE_HEADER)) {
       recordGrammarMiss(c.env, q.q, result.reason ?? "no_grammar", q.flavor ?? null);
     }
-    const headers: Record<string, string> = { "Cache-Control": RESOLVE_CACHE, "X-Relaton-Cache": "miss" };
+    const headers: Record<string, string> = {
+      "Cache-Control": RESOLVE_CACHE,
+      "X-Relaton-Cache": "miss",
+      "Server-Timing": timings.serverTiming(),
+    };
     if (result.next_cursor) {
       const next = new URL(c.req.url);
       next.searchParams.set("cursor", result.next_cursor);
@@ -523,32 +532,38 @@ v3Routes.openapi(collectionRoute, async (c) => {
     if (hit) {
       const served = new Response(hit.body, hit);
       served.headers.set("X-Relaton-Cache", "hit");
+      served.headers.set("Server-Timing", EDGE_HIT_TIMING);
       return served;
     }
   } catch { /* cache unavailable in this runtime — answer from D1 */ }
 
   const filters = { cursor, limit, flavor: q.flavor, year: q.year ?? null, doctype: q.doctype, status: q.status };
+  const timings = timingsFor(c.req.raw);
   // The fuzzy-snippet lane depends only on the query, so it rides in the
   // same round trip as the text search instead of queueing behind it
   // (relaton-api-js#295). Phrase-quoted (wave-1 follow-up): a bare
   // `ISO 9001:2015` reads as an FTS5 column filter and 500s the lane — the
   // resolve endpoint already quotes its MATCH input for the same reason.
   type FuzzyRow = { key: string; flavor: string; docid: string; title: string; highlight: string };
-  const fuzzyPromise: Promise<{ results?: FuzzyRow[] }> = q.q && q.q.length >= 3
-    ? c.env.DB.prepare(
+  const text = q.q;
+  const fuzzyPromise: Promise<{ results?: FuzzyRow[] }> = text && text.length >= 3
+    ? timings.measure("trigram", () => c.env.DB.prepare(
         `SELECT s.key, s.flavor, s.docid, s.title,
                 snippet(documents_search_trigram, -1, '<mark>', '</mark>', '…', 12) AS highlight
          FROM documents_search_trigram t
          JOIN documents_search s ON s.rowid = t.rowid
          WHERE documents_search_trigram MATCH ?
          ORDER BY rank LIMIT ?`,
-      ).bind(ftsPhrase(q.q), limit * 2).all<FuzzyRow>()
+      ).bind(ftsPhrase(text), limit * 2).all<FuzzyRow>().then((lane) => {
+        timings.d1(lane);
+        return lane;
+      }))
     : Promise.resolve({ results: [] });
 
   const [rows, fuzzyMatches] = await Promise.all([
-    q.q
-      ? searchCollectionByText(c.env.DB, { ...filters, q: q.q })
-      : searchCollectionPages(c.env.DB, filters),
+    timings.measure("search", () => text
+      ? searchCollectionByText(c.env.DB, { ...filters, q: text }, timings)
+      : searchCollectionPages(c.env.DB, filters)),
     fuzzyPromise,
   ]);
 
@@ -572,7 +587,11 @@ v3Routes.openapi(collectionRoute, async (c) => {
       .map((m) => ({ key: m.key, flavor: m.flavor, docid: m.docid, title: m.title, highlight: m.highlight }));
   }
 
-  const headers: Record<string, string> = { "Cache-Control": LIST_CACHE, "X-Relaton-Cache": "miss" };
+  const headers: Record<string, string> = {
+    "Cache-Control": LIST_CACHE,
+    "X-Relaton-Cache": "miss",
+    "Server-Timing": timings.serverTiming(),
+  };
   if (hasMore && page.length) {
     const next = new URL(c.req.url);
     next.searchParams.set("cursor", encodeCursor(page[page.length - 1]!.key));

@@ -18,6 +18,7 @@ import { renderVerifyPage } from "./routes/verify";
 import { renderAiPage } from "./routes/ai";
 import { handleMcp } from "./routes/mcp";
 import { logEvent, recordRequest } from "./lib/obs";
+import { isColdIsolate, recordedTimings } from "./lib/timing";
 
 const LLMS_TXT = `# Relaton API — bibliographic data for standards documents
 
@@ -116,16 +117,22 @@ export function createApp(configInput: unknown = {}) {
   // per served response, written outside the response path.
   app.use("*", async (c, next) => {
     const started = Date.now();
+    const cold = isColdIsolate();
     await next();
+    const ms = Date.now() - started;
+    const cacheHeader = c.res.headers.get("X-Relaton-Cache");
     try {
       c.executionCtx.waitUntil(Promise.resolve().then(() =>
         recordRequest(c.env as never, {
           route: routeLabel(c.req.path),
           method: c.req.method,
           status: c.res.status,
-          ms: Date.now() - started,
+          ms,
           flavor: c.req.query("flavor") ?? null,
           key: c.req.query("code") ?? c.req.query("key") ?? null,
+          cold,
+          cacheHit: cacheHeader === null ? undefined : cacheHeader === "hit",
+          totals: recordedTimings(c.req.raw)?.totals(),
         }),
       ));
     } catch {

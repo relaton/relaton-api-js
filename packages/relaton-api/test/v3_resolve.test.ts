@@ -314,6 +314,28 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     }
   });
 
+  it("parses a pubid slug through its canonical render (#253)", async () => {
+    const { body } = await resolve("q=iso%2Fis%2F9001%2Fyear-2015");
+    expect(body.input).toBe("iso/is/9001/year-2015");
+    expect(body.parse_ok).toBe(true);
+    expect(body.flavor).toBe("iso");
+    expect(body.canonical).toBe("ISO 9001:2015");
+    expect(body.reason).toBeNull();
+    expect(body.candidates[0]).toMatchObject({ key: "ISO 9001:2015", match: "exact" });
+  });
+
+  it("keeps no_grammar for a slash input that is not a slug", async () => {
+    const { body } = await resolve("q=not%2Fa%2Fslug");
+    expect(body.parse_ok).toBe(false);
+    expect(body.reason).toBe("no_grammar");
+  });
+
+  it("parses a slug render with the flavor hint as given", async () => {
+    const { body } = await resolve("q=iso%2Fis%2F9001%2Fyear-2015&flavor=iso");
+    expect(body.parse_ok).toBe(true);
+    expect(body.canonical).toBe("ISO 9001:2015");
+  });
+
   it("parses a nist query through the lazy parg engine (#187)", async () => {
     const { body } = await resolve("q=NIST%20SP%20800-53r5&flavor=nist");
     expect(body.parse_ok).toBe(true);

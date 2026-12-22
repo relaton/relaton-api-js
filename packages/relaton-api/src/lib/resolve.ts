@@ -28,6 +28,7 @@ import {
   rootDocument,
   undatedHuman,
   type ParseReason,
+  type ParseResult,
   type ParseStats,
   type PubidId,
 } from "../pubid/engine";
@@ -457,6 +458,19 @@ function rank(hits: { row: Row; match: MatchTier }[]): ResolveCandidate[] {
   return out;
 }
 
+async function parseInputOrSlug(
+  input: string,
+  flavor: string | null | undefined,
+  stats: ParseStats,
+): Promise<{ parsed: ParseResult; parsedText: string }> {
+  const parsed = await parseId(input, flavor, stats);
+  if (parsed.ok || parsed.reason !== "no_grammar") return { parsed, parsedText: input };
+  const slugRender = parseSlugRender(input);
+  if (!slugRender) return { parsed, parsedText: input };
+  const slugParsed = await parseId(slugRender, flavor, stats);
+  return slugParsed.ok ? { parsed: slugParsed, parsedText: slugRender } : { parsed, parsedText: input };
+}
+
 export async function resolveId(
   db: D1Database,
   input: string,
@@ -471,7 +485,7 @@ export async function resolveId(
   // identity batch must not surface as an unhandled rejection.
   idHitsPromise.catch(() => undefined);
   const parseStats = emptyParseStats();
-  const parsed = await timings.measure("parse", () => parseId(input, opts.flavor, parseStats));
+  const { parsed, parsedText } = await timings.measure("parse", () => parseInputOrSlug(input, opts.flavor, parseStats));
   timings.add(PARSE_COUNTERS.grammars, parseStats.grammarsTried);
   timings.add(PARSE_COUNTERS.engines, parseStats.enginesLoaded);
   const view = parsed.ok ? safe(() => ({ hash: parsed.id.toHash(), human: parsed.id.toHuman() })) : null;
@@ -480,7 +494,7 @@ export async function resolveId(
     ? (async () => {
         const refDated = view.hash.year != null;
         const rows = await timings.measure("prefilter", () =>
-          prefilter(db, parsed.id, refDated, confirmMax(opts.limit), lanesFromParse(input, parsed), timings));
+          prefilter(db, parsed.id, refDated, confirmMax(opts.limit), lanesFromParse(parsedText, parsed), timings));
         return timings.measure("confirm", () => confirm(parsed.id, refDated, parsed.flavor, rows, timings));
       })()
     : Promise.resolve([]);

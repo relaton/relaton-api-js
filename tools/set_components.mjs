@@ -26,9 +26,9 @@ if (!TOKEN) {
 const FLAVORS = [
   "iso", "iec", "ieee", "ietf", "itu", "nist", "bsi", "bipm", "jcgm", "jis",
   "gost", "ogc", "w3c", "oasis", "tgpp", "ecma", "iana", "etsi", "ccsds",
-  "cie", "gb", "oiml", "easc", "iala", "iho", "plateau", "un", "xsf",
-  "calconnect", "amca", "ansi", "api", "ashrae", "asme", "astm", "csa",
-  "doi", "evs", "idf", "isbn", "cen_cenelec", "omg",
+  "cie", "calconnect", "gb", "oiml", "easc", "iala", "iho", "plateau", "un", "xsf",
+  "amca", "ansi", "api", "ashrae", "asme", "astm", "csa",
+  "doi", "evs", "idf", "isbn", "cen_cenelec", "omg", "sae", "nema",
 ];
 
 const impls = FLAVORS.map((flavor) => [flavor, grammarImplementation(flavor)]).filter(([, impl]) => impl);

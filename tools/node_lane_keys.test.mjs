@@ -75,6 +75,10 @@ const PINS = [
   ["ashrae", "ASHRAE Standard 16-1983 (RA2009) Errata", {
     undated: "ASHRAESTANDARD16ERRATA",
   }],
+  ["sae", "SAE J3016_202609", { dated: "SAEJ3016_202609", undated: "SAEJ3016", all_parts: "SAEJ3016" }],
+  ["sae", "SAE JA1000/1_199903", { undated: "SAEJA1000/1", all_parts: "SAEJA1000" }],
+  ["nema", "ANSI NEMA C119.5-2024", { dated: "ANSI/NEMAC119.5-2024", undated: "ANSI/NEMAC119.5" }],
+  ["calconnect", "CC 18011:2018", { dated: "CC18011:2018", undated: "CC18011" }],
 ];
 
 for (const [collection, docid, pins] of PINS) {

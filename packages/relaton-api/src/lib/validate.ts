@@ -19,7 +19,7 @@
 // resolve lanes — there is no identifier regex here. The only text
 // handling is the line split and the list-marker strip of a bibliography.
 import { getDocumentBySlug, type ResolveTier } from "./resolve";
-import { parseId } from "../pubid/engine";
+import { editionYearOf, parseId } from "../pubid/engine";
 import { getDocument, getDocumentByDocid, getDocumentByLookupKey, type StorageV2Doc } from "./storage2";
 import { normalizeCode, normKey } from "../pubid/keys.ts";
 import { lanesFromParse, placeholders } from "../pubid/lanes.ts";
@@ -33,21 +33,22 @@ export const MAX_REFERENCES = 50;
 const CONCURRENCY = 10;
 const MAX_ALTERNATIVES = 10;
 
-const KEY_YEAR = "CASE WHEN key GLOB '*[0-9][0-9][0-9][0-9]' THEN CAST(substr(key, -4) AS INTEGER) ELSE -1 END";
+const EDITION_ORDER = "CASE WHEN key GLOB '*_[12][0-9][0-9][0-9][01][0-9]' THEN CAST(substr(key, -6) AS INTEGER) "
+  + "WHEN key GLOB '*[0-9][0-9][0-9][0-9]' THEN CAST(substr(key, -4) AS INTEGER) ELSE -1 END";
 
-function keyYearOf(key: string): number {
-  const m = key.match(/(\d{4})\D*$/);
+function editionOrderOf(key: string): number {
+  const m = key.match(/_([12]\d{3}[01]\d)$/) ?? key.match(/(\d{4})\D*$/);
   return m ? Number(m[1]) : -1;
 }
 
 function newestFirst<T extends { key: string }>(rows: T[]): T[] {
-  return [...rows].sort((a, b) => keyYearOf(b.key) - keyYearOf(a.key));
+  return [...rows].sort((a, b) => editionOrderOf(b.key) - editionOrderOf(a.key));
 }
 
 async function newerSupplement(
-  db: D1Database, supplementKey: string, thisYear: number,
+  db: D1Database, supplementKey: string, thisEdition: number,
 ): Promise<{ key: string; docid: string | null } | null> {
-  const newest = newestFirst(await supplementRows(db, supplementKey)).find((r) => keyYearOf(r.key) > thisYear);
+  const newest = newestFirst(await supplementRows(db, supplementKey)).find((r) => editionOrderOf(r.key) > thisEdition);
   return newest ? { key: newest.key, docid: newest.docid } : null;
 }
 
@@ -162,13 +163,11 @@ async function validateOne(
   // the node-side shim parseComponents.
   const parse = await parseId(reference);
   let canonical: string | null = null;
-  let year: unknown = null;
   if (parse.ok) {
     canonical = (() => { try { return parse.id.toHuman(); } catch { return null; } })();
-    year = parse.id.toHash?.().year ?? null;
   }
   checks.parsed = { ok: parse.ok, canonical };
-  checks.dated = parse.ok ? year != null : null;
+  checks.dated = parse.ok ? editionYearOf(parse.id) != null : null;
 
   // Undated: validate the current edition on the reference's behalf.
   // All held editions stay in `alternatives`; the newest becomes the
@@ -181,7 +180,7 @@ async function validateOne(
     const { results } = await db
       .prepare(
         `SELECT key FROM documents_search WHERE undated_norm IN (${placeholders(undatedKeys)})
-         ORDER BY ${KEY_YEAR} DESC LIMIT ?${undatedKeys.length + 1}`,
+         ORDER BY ${EDITION_ORDER} DESC LIMIT ?${undatedKeys.length + 1}`,
       )
       .bind(...undatedKeys, MAX_ALTERNATIVES)
       .all<{ key: string }>();
@@ -235,17 +234,17 @@ async function validateOne(
        LEFT JOIN documents_search s ON s.key = r.document WHERE r.target IN (?, ?)`,
     ).bind(docid ?? doc.key, doc.key),
   ];
-  const thisYear = keyYearOf(doc.key);
-  const docSupplement = row && thisYear >= 0 ? await storedSupplementKeyOf(docid ?? doc.key, doc.flavor) : null;
-  if (row && thisYear >= 0 && !docSupplement) {
+  const thisEdition = editionOrderOf(doc.key);
+  const docSupplement = row && thisEdition >= 0 ? await storedSupplementKeyOf(docid ?? doc.key, doc.flavor) : null;
+  if (row && thisEdition >= 0 && !docSupplement) {
     statements.push(db.prepare(
-      `SELECT key, docid FROM documents_search WHERE undated_norm = ? AND ${KEY_YEAR} > ? ORDER BY ${KEY_YEAR} DESC LIMIT 1`,
-    ).bind(row.undated_norm, thisYear));
+      `SELECT key, docid FROM documents_search WHERE undated_norm = ? AND ${EDITION_ORDER} > ? ORDER BY ${EDITION_ORDER} DESC LIMIT 1`,
+    ).bind(row.undated_norm, thisEdition));
   }
   const [out, inc, newerRes] = await db.batch(statements);
 
   const newer = docSupplement
-    ? await newerSupplement(db, docSupplement, thisYear)
+    ? await newerSupplement(db, docSupplement, thisEdition)
     : (newerRes?.results?.[0] ?? null) as { key: string; docid: string | null } | null;
   if (newerRes || docSupplement) {
     checks.current = { ok: !newer, latest: newer };

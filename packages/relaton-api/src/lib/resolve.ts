@@ -23,6 +23,7 @@ import { encodeCursor } from "./cursor";
 import { lanesFromParse, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import {
   componentsOf,
+  editionYearOf,
   emptyParseStats,
   parseId,
   rootDocument,
@@ -492,7 +493,7 @@ export async function resolveId(
 
   const engineHitsPromise: Promise<{ row: Row; match: MatchTier }[]> = parsed.ok && view
     ? (async () => {
-        const refDated = view.hash.year != null;
+        const refDated = editionYearOf(parsed.id) != null;
         const rows = await timings.measure("prefilter", () =>
           prefilter(db, parsed.id, refDated, confirmMax(opts.limit), lanesFromParse(parsedText, parsed), timings));
         return timings.measure("confirm", () => confirm(parsed.id, refDated, parsed.flavor, rows, timings));

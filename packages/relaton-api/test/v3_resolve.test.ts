@@ -220,6 +220,29 @@ describe("parseId (worker entries of @pubid/pubid)", { timeout: 120_000 }, () =>
   });
 });
 
+describe("parseId without a hint for sae, nema, calconnect and ansi ids (#253)", { timeout: 120_000 }, () => {
+  it.each([
+    ["SAE J3016_202609", "sae"],
+    ["SAE J3016", "sae"],
+    ["ANSI/NEMA C119.5-2024", "nema"],
+    ["ANSI NEMA C119.5-2024", "nema"],
+    ["ANSI NEMA C119.5", "nema"],
+    ["CC 18011", "calconnect"],
+    ["CC 18011:2018", "calconnect"],
+    ["ANSI/UL 4600", "ansi"],
+    ["ANSI/IEEE C63.4", "ieee"],
+    ["GB/T 20223-2006", "gb"],
+    ["ANSI/AMCA 210-16", "amca"],
+    ["ANSI X126.1997", "ieee"],
+  ])("parses %s with the %s grammar", async (q, flavor) => {
+    expect(await parseId(q)).toMatchObject({ ok: true, flavor });
+  });
+
+  it("keeps no_grammar for a UL id", async () => {
+    expect(await parseId("UL 62368-1")).toEqual({ ok: false, reason: "no_grammar" });
+  });
+});
+
 describe("recordGrammarMiss", () => {
   it("writes one grammar_miss datapoint with the input, reason, hint and input length", () => {
     const points: AnalyticsEngineDataPoint[] = [];
@@ -246,6 +269,30 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     expect(body.parse_ok).toBe(true);
     const hit = body.candidates.find((c) => c.key === "JIS B 0001:2019/AMENDMENT 1:2021");
     expect(hit?.match).toBe("undated");
+  });
+
+  it("resolves an undated SAE id to every edition, newest first (#253)", async () => {
+    await ingest("sae", [
+      { key: "SAE J3016_202104", type: "SAE", year: "2021", title: "Taxonomy for Driving Automation" },
+      { key: "SAE J3016_202609", type: "SAE", year: "2026", title: "Taxonomy for Driving Automation" },
+    ]);
+    const { body } = await resolve("q=SAE%20J3016");
+    expect(body).toMatchObject({ parse_ok: true, flavor: "sae" });
+    expect(body.candidates.map((c) => [c.key, c.match])).toEqual([
+      ["SAE J3016_202609", "undated"],
+      ["SAE J3016_202104", "undated"],
+    ]);
+  });
+
+  it("resolves both spellings of a NEMA id to the stored record (#253)", async () => {
+    await ingest("nema", [
+      { key: "ANSI NEMA C119.5-2024", type: "NEMA", year: "2024", title: "Insulation-Piercing Connector Systems" },
+    ]);
+    for (const q of ["ANSI NEMA C119.5-2024", "ANSI/NEMA C119.5-2024"]) {
+      const { body } = await resolve(`q=${encodeURIComponent(q)}`);
+      expect(body, q).toMatchObject({ parse_ok: true, flavor: "nema" });
+      expect(body.candidates[0], q).toMatchObject({ key: "ANSI NEMA C119.5-2024", match: "exact" });
+    }
   });
 
   it("resolves a dated id: parse + exact candidate first", async () => {

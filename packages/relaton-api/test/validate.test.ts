@@ -202,6 +202,42 @@ describe("POST /v3/validate", () => {
     expect(r.messages.join(" ")).toMatch(/the current edition is ISO 99999:2021/);
   });
 
+  describe("SAE editions with a year-month stamp (#253)", () => {
+    beforeAll(async () => {
+      const editions = [
+        ["SAE J1939_199912", 1999, "SAEJ1939"],
+        ["SAE J1939_202306", 2023, "SAEJ1939"],
+        ["SAE J3161", null, "SAEJ3161"],
+        ["SAE J3161_202203", 2022, "SAEJ3161"],
+      ] as const;
+      for (const [key, year, undated] of editions) {
+        await insertLaneRow(env.DB, { key, flavor: "sae", year, norm: key.replace(" ", ""), undated, allParts: undated });
+      }
+    });
+
+    it("validates a dated reference against its own edition", async () => {
+      const r = await one("SAE J1939_199912");
+      expect(r.checks.dated).toBe(true);
+      expect(r.checks.resolved.key).toBe("SAE J1939_199912");
+      expect(r.checks.current).toMatchObject({ ok: false, latest: { key: "SAE J1939_202306" } });
+    });
+
+    it("finds no newer edition for the newest one", async () => {
+      const r = await one("SAE J1939_202306");
+      expect(r.verdict).toBe("ok");
+      expect(r.checks.current).toMatchObject({ ok: true, latest: null });
+    });
+
+    it.each([
+      ["SAE J1939", ["SAE J1939_202306", "SAE J1939_199912"]],
+      ["SAE J3161", ["SAE J3161_202203", "SAE J3161"]],
+    ])("validates the newest edition for the undated reference %s", async (reference, editions) => {
+      const r = await one(reference);
+      expect(r.checks.resolved).toMatchObject({ key: editions[0], alternatives: editions });
+      expect(r.checks.current).toMatchObject({ ok: true, latest: null });
+    });
+  });
+
   it("fails a line that is only a list marker", async () => {
     const r = await one("[4]");
     expect(r.verdict).toBe("error");

@@ -116,6 +116,7 @@ const ENGINE_FACTORIES: [string, () => Promise<unknown>][] = [
   ["ecma", wasmEngine(ecmaWorkerGrammarImplementation)],
   ["iana", wasmEngine(ianaWorkerGrammarImplementation)],
   ["cie", wasmEngine(cieWorkerGrammarImplementation)],
+  ["calconnect", registryEngine("calconnect")],
   ["gb", wasmEngine(gbWorkerGrammarImplementation)],
   ["easc", wasmEngine(eascWorkerGrammarImplementation)],
   ["iala", wasmEngine(ialaWorkerGrammarImplementation)],
@@ -132,7 +133,12 @@ const ENGINE_FACTORIES: [string, () => Promise<unknown>][] = [
   ["etsi", wasmEngine(etsiWorkerGrammarImplementation)],
   ["ccsds", wasmEngine(ccsdsWorkerGrammarImplementation)],
   ["ieee", () => ieeeWorkerGrammarImplementation({ wasm })],
+  ["sae", registryEngine("sae")],
+  ["nema", registryEngine("nema")],
+  ["ansi", registryEngine("ansi")],
 ];
+
+const LAST_RESORT_FLAVOR = "ansi";
 
 const readyEngines = new Map<string, GrammarImpl>();
 const loadingEngines = new Map<string, Promise<GrammarImpl | undefined>>();
@@ -214,6 +220,14 @@ function leadingToken(key: string): string {
   return /^[A-Z]+/.exec(key)?.[0] ?? "";
 }
 
+function startsWithPublisher(renderKey: string, publisherToken: string): boolean {
+  return publisherToken.length >= 2 && renderKey.startsWith(publisherToken);
+}
+
+function equalsWithoutSlashes(renderKey: string, inputKey: string): boolean {
+  return renderKey.replaceAll("/", "") === inputKey;
+}
+
 type Accepted = { ok: true; flavor: string; id: PubidId };
 
 function renderAgreement(input: string) {
@@ -226,7 +240,7 @@ function renderAgreement(input: string) {
       if (!id) return null;
       const keys = renderKeys(id);
       if (keys.includes(inputKey)) return { ok: true, flavor, id };
-      if (!fallback && lead.length >= 2 && keys.some((key) => key.startsWith(lead))) {
+      if (!fallback && keys.some((key) => startsWithPublisher(key, lead) || equalsWithoutSlashes(key, inputKey))) {
         fallback = { ok: true, flavor, id };
       }
       return null;
@@ -254,9 +268,6 @@ function cacheParseId(cacheKey: string, result: ParseResult): ParseResult {
 // input: permissive grammars read foreign ids (ASHRAE reads
 // `IEEE 802.11-2020`, IANA reads any single word), and a confident wrong
 // parse is worse than a miss.
-//   pass 1: the render normalizes back to the input;
-//   pass 2: the render starts with the input's publisher spelling
-//           (e.g. a `/Amd.1` input whose render is `/Amd 1`).
 export async function parseId(input: string, flavor?: string | null, stats?: ParseStats): Promise<ParseResult> {
   const cacheKey = `${flavor ?? ""}\u0000${input}`;
   if (parseIdCache.has(cacheKey)) {
@@ -277,6 +288,7 @@ export async function parseId(input: string, flavor?: string | null, stats?: Par
   const gate = renderAgreement(input);
   let anyEngineFailed = false;
   for (const [f] of ENGINE_FACTORIES) {
+    if (f === LAST_RESORT_FLAVOR && gate.result().ok) continue;
     const engine = await engineFor(f, stats);
     if (!engine.impl) {
       anyEngineFailed ||= engine.failed;
@@ -338,6 +350,12 @@ export function componentsOf(id: PubidId): Components {
     number: hash.number != null ? String(hash.number) : null,
     part,
   };
+}
+
+/** The edition year of an identifier, from its `year` or its year-month `date` (SAE); null when undated. */
+export function editionYearOf(id: PubidId): string | number | null {
+  const hash = id.toHash() as { year?: string | number; date?: { year?: number } };
+  return hash.year ?? hash.date?.year ?? null;
 }
 
 // The model's human render with the edition year removed: the identity

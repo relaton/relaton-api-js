@@ -13,6 +13,7 @@ import { emptyTally, tallyRow, type StoredLaneKeys } from "../lib/lane_key_chang
 import { workerLaneKeys } from "../pubid/lanes";
 import { tokenMatches } from "../lib/admin_auth";
 import { digestOf } from "../lib/store_protocol";
+import { WARM_MAX_IDENTIFIERS, remoteCacheStatus, warmRemoteEntries } from "../remote/warm";
 import {
   projectClassifications,
   projectContributors,
@@ -453,6 +454,29 @@ adminRoutes.post("/admin/store-generation/bump", async (c) => {
   ]);
   const head = await c.env.DB.prepare(`SELECT MAX(seq) AS seq FROM store_journal`).first<{ seq: number | null }>();
   return c.json({ generation: next, seq: head?.seq ?? null });
+});
+
+// Remote-cache warming (relaton-api-js#308). The remote cache's write path has
+// no public surface — nothing a client sends is ever stored — so this is the
+// operator's way in: a list of identifiers of an allowlisted namespace, each
+// fetched and stored exactly as a cold read would. There is no URL parameter
+// and no payload to store: only an adapter of this build can reach an
+// upstream, and only for the namespace it owns. With no identifiers it is the
+// cache's status probe: the namespaces on, the row and byte counts, and the
+// per-host breaker state.
+adminRoutes.post("/admin/remote-fetch", async (c) => {
+  if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
+    return c.text("Forbidden.", 403);
+  }
+  const body = await c.req.json<{ identifiers?: unknown }>().catch(() => ({}) as { identifiers?: unknown });
+  const identifiers = Array.isArray(body.identifiers)
+    ? body.identifiers.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+    : [];
+  if (identifiers.length > WARM_MAX_IDENTIFIERS) {
+    return c.text(`at most ${WARM_MAX_IDENTIFIERS} identifiers per request (got ${identifiers.length}).`, 400);
+  }
+  const warmed = await warmRemoteEntries(c.env, identifiers);
+  return c.json({ warmed, cache: await remoteCacheStatus(c.env) });
 });
 
 async function putBlobs(bucket: R2Bucket, blobs: Record<string, string>, concurrency = 25): Promise<void> {

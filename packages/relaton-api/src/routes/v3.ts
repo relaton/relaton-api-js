@@ -25,6 +25,7 @@ import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
 import { ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
 import { recordGrammarMiss } from "../lib/obs";
+import { readRemoteDocument, REMOTE_RETRY_AFTER_SECONDS, REMOTE_UNAVAILABLE_PROBLEM_TYPE } from "../remote/read";
 import { CITE_STYLES, isCiteStyle, renderCitation } from "../lib/cite";
 import { MAX_REFERENCES, reportMarkdown, splitReferences, validateReferences } from "../lib/validate";
 import { RESOLVE_FLAVORS } from "../pubid/engine";
@@ -48,9 +49,67 @@ const YAML_TYPE = "application/yaml";
 
 const IMMUTABLE = "public, max-age=31536000, immutable";
 
-function problem(c: any, status: number, title: string, detail?: string) {
+function problem(c: any, status: number, title: string, detail?: string, headers: Record<string, string> = {}) {
   return c.json({ type: "about:blank", title, status, ...(detail ? { detail } : {}) }, status as 400, {
     "content-type": "application/problem+json",
+    ...headers,
+  });
+}
+
+// The remote cache (relaton-api-js#308): a key no dataset document answers may
+// be a remote identity — a DOI today — that this Worker fetched, validated and
+// stored on an earlier request. The dataset always wins, so this runs only on
+// a dataset miss, and answers nothing at all when the cache is off or the key
+// is not a remote key.
+async function remoteDocumentResponse(
+  c: any,
+  keyText: string,
+  representation: string | null,
+  flavorHint: string | null,
+): Promise<Response | null> {
+  let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+  try {
+    waitUntil = (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise);
+  } catch { /* no execution context — no background revalidation */ }
+  const timings = timingsFor(c.req.raw);
+  const outcome = await timings.measure("remote", () => readRemoteDocument({
+    env: c.env,
+    keyText,
+    representation,
+    ifNoneMatch: c.req.header("If-None-Match"),
+    method: c.req.method === "HEAD" ? "HEAD" : "GET",
+    flavorHint,
+    ...(waitUntil ? { waitUntil } : {}),
+    timings,
+  }));
+
+  if (outcome.kind === "not_applicable") return null;
+  if (outcome.kind === "document") {
+    if (outcome.status === 304) return c.body(null, 304, outcome.headers);
+    const serverTiming = timings.serverTiming();
+    const headers = { ...outcome.headers, ...(serverTiming ? { "Server-Timing": serverTiming } : {}) };
+    if (c.req.method === "HEAD" || outcome.body === null) return c.body(null, 200, headers);
+    // A document outcome is only built for a negotiated representation.
+    return c.body(outcome.body, 200, { ...headers, "Content-Type": representation ?? JSON_TYPE });
+  }
+  if (outcome.kind === "not_found") {
+    return problem(c, 404, "Not Found", outcome.detail, outcome.headers);
+  }
+  if (outcome.kind === "not_acceptable") {
+    return problem(c, 406, "Not Acceptable", outcome.detail);
+  }
+  // An upstream that cannot answer, with nothing stored to fall back on: a
+  // retryable 503, so a consumer backs off (or asks its own flavor path)
+  // rather than reading it as "no such document". The failure itself is a
+  // `remote_cache` datapoint and log line (src/remote/observe.ts).
+  return c.json({
+    type: REMOTE_UNAVAILABLE_PROBLEM_TYPE,
+    title: "Remote source unavailable",
+    status: 503,
+    detail: outcome.detail,
+  }, 503, {
+    "content-type": "application/problem+json",
+    "Retry-After": String(REMOTE_RETRY_AFTER_SECONDS),
   });
 }
 
@@ -132,11 +191,12 @@ const keyRoute = createRoute({
     }),
   },
   responses: {
-    200: { description: "The document in the negotiated representation", content: { "*/*": { schema: z.any() } } },
+    200: { description: "The document in the negotiated representation. A dataset document answers first; a key of a remote namespace (a DOI, behind the remote cache's allowlist) answers the item this API fetched, validated and stored from the upstream, with its provenance headers", content: { "*/*": { schema: z.any() } } },
     304: { description: "Not modified (ETag match)" },
     400: { description: "Invalid publication_date_before/after (not a valid YYYY-MM-DD date)", content: { "application/problem+json": { schema: z.any() } } },
-    404: { description: "Unknown key, unknown flavor realization, or no edition in the requested publication date range", content: { "application/problem+json": { schema: z.any() } } },
+    404: { description: "Unknown key, unknown flavor realization, or no edition in the requested publication date range. A remote-cached key answers 404 here too — a source-confirmed miss, or a namespace this deployment does not parse", content: { "application/problem+json": { schema: z.any() } } },
     406: { description: "XML requested but no bibdata XML is stored (or the answer is a synthesized all-parts/undated/date-range representation), or an Accept header names only unsupported types", content: { "application/problem+json": { schema: z.any() } } },
+    503: { description: "The remote cache is enabled for this key's namespace, nothing is stored for it, and the upstream could not answer. Retry after Retry-After", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
 
@@ -538,7 +598,18 @@ v3Routes.openapi(keyRoute, async (c) => {
         }
         if (!doc) {
           const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText));
-          if (!work) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
+          if (!work) {
+            // No dataset document: the remote cache may hold this identity
+            // (and may fetch it now), else the key is unknown as before.
+            const remote = await remoteDocumentResponse(
+              c,
+              keyText,
+              negotiate(c.req.header("Accept"), format),
+              requestedFlavor ?? null,
+            );
+            if (remote) return remote;
+            return problem(c, 404, "Not Found", `unknown key ${keyText}`);
+          }
           primaryFlavor = work.flavor;
           if (requestedFlavor) {
             doc = requestedFlavor === work.flavor ? work : await getRealization(c.env.DB, work.key, requestedFlavor);

@@ -9,7 +9,7 @@ can deploy its own instance of this API — see [Deploying your own](#deploying-
 | Endpoint | Purpose |
 |---|---|
 | `GET /` | Landing page with live coverage stats and a search demo |
-| `GET /v3/documents/{key}` | One document by key — `Accept: application/json` (default) / `application/relaton+xml` / `application/yaml`; strong ETag + immutable caching, `If-None-Match` → 304, HEAD; unknown keys fall back through normalized tokens (case/spacing/hyphens). `<base> (all parts)` serves the synthesized all-parts aggregate; an undated key serves the most-recent-reference form of its edition; `publication_date_before=` / `publication_date_after=` (YYYY-MM-DD) select an edition by publication date |
+| `GET /v3/documents/{key}` | One document by key — `Accept: application/json` (default) / `application/relaton+xml` / `application/yaml`; strong ETag + immutable caching, `If-None-Match` → 304, HEAD; unknown keys fall back through normalized tokens (case/spacing/hyphens). `<base> (all parts)` serves the synthesized all-parts aggregate; an undated key serves the most-recent-reference form of its edition; `publication_date_before=` / `publication_date_after=` (YYYY-MM-DD) select an edition by publication date. A key no dataset document answers may be a **remote-cache** identity (a DOI, when its namespace is allowlisted — see [Remote cache](#remote-cache)): the answer is the item this API fetched, validated and stored from the upstream, served with `X-Relaton-Remote-*` provenance headers |
 | `GET /v3/documents?q=&flavor=&doctype=&status=&year=&cursor=&limit=` | Key-ordered search with cursor paging (`Link: rel="next"`, `next_cursor`); RFC 9457 problem+json errors. `q` matches a substring of the primary identifier or the main title, in any script and any letter case, through the trigram index. The `fuzzy_hits` lane adds normalized-token matches |
 | `GET /v3/documents/keys?flavor=&cursor=&limit=` | Every document key of one flavor, key-ordered, up to 50,000 a page (default 10,000) → `{keys, next_cursor, total}`. Each key resolves at `/v3/documents/{key}`; `total` is `doc_count` of `/v3/flavors`, which every ingest keeps equal to the rows of the flavor. Strong ETag, `If-None-Match` → 304, `Cache-Control: public, max-age=300`. Use it for sitemaps (#215) |
 | `GET /v3/search?q=&flavor=&doctype=&status=&year=&semantic=&cursor=&limit=` | Relevance-ranked hybrid search: identifier pin, then keyword (bm25) + trigram + semantic lanes fused by weighted RRF, per-lane ranks on every item — see [the rank contract](docs/search-rank-contract.md) |
@@ -21,6 +21,7 @@ can deploy its own instance of this API — see [Deploying your own](#deploying-
 | `GET /openapi.json`, `GET /docs` | OpenAPI 3.1 spec + Scalar UI |
 | `POST /graphql` | GraphQL across all flavors (`document`, `documents(code/flavor/title/year/doctype, first/after)`, `flavors`, `version`); GraphiQL playground at GET `/graphql` |
 | `POST /admin/ingest/:flavor` | Chunked ingestion (Bearer `ADMIN_TOKEN`) |
+| `POST /admin/remote-fetch` | Warm the remote cache (Bearer `ADMIN_TOKEN`): `{"identifiers": ["10.1002/9781118653128", …]}` → per-identifier outcome plus the cache's size and per-host load. The only way in besides a cold read; there is no public write |
 
 The public API is read-only and requires no authentication.
 
@@ -217,6 +218,140 @@ gh variable set RELATON_GEM --repo <org>/<repo> --body "git:https://github.com/r
 - Publication date ranges (`?publication_date_before=YYYY-MM-DD` exclusive, `?publication_date_after=YYYY-MM-DD` inclusive; an invalid value is 400 problem+json) select an edition of the key: rows of the key's `undated_norm` family lane whose `year` is inside the range (before: `year > before's year` excluded; after: `year < after's year` excluded), newest first, then the first whose published `at` satisfies the full-date bounds (a dated query key is first restricted to its own identifier year). The selected record gets `filter_item_by_date` applied: relations whose date falls outside the range are dropped, non-published dates at/after the before cut-off are removed, and a withdrawn stage 95.99 rewinds to 60.60 when every `obsoletedBy` successor postdates the cut-off. Reduced fidelity: relation dates fall back to a `:<year>` in the primary docid/formattedref as Jan 1 (no month/day); partial stored dates (`2014-04`) read as the first of the month/year; the family is the `undated_norm` lane, not the gem's full pubid subset match (no partless-to-parts widening, no base-chain/copublisher matching); a query key whose derived lane keys match no family rows is a 404; `keep_year` is not exposed. Undated keys under a range are served in the most-recent-reference form, as in the gem.
 - Transformed answers (all parts, undated keys, publication date ranges, and the `filter_item_by_date` edit) are JSON/YAML only: XML requests answer 406 because no transformed bibdata XML blob exists. Their edge-cache entries are tagged with the transform so they never collide with the stored document's answer.
 
+## Remote cache
+
+A key no dataset document answers may still be an identity this API can answer
+itself: a **shared read-through cache** for fetch results that are not curated
+datasets, starting with DOI (relaton-api-js#308). The motivation is the fleet's
+compile traffic — one Wiley book DOI carries 25 `has-part` relations, so a cold
+fetch costs a client five slow upstream calls, and every client paid them
+separately (metanorma/metanorma-pdfa#196, relaton/relaton#907).
+
+**Off by default.** Three `vars` gate it, and a default deployment sets none of them:
+
+| Var | Meaning |
+|---|---|
+| `REMOTE_CACHE_NAMESPACES` | the namespace allowlist, comma-separated (`doi`). Absent or empty = off: every key answers from the dataset alone, as before |
+| `REMOTE_CACHE_DISABLED` | the kill switch: any truthy value turns reads *and* writes off, without touching the allowlist |
+| `REMOTE_CACHE_READ_ONLY` | serve-only mode: stored entries answer, nothing is fetched and nothing is written |
+
+### Read path
+
+`GET /v3/documents/{key}` resolves a **dataset document first**, then a
+remote-cache entry:
+
+- Keys are **canonicalized before any lookup**: `doi:10.1002/9781118653128`,
+  `https://doi.org/10.1002/9781118653128`, `http://dx.doi.org/…` and the bare
+  `10.1002/9781118653128` are one entry, and a DOI is lower-cased (it is
+  case-insensitive). A miss on one spelling can never be cached for another.
+- JSON (default), `application/relaton+xml` and `application/yaml`; one strong
+  ETag per representation, `If-None-Match` → `304`, `HEAD` with headers only.
+- `Cache-Control: public, max-age=<fresh window left>, stale-while-revalidate=<stale window left>`.
+- Provenance: `X-Relaton-Cache` (`hit` | `stale` | `miss` | `negative`),
+  `X-Relaton-Remote-Namespace`, `X-Relaton-Remote-Age` (seconds since the item
+  was fetched), `X-Relaton-Flavor`, and — on a stale answer —
+  `Warning: 110 - "Response is stale"` plus `X-Relaton-Remote-Stale-Reason`.
+- A **source-confirmed miss** answers the ordinary 404 problem with
+  `X-Relaton-Cache: negative`. An upstream that cannot answer, with nothing
+  stored, answers `503` + `Retry-After: 60` and the problem type
+  `https://api.relaton.org/problems/remote-unavailable` — never a 404, so a
+  consumer falls back to its own flavor path instead of caching "not found".
+- A stale entry answers immediately and revalidates in the background, so a slow
+  or failing upstream never turns a cached document into a 503.
+
+### Write path
+
+Server-side only: nothing a client sends is ever stored, and there is no URL
+parameter — only an adapter of this build can reach an upstream, and only for the
+namespace it owns. On a miss the Worker fetches `doi.org/ra/{doi}` for the
+registration agency, `api.crossref.org/works/{doi}` for the work, and then in
+parallel the three enrichments the Ruby gem performs: the related works' titles
+in **one batched lookup per 20 relations** (`filter=doi:…&select=DOI,title`) where
+the gem spends a request per relation, the parent book of a book part, and the
+publisher location of a chapter. Each enrichment runs inside its own failure —
+one that fails leaves the field out instead of failing the fetch
+(relaton/relaton#907).
+
+`POST /admin/remote-fetch` is the operator's door: a list of identifiers, each
+fetched and stored exactly as a cold read would, and the cache's status (row and
+byte counts, per-host breaker state) in the same answer.
+
+Guard rails, all in `src/remote/upstream.ts`:
+
+- a 6 s per-attempt timeout inside a 15 s per-fetch budget;
+- at most 3 attempts, retried only on a throttle, a 5xx or a transport failure
+  (a 4xx is an answer), with the upstream's own `Retry-After` — delta-seconds
+  only — or `X-Rate-Limit-Interval` as the backoff. A `Retry-After` longer than
+  2 s is obeyed by abandoning the call rather than retrying inside it;
+- per-host concurrency 3 (Crossref) and 2 (doi.org) with a 100 ms minimum gap,
+  so a burst of cold keys cannot fan out into a burst against one host;
+- a per-host circuit breaker: 5 consecutive failures open it for 30 s, then one
+  probe goes through;
+- concurrent misses of one key share a single upstream fetch.
+
+**Identity validation.** Only a validated, identity-matching item is stored: the
+Crossref payload's DOI must equal the requested DOI, the built item must claim
+it as a `DOI` docidentifier, and the item must pass the relaton model
+(`parseItem`). Anything else stores nothing and answers 503.
+
+### Storage and TTL
+
+Migration `0023_remote_cache.sql`. D1 holds **metadata only**: namespace,
+canonical key, status (`ok`/`not_found`), flavor, reason, model version, grammar
+hash, upstream `ETag`/`Last-Modified`, `fetched_at`, `valid_until`, `stale_until`,
+source URL, content hash and payload bytes. R2 holds the normalized item JSON —
+which *is* the JSON representation, so its sha256 is that representation's ETag —
+and the generated XML, at `remote/<namespace>/<sha256 of the identifier>.{json,xml}`:
+the convention a dataset document's blob uses, and equally evictable.
+
+TTL per namespace. DOI: **6 h fresh, a 30-day stale window, 1 h negative** (an
+expired miss is asked about again, never repeated — a negative entry has no stale
+window). An upstream `Cache-Control: max-age` is honored within 60 s to 7 days.
+
+**Invalidation is by version, not by deletion.** Every row carries the relaton
+model version (the schema pin `relaton` ships) and its adapter's grammar hash; an
+entry produced under another one is not servable and is refetched. A mapping
+revision (`DOI_GRAMMAR_VERSION`), a relaton-ts bump or a model change therefore
+invalidates the namespace on the next read, and nothing is dropped blindly.
+
+### Adapters
+
+`src/remote/adapters/`: `doi` today, mapping a Crossref work field for field as
+the Ruby gem's `Relaton::Doi::Parser` does (the type and relation tables, the
+title/subtitle/short split, the DOI/ISBN/ISSN identifiers with the `issn.<type>`
+spelling, the source URIs, the contributor set, the place split, the extent, the
+series, the medium, the `ext` doctype) — so a cached item and a gem-built item
+are the same record to a client. A **DataCite** DOI is a miss, not a *cached*
+miss: it answers 404 and stores nothing, so a real DOI is never poisoned as
+absent. A new upstream (DataCite, ISBN, an expensive flavor lookup) is a
+namespace + adapter entry and no route change.
+
+### Remote cache metrics
+
+One Analytics Engine datapoint per remote event, under the index
+`remote_cache`: `blob1` = event (`hit`, `stale`, `miss`, `negative`,
+`negative_expired`, `not_modified`, `unsupported`, `upstream_error`,
+`identity_rejected`, `revalidate_failed`, `r2_miss`), `blob2` = namespace,
+`blob3` = the upstream host, `blob4` = the reason, `blob5` = the key (capped at
+128 chars); `double1` = 1, `double2` = upstream ms, `double3` = payload bytes,
+`double4` = cache age in seconds, `double5` = upstream calls, `double6` =
+retries, `double7` = the 304 flag, `double8` = the stale-serve flag.
+
+```sql
+SELECT blob1 AS event, SUM(_sample_interval) AS n,
+       quantileWeighted(0.95, double2, _sample_interval) AS upstream_p95,
+       SUM(double5 * _sample_interval) / SUM(_sample_interval) AS calls_per_read
+FROM relaton_api_requests
+WHERE index1 = 'remote_cache' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY event ORDER BY n DESC;
+```
+
+The two alert-worthy signals are a sustained `upstream_error` /
+`revalidate_failed` rate (the upstream, or our budget for it, is in trouble) and
+a growing `negative` count (a negative cache filling up). Either is a reason to
+set `REMOTE_CACHE_DISABLED=1` and read `POST /admin/remote-fetch` for the row and
+byte counts and the per-host breaker state.
+
 ## Observability
 
 Every served response writes one Analytics Engine datapoint (dataset
@@ -336,6 +471,7 @@ dropped count means its ingest wave did not finish — re-run
 
 ## Runbook
 
+- **Remote cache off** — set `REMOTE_CACHE_DISABLED: "1"` in `wrangler.jsonc` `vars` and deploy. Reads and writes stop at once; the D1 rows and R2 blobs stay (nothing is deleted), so clearing the var resumes serving them. `REMOTE_CACHE_READ_ONLY: "1"` is the middle state: stored entries answer, no upstream is called. Sizes and breaker state: `POST /admin/remote-fetch` with an empty body.
 - **Rollback** — `npx wrangler rollback list` / `npx wrangler rollback <version>`; a bad deploy is reverted without touching D1/R2.
 - **Re-ingest a flavor** — `relaton-api ingest <flavor> --v2` (live producer; resumable with `--from-chunk N`, probeable with `--limit`). The wave's reconcile deletes rows it never re-stamped, so a partial run is safe; only a *completed* wave stamps `final`.
 - **Rotate ADMIN_TOKEN** — `npx wrangler secret put ADMIN_TOKEN`, then mirror it in the consuming deployment's secret store (`gh secret set` there). The admin routes reject on mismatch; reads are unaffected.

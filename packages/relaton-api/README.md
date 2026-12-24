@@ -10,7 +10,10 @@ W3C, 3GPP, …).
 ## Surfaces
 
 - **REST v3** — `/v3/documents/{key}` (content negotiation: JSON, Relaton XML,
-  YAML; strong ETags, version-stamped edge caching), `/v3/documents`
+  YAML; strong ETags, version-stamped edge caching; a dataset document first,
+  then a **remote-cache** entry — a DOI this API fetched, validated and stored
+  itself, behind the `REMOTE_CACHE_*` vars, see the repository README),
+  `/v3/documents`
   (key-ordered cursor paging with filters), `/v3/documents/keys` (every key
   of a flavor in large pages, with its `doc_count`), `/v3/resolve` (identifier string
   → pubid parse + ranked candidate keys; types `ResolveResponse` /
@@ -43,6 +46,9 @@ the pubid ruby gem:
 
 ```ts
 import { normKey, undatedKey, allPartsKey, deriveKeys, canonicalize } from "@relaton/api";
+// The remote cache's key contract: the one key a DOI is stored under, from any
+// of its spellings (`doi:…`, a doi.org URL, a bare DOI).
+import { canonicalizeRemoteKey } from "@relaton/api";
 ```
 
 Identifier grammar extensions come from [`@pubid/pubid`](https://www.npmjs.com/package/@pubid/pubid).

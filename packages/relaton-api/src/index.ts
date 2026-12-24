@@ -33,6 +33,11 @@ export {
   ResolveResponseSchema,
 } from "./routes/resolve_schema.ts";
 export type { ResolveCandidate, ResolveQuery, ResolveResponse } from "./routes/resolve_schema.ts";
+// The remote cache's key contract (relaton-api-js#308): a consumer that keeps
+// its own cache derives the same canonical key the API stores an entry under,
+// so `doi:…`, a doi.org URL and a bare DOI are one entry on both sides.
+export { canonicalizeRemoteKey, doiOf, type RemoteKey } from "./remote/keys.ts";
+export { remoteCachePolicy, type RemoteCachePolicy, type RemoteTtlPolicy } from "./remote/config.ts";
 
 export interface RelatonApi {
   app: ReturnType<typeof createApp>;

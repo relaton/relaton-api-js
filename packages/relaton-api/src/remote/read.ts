@@ -185,7 +185,12 @@ export async function readRemoteDocument(req: RemoteReadRequest): Promise<Remote
     const staleUntil = Date.parse(current.staleUntil);
     if (at < validUntil) {
       const served = await storedDocumentOf(req, key, current, at, "hit");
-      if (served) return served;
+      if (served) {
+        if (served.kind === "document" && served.status === 200) {
+          observe(req.env, key, "hit", { cacheAgeSeconds: ageSeconds(current, at) });
+        }
+        return served;
+      }
     } else if (at < staleUntil) {
       // Stale-while-revalidate: answer now, refresh in the background, and
       // never let the upstream's failure reach this response.
@@ -197,7 +202,12 @@ export async function readRemoteDocument(req: RemoteReadRequest): Promise<Remote
         grammarHash,
       );
       const served = await storedDocumentOf(req, key, current, at, "stale");
-      if (served) return served;
+      if (served) {
+        if (served.kind === "document" && served.status === 200) {
+          observe(req.env, key, "stale", { cacheAgeSeconds: ageSeconds(current, at) });
+        }
+        return served;
+      }
     }
   } else if (current?.status === "not_found" && at < Date.parse(current.validUntil)) {
     observe(req.env, key, "negative", { reason: current.reason, cacheAgeSeconds: ageSeconds(current, at) });

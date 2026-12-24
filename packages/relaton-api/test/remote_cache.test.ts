@@ -106,6 +106,18 @@ function envWith(vars: Record<string, string>): Env {
   return Object.create(env, props) as Env;
 }
 
+type DataPoint = { indexes: string[]; blobs: string[]; doubles: number[] };
+
+function envWithAE(vars: Record<string, string>, points: DataPoint[]): Env {
+  const base = envWith(vars);
+  return Object.create(base, {
+    AE: {
+      value: { writeDataPoint: (point: DataPoint) => points.push(point) },
+      enumerable: true,
+    },
+  }) as Env;
+}
+
 const ON = { REMOTE_CACHE_NAMESPACES: "doi" };
 
 function executionCtx(background: Promise<unknown>[]): ExecutionContext {
@@ -234,6 +246,20 @@ describe("a cold GET of a DOI key", () => {
     expect(res.headers.get("Cache-Control")).toMatch(/^public, max-age=\d+, stale-while-revalidate=\d+$/);
     expect(Number(res.headers.get("X-Relaton-Remote-Age"))).toBeLessThan(5);
     expect(upstreamCalls).toHaveLength(calls);
+  });
+
+  it("records a hit datapoint when a fresh entry is served", async () => {
+    await (await get()).res.text();
+    const points: DataPoint[] = [];
+    const res = await app.request(`${ORIGIN}${DOCUMENT}`, {}, envWithAE(ON, points), executionCtx([]));
+    expect(res.status).toBe(200);
+    await res.text();
+    const hit = points.find((p) => p.blobs[0] === "hit");
+    expect(hit).toBeDefined();
+    expect(hit!.indexes).toEqual(["remote_cache"]);
+    expect(hit!.blobs[1]).toBe("doi");
+    expect(hit!.blobs[4]).toBe(KEY.key);
+    expect(hit!.doubles[3]).toBeGreaterThanOrEqual(0);
   });
 });
 
@@ -455,6 +481,23 @@ describe("stale-while-revalidate", () => {
     const after = await storedEntry();
     expect(Date.parse(after!.fetchedAt)).toBeGreaterThanOrEqual(Date.parse(before!.fetchedAt));
     expect(Date.parse(after!.validUntil)).toBeGreaterThan(Date.now());
+  });
+
+  it("records a stale datapoint when a stale entry is served", { timeout: 60_000 }, async () => {
+    await expireFreshWindow();
+    const points: DataPoint[] = [];
+    const background: Promise<unknown>[] = [];
+    const res = await app.request(
+      `${ORIGIN}${DOCUMENT}`, {}, envWithAE(ON, points), executionCtx(background),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Relaton-Cache")).toBe("stale");
+    await text(res);
+    await Promise.all(background);
+    const stale = points.find((p) => p.blobs[0] === "stale");
+    expect(stale).toBeDefined();
+    expect(stale!.blobs[1]).toBe("doi");
+    expect(stale!.doubles[7]).toBe(1);
   });
 });
 

@@ -3,6 +3,16 @@ import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
 import { listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
 import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
+import {
+  allPartsBaseOf,
+  applyPublicationDateFilter,
+  isUndatedQuery,
+  mostRecentReferenceData,
+  parseDateBound,
+  resolveAllPartsDocument,
+  resolveDocumentByDateRange,
+  type DateRange,
+} from "../lib/document_transforms";
 import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "../lib/import_status";
 // Deep path: self-contained and extension-free, loadable under plain node
 // as well as the bundler (same import discipline produce.ts uses).
@@ -92,13 +102,20 @@ const keyRoute = createRoute({
       flavor: z.string().min(1).optional().openapi({
         description: "Select a specific publisher realization (ISO 690 manifestation) of a jointly published work, e.g. `iso` or `iec`",
       }),
+      publication_date_before: z.string().optional().openapi({
+        description: "Publication date upper bound (exclusive, YYYY-MM-DD); selects the newest edition of the key published before this date",
+      }),
+      publication_date_after: z.string().optional().openapi({
+        description: "Publication date lower bound (inclusive, YYYY-MM-DD)",
+      }),
     }),
   },
   responses: {
     200: { description: "The document in the negotiated representation", content: { "*/*": { schema: z.any() } } },
     304: { description: "Not modified (ETag match)" },
-    404: { description: "Unknown key or unknown flavor realization", content: { "application/problem+json": { schema: z.any() } } },
-    406: { description: "XML requested but no bibdata XML is stored, or an Accept header names only unsupported types", content: { "application/problem+json": { schema: z.any() } } },
+    400: { description: "Invalid publication_date_before/after (not a valid YYYY-MM-DD date)", content: { "application/problem+json": { schema: z.any() } } },
+    404: { description: "Unknown key, unknown flavor realization, or no edition in the requested publication date range", content: { "application/problem+json": { schema: z.any() } } },
+    406: { description: "XML requested but no bibdata XML is stored (or the answer is a synthesized all-parts/undated/date-range representation), or an Accept header names only unsupported types", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
 
@@ -398,44 +415,113 @@ v3Routes.openapi(realizationsRoute, async (c) => {
 
 v3Routes.openapi(keyRoute, async (c) => {
   const { key } = c.req.valid("param");
-  const { format, flavor: requestedFlavor } = c.req.valid("query");
+  const { format, flavor: requestedFlavor, publication_date_before: beforeRaw, publication_date_after: afterRaw } = c.req.valid("query");
   const keyText = decodeURIComponent(key);
 
-  // Fast path: canonical Work key PK lookup + exact realization rows in one
-  // D1 batch (1 round-trip instead of 2); only check publisher-qualified
-  // realization docids and alias/slug fallbacks on miss (relaton-api-js#241, #246).
+  let range: DateRange | null = null;
+  if (beforeRaw !== undefined || afterRaw !== undefined) {
+    const before = beforeRaw === undefined ? null : parseDateBound(beforeRaw);
+    if (beforeRaw !== undefined && before === null) {
+      return problem(c, 400, "Bad Request", `publication_date_before is not a valid YYYY-MM-DD date: ${beforeRaw}`);
+    }
+    const after = afterRaw === undefined ? null : parseDateBound(afterRaw);
+    if (afterRaw !== undefined && after === null) {
+      return problem(c, 400, "Bad Request", `publication_date_after is not a valid YYYY-MM-DD date: ${afterRaw}`);
+    }
+    range = { before, after };
+  }
+
+  const variants: string[] = [];
+  let xmlAvailable = true;
   let doc: StorageV2Doc | null = null;
   let primaryFlavor: string | null = null;
   let prefetchedExact: Awaited<ReturnType<typeof getDocumentWithExactRealizations>>["exactRows"] | undefined;
-  const { doc: direct, exactRows } = await getDocumentWithExactRealizations(c.env.DB, keyText);
-  if (direct) {
-    primaryFlavor = direct.flavor;
-    prefetchedExact = exactRows;
-    if (requestedFlavor) {
-      doc = requestedFlavor === direct.flavor ? direct : await getRealization(c.env.DB, direct.key, requestedFlavor);
-      if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${direct.key}`);
-      if (doc.key !== direct.key) prefetchedExact = undefined;
-    } else {
-      doc = direct;
+
+  // All-parts query: the synthesized aggregate record of the base family
+  // (relaton-api-js#300). The gem's cache key renders "... (all parts)".
+  const allPartsBase = allPartsBaseOf(keyText);
+  if (allPartsBase !== null) {
+    const aggregate = await resolveAllPartsDocument(c.env.DB, allPartsBase, {
+      flavorHint: requestedFlavor ?? null,
+      range,
+    });
+    if (!aggregate) return problem(c, 404, "Not Found", `unknown all-parts key ${keyText}`);
+    if (requestedFlavor && requestedFlavor !== aggregate.flavor) {
+      return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${keyText}`);
+    }
+    doc = aggregate;
+    primaryFlavor = aggregate.flavor;
+    prefetchedExact = [];
+    variants.push("allparts");
+    xmlAvailable = false;
+    if (range) {
+      doc = { ...doc, data: applyPublicationDateFilter(doc.data, range) };
+      variants.push(`range:${range.before ?? ""}:${range.after ?? ""}`);
     }
   } else {
-    if (!requestedFlavor) {
-      const qualified = await getRealizationByDocid(c.env.DB, keyText);
-      if (qualified) doc = qualified;
-    }
-    if (!doc) {
-      const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText));
-      if (!work) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
-      primaryFlavor = work.flavor;
-      if (requestedFlavor) {
-        doc = requestedFlavor === work.flavor ? work : await getRealization(c.env.DB, work.key, requestedFlavor);
-        if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${work.key}`);
+    if (range) {
+      // Publication date range: select the edition among the key's family
+      // lane and apply filter_item_by_date (relaton-api-js#300).
+      const selected = await resolveDocumentByDateRange(c.env.DB, keyText, range, requestedFlavor ?? null);
+      if (!selected) {
+        return problem(c, 404, "Not Found", `no edition of ${keyText} in the requested publication date range`);
+      }
+      doc = selected;
+      primaryFlavor = selected.flavor;
+      if (requestedFlavor && selected.flavor !== requestedFlavor) {
+        doc = await getRealization(c.env.DB, selected.key, requestedFlavor);
+        if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${selected.key}`);
+      }
+      doc = { ...doc, data: applyPublicationDateFilter(doc.data, range) };
+      variants.push(`range:${range.before ?? ""}:${range.after ?? ""}`);
+      xmlAvailable = false;
+    } else {
+      // Fast path: canonical Work key PK lookup + exact realization rows in one
+      // D1 batch (1 round-trip instead of 2); only check publisher-qualified
+      // realization docids and alias/slug fallbacks on miss (relaton-api-js#241, #246).
+      const { doc: direct, exactRows } = await getDocumentWithExactRealizations(c.env.DB, keyText);
+      if (direct) {
+        primaryFlavor = direct.flavor;
+        prefetchedExact = exactRows;
+        if (requestedFlavor) {
+          doc = requestedFlavor === direct.flavor ? direct : await getRealization(c.env.DB, direct.key, requestedFlavor);
+          if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${direct.key}`);
+          if (doc.key !== direct.key) prefetchedExact = undefined;
+        } else {
+          doc = direct;
+        }
       } else {
-        doc = work;
+        if (!requestedFlavor) {
+          const qualified = await getRealizationByDocid(c.env.DB, keyText);
+          if (qualified) doc = qualified;
+        }
+        if (!doc) {
+          const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText));
+          if (!work) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
+          primaryFlavor = work.flavor;
+          if (requestedFlavor) {
+            doc = requestedFlavor === work.flavor ? work : await getRealization(c.env.DB, work.key, requestedFlavor);
+            if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${work.key}`);
+          } else {
+            doc = work;
+          }
+        }
       }
     }
+
+    // Undated query: serve the most-recent-reference form when the query key
+    // names the undated identity but the stored record is a dated edition.
+    if (await isUndatedQuery(keyText, doc)) {
+      doc = { ...doc, data: await mostRecentReferenceData(doc.data, doc.flavor) };
+      variants.push("undated");
+      xmlAvailable = false;
+    }
   }
-  const realizations = await listRealizations(c.env.DB, doc.key, primaryFlavor ?? doc.flavor, prefetchedExact);
+
+  const variant = variants.length ? variants.join("+") : null;
+  const realizations = variants.includes("allparts")
+    ? []
+    : await listRealizations(c.env.DB, doc.key, primaryFlavor ?? doc.flavor, prefetchedExact);
   const realizationHeaders: Record<string, string> = { "X-Relaton-Flavor": doc.flavor, Vary: "Accept" };
   if (realizations.length > 1) {
     realizationHeaders["X-Relaton-Realizations"] = realizations.map((r) => r.flavor).join(",");
@@ -451,7 +537,7 @@ v3Routes.openapi(keyRoute, async (c) => {
   }
 
   const edge = (caches as unknown as { default: Cache }).default;
-  const cacheKeyOf = (doc_: StorageV2Doc, type_: string): Request => {
+  const cacheKeyOf = (doc_: StorageV2Doc, type_: string, variant_: string | null): Request => {
     const url = new URL(c.req.url);
     url.pathname = `/v3/documents/${encodeURIComponent(doc_.key)}`;
     url.search = "";
@@ -459,12 +545,13 @@ v3Routes.openapi(keyRoute, async (c) => {
     url.searchParams.set("v", doc_.indexedAt);
     url.searchParams.set("f", type_);
     url.searchParams.set("r", String(realizations.length));
+    if (variant_) url.searchParams.set("t", variant_);
     return new Request(url.toString(), { method: "GET" });
   };
 
   if (c.req.method === "GET" || c.req.method === "HEAD") {
     try {
-      const hit = await edge.match(cacheKeyOf(doc, type));
+      const hit = await edge.match(cacheKeyOf(doc, type, variant));
       if (hit) {
         const etag = hit.headers.get("ETag")!;
         const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "hit", ...realizationHeaders };
@@ -480,6 +567,9 @@ v3Routes.openapi(keyRoute, async (c) => {
 
   let body: string;
   if (type === XML_TYPE) {
+    if (!xmlAvailable) {
+      return problem(c, 406, "Not Acceptable", `no bibdata XML stored for ${doc.key}`);
+    }
     const obj = await c.env.BUCKET.get(blobKeyOf(doc.flavor, doc.file));
     if (!obj) {
       return problem(c, 406, "Not Acceptable", `no bibdata XML stored for ${doc.key}`);
@@ -498,7 +588,7 @@ v3Routes.openapi(keyRoute, async (c) => {
   }
   if (c.req.method === "HEAD") {
     try {
-      c.executionCtx.waitUntil(edge.put(cacheKeyOf(doc, type), new Response(body, {
+      c.executionCtx.waitUntil(edge.put(cacheKeyOf(doc, type, variant), new Response(body, {
         headers: { "Content-Type": type, ETag: etag, "Cache-Control": IMMUTABLE, ...realizationHeaders },
       })));
     } catch { /* no execution context — skip caching */ }
@@ -506,11 +596,15 @@ v3Routes.openapi(keyRoute, async (c) => {
   }
   const served = c.body(body, 200, { "Content-Type": type, ...caching });
   try {
-    c.executionCtx.waitUntil(edge.put(cacheKeyOf(doc, type), new Response(body, {
+    c.executionCtx.waitUntil(edge.put(cacheKeyOf(doc, type, variant), new Response(body, {
       headers: served.headers,
     })));
   } catch { /* no execution context — skip caching */ }
   return served;
+}, (result, c) => {
+  if (!result.success) {
+    return problem(c, 400, "Bad Request", result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
+  }
 });
 
 // The key-ordered document listing is the other hot read (the `q=` text

@@ -51,6 +51,7 @@ import parsanolWasm from "./parsanol_bg.wasm";
 export interface PubidId {
   toHash(): Record<string, unknown>;
   toHuman(): string;
+  toUrn?(): string;
   laneCanonical?(): string;
   publisher?: unknown;
   constructor: { fromHash?(h: Record<string, unknown>): PubidId | null };
@@ -58,6 +59,7 @@ export interface PubidId {
 
 interface GrammarImpl {
   parse(input: string): unknown;
+  parseUrn?(input: string): unknown;
 }
 
 const wasm = parsanolWasm as unknown as never;
@@ -205,6 +207,16 @@ function tryParse(impl: GrammarImpl, input: string): PubidId | null {
   }
 }
 
+function tryParseUrn(impl: GrammarImpl, input: string): PubidId | null {
+  try {
+    const parse = impl.parseUrn ?? impl.parse;
+    const id = parse.call(impl, input) as PubidId | null | undefined;
+    return id && typeof id.toHash === "function" ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 function renderKeys(id: PubidId): string[] {
   try {
     return [...new Set([normKey(id.toHuman()), normKey(laneCanonicalOf(id))])];
@@ -301,6 +313,45 @@ export async function parseId(input: string, flavor?: string | null, stats?: Par
   const result = gate.result();
   if (!result.ok && anyEngineFailed) return { ok: false, reason: "engine_unavailable" };
   return cacheParseId(cacheKey, result);
+}
+
+// Parse a URN-form identifier (`urn:iso:std:iso:19115:-1:stage-90.92`). The
+// grammar's `parse` reads printed references; the worker flavor entries
+// expose the flavor's URN parser separately (`parseUrn`). Used by the
+// document transforms that rewrite `type: URN` docidentifiers.
+export async function parseIdUrn(input: string, flavor?: string | null, stats?: ParseStats): Promise<ParseResult> {
+  const cacheKey = `${flavor ?? ""}\u0000urn\u0000${input}`;
+  if (parseIdCache.has(cacheKey)) {
+    if (stats) stats.cacheHits++;
+    const hit = parseIdCache.get(cacheKey)!;
+    parseIdCache.delete(cacheKey);
+    parseIdCache.set(cacheKey, hit);
+    return hit;
+  }
+  if (flavor) {
+    const engine = await engineFor(flavor, stats);
+    if (!engine.impl && engine.failed) return { ok: false, reason: "engine_unavailable" };
+    if (engine.impl && stats) stats.grammarsTried++;
+    const id = engine.impl ? tryParseUrn(engine.impl, input) : null;
+    return cacheParseId(cacheKey, id ? { ok: true, flavor, id } : { ok: false, reason: "no_grammar" });
+  }
+  for (const [f] of ENGINE_FACTORIES) {
+    const engine = await engineFor(f, stats);
+    if (!engine.impl) continue;
+    if (stats) stats.grammarsTried++;
+    const id = tryParseUrn(engine.impl, input);
+    if (!id) continue;
+    let rendered: string | undefined;
+    try {
+      rendered = id.toUrn?.();
+    } catch {
+      rendered = undefined;
+    }
+    if (rendered && rendered.toLowerCase() === input.toLowerCase()) {
+      return cacheParseId(cacheKey, { ok: true, flavor: f, id });
+    }
+  }
+  return cacheParseId(cacheKey, { ok: false, reason: "no_grammar" });
 }
 
 // The document a supplement or a view record wraps, to the root: the

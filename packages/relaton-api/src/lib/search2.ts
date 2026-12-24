@@ -773,12 +773,13 @@ export async function listFlavors(db: D1Database): Promise<FlavorRowV2[]> {
 export interface HomeFlavorRowV2 {
   flavor: string;
   doc_count: number;
+  last_modified: string | null;
   indexed_at: string | null;
 }
 
 export async function homeFlavors(db: D1Database): Promise<HomeFlavorRowV2[]> {
   const { results } = await db.prepare(
-    `SELECT s.flavor, COUNT(*) AS doc_count, MAX(f.indexed_at) AS indexed_at
+    `SELECT s.flavor, COUNT(*) AS doc_count, MAX(f.last_modified) AS last_modified, MAX(f.indexed_at) AS indexed_at
      FROM documents_search AS s LEFT JOIN flavors_v2 AS f ON f.flavor = s.flavor
      GROUP BY s.flavor ORDER BY doc_count DESC`,
   ).all<HomeFlavorRowV2>();

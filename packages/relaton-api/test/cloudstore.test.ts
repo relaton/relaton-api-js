@@ -160,7 +160,27 @@ describe("lutaml cloud store UI", () => {
       headers: { Accept: "text/html" },
     }, env as never);
     expect(html.headers.get("content-type")).toContain("text/html");
-    expect(await html.text()).toContain("/collections/ietf");
+    const page = await html.text();
+    expect(page).toContain("/collections/ietf");
+    // The Updated column reads last_modified, date part only.
+    expect(page).toContain("2026-09-25");
+    expect(page).not.toContain("2026-09-25T00:00:00Z");
+  });
+
+  it("falls back to indexed_at in the Updated column while last_modified is null", async () => {
+    const app = createApp({});
+    const env = makeEnv({
+      flavor: { ...flavorRow, last_modified: null, indexed_at: "2026-09-26T01:00:00Z" },
+      entry: null,
+      docids: ["RFC 7231"],
+    });
+    const res = await app.request("/collections", {
+      headers: { Accept: "text/html" },
+    }, env as never);
+    expect(res.status).toBe(200);
+    const page = await res.text();
+    expect(page).toContain("2026-09-26");
+    expect(page).not.toContain("2026-09-26T01");
   });
 
   it("serves a collection page with entry links, manifest link and a pager", async () => {

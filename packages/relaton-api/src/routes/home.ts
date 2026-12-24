@@ -44,13 +44,21 @@ const CSS = `
   a.chip:hover { border-color: var(--accent); }
   .chip-logo { width: 22px; height: 22px; object-fit: contain; background: #fff; border-radius: 4px; padding: 1px; }
   .chip-count { color: var(--muted); }
+  .chip-updated { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
   #result { display: none; margin-top: 8px; white-space: pre-wrap; word-break: break-word; max-height: 400px; overflow: auto; }
   #status { color: var(--muted); font-size: 13px; margin-top: 6px; min-height: 1em; }
 `;
 
 export async function renderHome(db: D1Database, version: string, name = "Relaton API"): Promise<string> {
   const flavors = (await v2.homeFlavors(db))
-    .map((f) => ({ flavor: f.flavor, doc_count: f.doc_count, ingested_at: f.indexed_at ?? "" }));
+    .map((f) => ({
+      flavor: f.flavor,
+      doc_count: f.doc_count,
+      ingested_at: f.indexed_at ?? "",
+      // The dataset's own last update, falling back to ingest time while
+      // last_modified is null; date part only.
+      updated_at: (f.last_modified ?? f.indexed_at ?? "").slice(0, 10),
+    }));
   const total = flavors.reduce((n, f) => n + f.doc_count, 0);
   const lastIngest = flavors
     .map((f) => f.ingested_at)
@@ -67,7 +75,9 @@ export async function renderHome(db: D1Database, version: string, name = "Relato
       const logo = src
         ? `<img class="chip-logo" src="${src}" alt="" loading="lazy" onerror="this.remove()">`
         : "";
-      return `<a class="chip" href="/collections/${encodeURIComponent(f.flavor)}">${logo}<span class="chip-name">${escapeHtml(f.flavor)}</span><span class="chip-count">${f.doc_count.toLocaleString("en-US")}</span></a>`;
+      const updatedAttr = f.updated_at ? ` title="Last updated ${escapeHtml(f.updated_at)}"` : "";
+      const updatedLabel = f.updated_at ? `<span class="chip-updated">${escapeHtml(f.updated_at)}</span>` : "";
+      return `<a class="chip" href="/collections/${encodeURIComponent(f.flavor)}"${updatedAttr}>${logo}<span class="chip-name">${escapeHtml(f.flavor)}</span><span class="chip-count">${f.doc_count.toLocaleString("en-US")}</span>${updatedLabel}</a>`;
     })
     .join("");
 
@@ -100,6 +110,10 @@ export async function renderHome(db: D1Database, version: string, name = "Relato
     <div class="card">
       <a href="/v3/version">GET /v3/version</a>
       <p>API and data versions as JSON.</p>
+    </div>
+    <div class="card">
+      <a href="/v3/updates">GET /v3/updates</a>
+      <p>When every collection was last updated, with an optional <code>?since=YYYY-MM-DD</code> filter. Strong ETag, 60-second cache.</p>
     </div>
     <div class="card">
       <a href="/docs">GET /docs</a>

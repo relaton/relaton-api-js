@@ -14,7 +14,8 @@ W3C, 3GPP, …).
   (key-ordered cursor paging with filters), `/v3/documents/keys` (every key
   of a flavor in large pages, with its `doc_count`), `/v3/resolve` (identifier string
   → pubid parse + ranked candidate keys; types `ResolveResponse` /
-  `ResolveResponseSchema`), `/v3/flavors`, `/v3/version`,
+  `ResolveResponseSchema`), `/v3/flavors`, `/v3/updates` (per-flavor
+  last-update dates, `?since=` filter), `/v3/version`,
   RFC 9457 problem+json errors, OpenAPI 3.1 at `/openapi.json`.
 - **GraphQL** — model-faithful `BibliographicItem` schema at `/graphql`.
 - **MCP** — read-only server at `/mcp` (relaton_search / relaton_fetch /

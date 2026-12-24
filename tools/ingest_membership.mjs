@@ -24,6 +24,17 @@ export function sweepFlavors(configsYaml) {
 }
 
 /**
+ * The fleet rows marked `ingest: false`: datasets a combined dataset supersedes,
+ * which the sweep deliberately never re-ingests. Their `indexed_at` stops
+ * moving, so the freshness census must not count them as stale.
+ * @param {string} configsYaml The text of relaton/support data-index/configs.yml.
+ * @returns {string[]} The skipped repo slugs, sorted.
+ */
+export function skippedFlavors(configsYaml) {
+  return fleetRows(configsYaml).filter((row) => !isIngestMember(row)).map((row) => row.repo).sort();
+}
+
+/**
  * Whether a dispatch for one flavor ingests. A flavor with no fleet row ingests.
  * @param {string} configsYaml The text of relaton/support data-index/configs.yml.
  * @param {string} flavor The relaton-data-<flavor> repo slug.
@@ -87,7 +98,7 @@ async function readableManifestShas(flavors) {
   return Object.fromEntries(entries);
 }
 
-const USAGE = "usage: ingest_membership.mjs member <flavor> | sweep | stale <wrangler-meta.json>  (configs.yml on stdin)\n";
+const USAGE = "usage: ingest_membership.mjs member <flavor> | sweep | skipped | stale <wrangler-meta.json>  (configs.yml on stdin)\n";
 
 async function runCli([command, argument]) {
   const configsYaml = readFileSync(0, "utf8");
@@ -97,6 +108,8 @@ async function runCli([command, argument]) {
     process.stderr.write(`${membership.reason}\n`);
   } else if (command === "sweep") {
     process.stdout.write(`${JSON.stringify(sweepFlavors(configsYaml))}\n`);
+  } else if (command === "skipped") {
+    process.stdout.write(`${JSON.stringify(skippedFlavors(configsYaml))}\n`);
   } else if (command === "stale" && argument) {
     const stored = storedShas(readFileSync(argument, "utf8"));
     const members = sweepFlavors(configsYaml);

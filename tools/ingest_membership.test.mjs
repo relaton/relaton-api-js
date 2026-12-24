@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ingestMembership, staleFlavors, storedShas, sweepFlavors } from "./ingest_membership.mjs";
+import { ingestMembership, skippedFlavors, staleFlavors, storedShas, sweepFlavors } from "./ingest_membership.mjs";
 
 const configsYaml = `
 repos:
@@ -41,6 +41,11 @@ test("a flavor with no row is an ingest member", () => {
 
 test("the sweep lists only the ingest members, sorted", () => {
   assert.deepEqual(sweepFlavors(configsYaml), ["iso", "itu"]);
+});
+
+test("the skipped list is the ingest: false rows, sorted", () => {
+  assert.deepEqual(skippedFlavors(configsYaml), ["ids", "itu-r"]);
+  assert.deepEqual(skippedFlavors("repos:\n  - { repo: iso }\n"), []);
 });
 
 test("the YAML 1.1 false words remove a row, as in the sweep's PyYAML", () => {
@@ -106,4 +111,10 @@ test("the CLI sweep command prints the ingest members as JSON", () => {
   const result = spawnSync(process.execPath, [cliPath, "sweep"], { input: configsYaml, encoding: "utf8" });
   assert.equal(result.status, 0);
   assert.equal(result.stdout, '["iso","itu"]\n');
+});
+
+test("the CLI skipped command prints the ingest: false repos as JSON", () => {
+  const result = spawnSync(process.execPath, [cliPath, "skipped"], { input: configsYaml, encoding: "utf8" });
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, '["ids","itu-r"]\n');
 });

@@ -8,7 +8,7 @@ import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
-import { collectionTextQuery } from "../src/lib/collection_search";
+import { collectionLikeScanQuery, collectionTextQuery } from "../src/lib/collection_search";
 
 const DOC = (docid: string, type: string, year: string, title: string, language = "en") => ({
   doctype: "standard",
@@ -126,6 +126,90 @@ describe("GET /v3/documents/facets?q=", () => {
     expect(res.status).toBe(200);
     const body = await res.json<{ facets: { flavor: { value: string; n: number }[] } }>();
     expect(body.facets.flavor).toEqual([{ value: "gost", n: 1 }]);
+  });
+});
+
+describe("collectionLikeScanQuery", () => {
+  type ScanRow = { key: string };
+  const runScan = async (q: string, opts: { cursor?: string | null; limit?: number } = {}) => {
+    const query = collectionLikeScanQuery({ q, cursor: opts.cursor ?? null, limit: opts.limit ?? 10 }, 4000);
+    const { results } = await env.DB.prepare(query.sql).bind(...query.binds).all<ScanRow>();
+    return (results ?? []).map((r) => r.key);
+  };
+
+  beforeAll(async () => {
+    const doc = (key: string, title: string) => ({ key, file: `data/${key.toLowerCase().replace(/\s+/g, "-")}.yaml`, data: DOC(key, "XSF", "2020", title), keys: [key] });
+    await ingest("xsf", [
+      doc("XSF W0001", "Widget coverage 100% done"),
+      doc("XSF W0002", "Widget under_score"),
+      doc("XSF W0003", "Widget underXscore"),
+      doc("XSF W0004", "Widget path a\\b"),
+      doc("XSF W0005", "Widget score 100X done"),
+    ]);
+  });
+
+  it("walks the key index and treats LIKE metacharacters literally", async () => {
+    expect(await runScan("Widget")).toEqual(["XSF W0001", "XSF W0002", "XSF W0003", "XSF W0004", "XSF W0005"]);
+    expect(await runScan("100%")).toEqual(["XSF W0001"]);
+    expect(await runScan("under_score")).toEqual(["XSF W0002"]);
+    expect(await runScan("a\\b")).toEqual(["XSF W0004"]);
+  });
+
+  it("starts after the cursor and asks for limit+1 rows", async () => {
+    expect(await runScan("Widget", { cursor: "XSF W0002", limit: 2 })).toEqual(["XSF W0003", "XSF W0004", "XSF W0005"]);
+  });
+
+  it("reads the key index without a temp B-tree sort", async () => {
+    const query = collectionLikeScanQuery({ q: "Widget", cursor: null, limit: 5 }, 4000);
+    const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${query.sql}`)
+      .bind(...query.binds)
+      .all<{ detail: string }>();
+    const plan = (results ?? []).map((r) => r.detail).join("\n");
+    expect(plan).toMatch(/documents_search/);
+    expect(plan).not.toMatch(/TEMP B-TREE/);
+  });
+});
+
+describe("GET /v3/documents?q= dense page through the bounded scan", () => {
+  beforeAll(async () => {
+    const rows = Array.from({ length: 30 }, (_, i) => {
+      const key = `XSF B${String(i + 1).padStart(4, "0")}`;
+      return { key, file: `data/xsf-b${String(i + 1).padStart(4, "0")}.yaml`, data: DOC(key, "XSF", "2020", `Boundedscan item ${i + 1}`), keys: [key] };
+    });
+    await ingest("xsf", rows);
+  });
+
+  it("pages a dense query in key order with a cursor", async () => {
+    const first = await collection("q=Boundedscan&limit=10");
+    expect(first.items.map((i) => i.key)).toEqual(Array.from({ length: 10 }, (_, i) => `XSF B${String(i + 1).padStart(4, "0")}`));
+    expect(first.next_cursor).toBeTruthy();
+
+    const second = await collection(`q=Boundedscan&limit=10&cursor=${first.next_cursor}`);
+    expect(second.items.map((i) => i.key)).toEqual(Array.from({ length: 10 }, (_, i) => `XSF B${String(i + 11).padStart(4, "0")}`));
+    expect(second.next_cursor).toBeTruthy();
+
+    const third = await collection(`q=Boundedscan&limit=10&cursor=${second.next_cursor}`);
+    expect(third.items.map((i) => i.key)).toEqual(Array.from({ length: 10 }, (_, i) => `XSF B${String(i + 21).padStart(4, "0")}`));
+    expect(third.next_cursor).toBeNull();
+  });
+});
+
+describe("GET /v3/documents?q= rowid fetch across chunks", () => {
+  const keys = Array.from({ length: 100 }, (_, i) => `XSF C${String(i + 1).padStart(4, "0")}`);
+  beforeAll(async () => {
+    const rows = keys.map((key, i) => ({ key, file: `data/xsf-c${String(i + 1).padStart(4, "0")}.yaml`, data: DOC(key, "XSF", "2020", `Chunkprobe item ${i + 1}`), keys: [key] }));
+    await ingest("xsf", rows);
+  });
+
+  it("fetches more than one chunk of probe rowids in key order", async () => {
+    const body = await collection("q=Chunkprobe&limit=100");
+    expect(body.items.map((i) => i.key)).toEqual(keys);
+    expect(body.next_cursor).toBeNull();
+  });
+
+  it("applies the flavor filter inside every chunk", async () => {
+    const body = await collection("q=Chunkprobe&limit=100&flavor=xsf");
+    expect(body.items.map((i) => i.key)).toEqual(keys);
   });
 });
 

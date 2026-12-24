@@ -486,7 +486,24 @@ export async function resolveId(
   // identity batch must not surface as an unhandled rejection.
   idHitsPromise.catch(() => undefined);
   const parseStats = emptyParseStats();
-  const { parsed, parsedText } = await timings.measure("parse", () => parseInputOrSlug(input, opts.flavor, parseStats));
+  const parsePromise = timings.measure("parse", () => parseInputOrSlug(input, opts.flavor, parseStats));
+  parsePromise.catch(() => undefined);
+  let parseDone = false;
+  parsePromise.then(() => { parseDone = true; }, () => { parseDone = true; });
+
+  // When the identity batch comes back empty while the parse is still
+  // running (a grammar miss loading its engines), the text lanes are
+  // already the fallback; start them now so they overlap the parse instead
+  // of queueing after it.
+  let textPromise: Promise<{ row: Row; match: MatchTier }[]> | undefined;
+  idHitsPromise.then((rows) => {
+    if (rows.length === 0 && !parseDone && !textPromise) {
+      textPromise = timings.measure("text", () => textLanes(db, input, TEXT_LANE_POOL, timings));
+      textPromise.catch(() => undefined);
+    }
+  }, () => undefined);
+
+  const { parsed, parsedText } = await parsePromise;
   timings.add(PARSE_COUNTERS.grammars, parseStats.grammarsTried);
   timings.add(PARSE_COUNTERS.engines, parseStats.enginesLoaded);
   const view = parsed.ok ? safe(() => ({ hash: parsed.id.toHash(), human: parsed.id.toHuman() })) : null;
@@ -506,7 +523,11 @@ export async function resolveId(
     ...engineHits,
     ...idHits.map(({ row, tier }) => ({ row, match: tier })),
   ];
-  if (!hits.length) hits.push(...await timings.measure("text", () => textLanes(db, input, TEXT_LANE_POOL, timings)));
+  if (!hits.length) {
+    hits.push(...(textPromise
+      ? await textPromise
+      : await timings.measure("text", () => textLanes(db, input, TEXT_LANE_POOL, timings))));
+  }
   const ranked = rank(hits);
   const offset = opts.offset ?? 0;
   const candidates = ranked.slice(offset, offset + opts.limit);

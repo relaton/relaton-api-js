@@ -10,6 +10,7 @@ import { identifierCandidateRows } from "./resolve";
 import { multiRealizationFlavorsByKey } from "./realizations";
 import { ftsPhrase } from "./collection_search";
 import { supplementRows } from "./supplement_match";
+import type { PhaseTimings } from "./timing";
 
 const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
@@ -266,6 +267,7 @@ export async function rankedSearch(
   db: D1Database,
   env: { AI: Ai; VECTORIZE: VectorizeIndex } | undefined,
   p: RankedParams,
+  timings?: PhaseTimings,
 ): Promise<RankedResult> {
   const q = p.q.trim();
   const depth = RANK_CONTRACT.depth;
@@ -362,7 +364,7 @@ export async function rankedSearch(
   }
 
   const [idRows, batchRes, semantic] = await Promise.all([
-    identifierCandidateRows(db, q),
+    identifierCandidateRows(db, q, timings),
     db.batch(batchStmts),
     (async (): Promise<string[]> => {
       if (!env || p.semantic === false) return [];
@@ -370,6 +372,7 @@ export async function rankedSearch(
       return (await semanticSearchV2(env, q, depth)).map((h) => h.key);
     })(),
   ]);
+  timings?.d1(batchRes);
 
   const rows = new Map<string, HydratedRow>();
   const keyword: string[] = [];
@@ -427,6 +430,7 @@ export async function rankedSearch(
       );
     }
     const hydrated = await db.batch<HydratedRow>(hydrateStmts);
+    timings?.d1(hydrated);
     for (const res of hydrated) {
       for (const r of res.results ?? []) rows.set(r.key, r);
     }
@@ -448,6 +452,7 @@ export async function rankedSearch(
   const realizationsByKey = await multiRealizationFlavorsByKey(
     db,
     pageHits.map((h) => ({ key: h.key, flavor: rows.get(h.key)!.flavor })),
+    timings,
   );
   const items = pageHits.map((h): RankedHit => {
     const row = rows.get(h.key)!;

@@ -9,6 +9,7 @@
 import { normKey as normKeyOf } from "../pubid/keys.ts";
 import type { LaneKeys } from "@pubid/pubid/dist/lane-keys.js";
 import type { LaneKeysFor } from "../pubid/stored_lane_keys.ts";
+import type { PhaseTimings } from "./timing";
 
 export interface StorageV2Doc {
   key: string;
@@ -323,6 +324,7 @@ export async function resolveDocumentByKey(
 export async function searchCollectionPages(
   db: D1Database,
   opts: { cursor?: string | null; flavor?: string | null; year?: number | null; doctype?: string | null; status?: string | null; limit: number },
+  timings?: PhaseTimings,
 ): Promise<SearchRow[]> {
   const conditions: string[] = [];
   const binds: (string | number)[] = [];
@@ -333,11 +335,12 @@ export async function searchCollectionPages(
   if (opts.doctype) conditions.push(`doctype = ${bind(opts.doctype)}`);
   if (opts.status) conditions.push(`status = ${bind(opts.status)}`);
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  const { results } = await db
+  const page = await db
     .prepare(`SELECT key, flavor, file, docid, title FROM documents_search ${where} ORDER BY key LIMIT ${bind(opts.limit + 1)}`)
     .bind(...binds)
     .all<SearchRow>();
-  return results ?? [];
+  timings?.d1(page);
+  return page.results ?? [];
 }
 
 export async function listFlavorKeys(

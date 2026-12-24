@@ -636,7 +636,7 @@ v3Routes.openapi(collectionRoute, async (c) => {
   const text = q.q;
   const rows = await timings.measure("search", () => text
     ? searchCollectionByText(c.env.DB, { ...filters, q: text }, timings)
-    : searchCollectionPages(c.env.DB, filters));
+    : searchCollectionPages(c.env.DB, filters, timings));
 
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
@@ -1023,6 +1023,7 @@ v3Routes.openapi(searchRoute, async (c) => {
     if (hit) {
       const served = new Response(hit.body, hit);
       served.headers.set("X-Relaton-Cache", "hit");
+      served.headers.set("Server-Timing", EDGE_HIT_TIMING);
       return served;
     }
   } catch { /* cache unavailable in this runtime — answer from D1 */ }
@@ -1030,17 +1031,20 @@ v3Routes.openapi(searchRoute, async (c) => {
   const limit = q.limit ?? 25;
   const bindings = c.env as unknown as { AI?: Ai; VECTORIZE?: VectorizeIndex };
   const semanticEnv = bindings.AI && bindings.VECTORIZE ? { AI: bindings.AI, VECTORIZE: bindings.VECTORIZE } : undefined;
+  const timings = timingsFor(c.req.raw);
 
   const result = offset === null
     ? { items: [], semantic: false, nextOffset: null, facets: {} }
-    : await rankedSearch(c.env.DB, semanticEnv, {
+    : await timings.measure("search", () => rankedSearch(c.env.DB, semanticEnv, {
       q: text, flavor: q.flavor, doctype: q.doctype, status: q.status, year: q.year ?? null,
       semantic: q.semantic === undefined ? true : q.semantic === "1" || q.semantic === "true",
       limit, offset,
-    });
+    }, timings));
 
   const nextCursor = result.nextOffset === null ? null : encodeSearchCursor(result.nextOffset);
   const headers: Record<string, string> = { "Cache-Control": SEARCH_CACHE, "X-Relaton-Cache": "miss" };
+  const serverTiming = timings.serverTiming();
+  if (serverTiming) headers["Server-Timing"] = serverTiming;
   if (nextCursor) {
     const next = new URL(c.req.url);
     next.searchParams.set("cursor", nextCursor);

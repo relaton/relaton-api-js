@@ -106,8 +106,19 @@ describe("GET /v3/search", () => {
 
     const repeat = await search("limit=5&q=cipher");
     expect(repeat.headers.get("X-Relaton-Cache")).toBe("hit");
+    expect(repeat.headers.get("Server-Timing")).toBe('edge;desc="hit"');
     expect(keys(repeat.body)).toEqual(keys(first.body));
     expect(repeat.body.facets).toEqual(first.body.facets);
+  });
+
+  it("adds the search phase and D1 totals as Server-Timing", async () => {
+    const res = await SELF.fetch("http://localhost/v3/search?q=transport&limit=4");
+    expect(res.status).toBe(200);
+    await res.text();
+    const header = res.headers.get("Server-Timing") ?? "";
+    const names = header.split(",").map((part) => part.trim().split(";")[0]);
+    expect(names).toEqual(expect.arrayContaining(["search", "d1"]));
+    expect(header).toMatch(/d1;dur=[\d.]+;desc="rows_read=\d+"/);
   });
 
   it("returns facets over the keyword match", async () => {
@@ -235,5 +246,31 @@ describe("rankedSearch hybrid mode", () => {
     const res = await rankedSearch(env.DB, broken, { q: "quality", limit: 10, offset: 0 });
     expect(res.semantic).toBe(false);
     expect(res.items.length).toBeGreaterThan(0);
+  });
+
+  it("skips Workers AI while the vector index reports no vectors", async () => {
+    let aiCalls = 0;
+    const empty = {
+      AI: { run: async () => { aiCalls += 1; return { data: [[1]] }; } } as unknown as Ai,
+      VECTORIZE: {
+        describe: async () => ({ vectorCount: 0 }),
+        query: async () => { throw new Error("an empty index must not be queried"); },
+      } as unknown as VectorizeIndex,
+    };
+    const res = await rankedSearch(env.DB, empty, { q: "emptyindexprobe", limit: 10, offset: 0 });
+    expect(res.semantic).toBe(false);
+    expect(aiCalls).toBe(0);
+  });
+
+  it("keeps the semantic lane when the index describes vectors", async () => {
+    const stub = await stubSemanticEnv();
+    let described = 0;
+    (stub.VECTORIZE as unknown as { describe: () => Promise<{ vectorCount: number }> }).describe = async () => {
+      described += 1;
+      return { vectorCount: 7 };
+    };
+    const res = await rankedSearch(env.DB, stub, { q: "ciphers", limit: 10, offset: 0 });
+    expect(described).toBe(1);
+    expect(res.semantic).toBe(true);
   });
 });

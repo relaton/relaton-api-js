@@ -550,12 +550,15 @@ describe("GET /v3/documents (fuzzy lane) and /v3/documents/facets", () => {
     expect(names).not.toContain("trigram");
   });
 
-  it("adds only the page phase to a listing without q", async () => {
+  it("adds the page and D1 phases to a listing without q", async () => {
     const res = await SELF.fetch("http://localhost/v3/documents?limit=9");
     await res.text();
-    const names = (res.headers.get("Server-Timing") ?? "").split(",").map((part) => part.trim().split(";")[0]);
+    const header = res.headers.get("Server-Timing") ?? "";
+    const names = header.split(",").map((part) => part.trim().split(";")[0]);
     expect(names).toContain("search");
+    expect(names).toContain("d1");
     expect(names).not.toContain("trigram");
+    expect(header).toMatch(/d1;dur=[\d.]+;desc="rows_read=\d+"/);
   });
 
   it("answers facets for the current query", async () => {

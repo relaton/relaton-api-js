@@ -539,33 +539,10 @@ v3Routes.openapi(collectionRoute, async (c) => {
 
   const filters = { cursor, limit, flavor: q.flavor, year: q.year ?? null, doctype: q.doctype, status: q.status };
   const timings = timingsFor(c.req.raw);
-  // The fuzzy-snippet lane depends only on the query, so it rides in the
-  // same round trip as the text search instead of queueing behind it
-  // (relaton-api-js#295). Phrase-quoted (wave-1 follow-up): a bare
-  // `ISO 9001:2015` reads as an FTS5 column filter and 500s the lane — the
-  // resolve endpoint already quotes its MATCH input for the same reason.
-  type FuzzyRow = { key: string; flavor: string; docid: string; title: string; highlight: string };
   const text = q.q;
-  const fuzzyPromise: Promise<{ results?: FuzzyRow[] }> = text && text.length >= 3
-    ? timings.measure("trigram", () => c.env.DB.prepare(
-        `SELECT s.key, s.flavor, s.docid, s.title,
-                snippet(documents_search_trigram, -1, '<mark>', '</mark>', '…', 12) AS highlight
-         FROM documents_search_trigram t
-         JOIN documents_search s ON s.rowid = t.rowid
-         WHERE documents_search_trigram MATCH ?
-         ORDER BY rank LIMIT ?`,
-      ).bind(ftsPhrase(text), limit * 2).all<FuzzyRow>().then((lane) => {
-        timings.d1(lane);
-        return lane;
-      }))
-    : Promise.resolve({ results: [] });
-
-  const [rows, fuzzyMatches] = await Promise.all([
-    timings.measure("search", () => text
-      ? searchCollectionByText(c.env.DB, { ...filters, q: text }, timings)
-      : searchCollectionPages(c.env.DB, filters)),
-    fuzzyPromise,
-  ]);
+  const rows = await timings.measure("search", () => text
+    ? searchCollectionByText(c.env.DB, { ...filters, q: text }, timings)
+    : searchCollectionPages(c.env.DB, filters));
 
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
@@ -578,8 +555,18 @@ v3Routes.openapi(collectionRoute, async (c) => {
     api: `/v3/documents/${encodeURIComponent(r.key)}`,
   }));
 
+  type FuzzyRow = { key: string; flavor: string; docid: string; title: string; highlight: string };
   let fuzzy: { key: string; flavor: string; docid: string; title: string | null; highlight: string }[] = [];
-  if (q.q && q.q.length >= 3 && items.length < limit) {
+  if (text && text.length >= 3 && items.length < limit) {
+    const fuzzyMatches = await timings.measure("trigram", () => c.env.DB.prepare(
+      `SELECT s.key, s.flavor, s.docid, s.title,
+              snippet(documents_search_trigram, -1, '<mark>', '</mark>', '…', 12) AS highlight
+       FROM documents_search_trigram t
+       JOIN documents_search s ON s.rowid = t.rowid
+       WHERE documents_search_trigram MATCH ?
+       ORDER BY rank LIMIT ?`,
+    ).bind(ftsPhrase(text), limit * 2).all<FuzzyRow>());
+    timings.d1(fuzzyMatches);
     const seen = new Set(items.map((i) => i.key));
     fuzzy = (fuzzyMatches.results ?? [])
       .filter((m) => !seen.has(m.key))

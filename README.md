@@ -255,7 +255,9 @@ engines that the input parse loaded, `double5` the sum of the D1
 `meta.duration` (ms), and `double6` the sum of the D1 `meta.rows_read`.
 The row parses of `/v3/resolve` have their own counters in `Server-Timing`
 only (`row_parses`, `row_cache_hits`, `row_engines`). The D1 totals of
-`/v3/documents` without `q` stay 0: the page query does not report them. The answers of `/v3/resolve`
+`/v3/documents` without `q` stay 0: the page query does not report them. The
+`trigram` phase of `/v3/documents?q=` is present only when the text search
+does not fill the page: a full page has no `fuzzy_hits`. The answers of `/v3/resolve`
 and `/v3/documents` from D1 also have a `Server-Timing` header with the
 wall time of each phase, the D1 totals, and the counters. An edge cache hit
 has `Server-Timing: edge;desc="hit"`. The Workers clock moves only on I/O,

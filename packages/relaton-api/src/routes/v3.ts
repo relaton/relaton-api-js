@@ -86,6 +86,27 @@ function yamlOf(data: Record<string, unknown>): string {
   return dumpYaml(data, { lineWidth: -1 });
 }
 
+// The `since` bound of /v3/updates as epoch milliseconds: a YYYY-MM-DD day
+// reads at its 00:00:00 UTC start, a full RFC 3339 timestamp at its instant.
+// Anything else is null (the route answers 400).
+function sinceInstantOf(input: string): number | null {
+  const text = input.trim();
+  const dateOnly = parseDateBound(text);
+  if (dateOnly) return Date.parse(`${dateOnly}T00:00:00Z`);
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})$/i.exec(text);
+  if (!m || !parseDateBound(m[1]!)) return null;
+  if (Number(m[2]) > 23 || Number(m[3]) > 59 || Number(m[4] ?? 0) > 59) return null;
+  const offset = m[6]!.toUpperCase();
+  const tz = offset === "Z" || offset.includes(":") ? offset : `${offset.slice(0, 3)}:${offset.slice(3)}`;
+  const ms = Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4] ?? "00"}${m[5] ? `.${m[5]}` : ""}${tz}`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function updatedOnOrAfter(updatedAt: string, sinceMs: number): boolean {
+  const ms = Date.parse(updatedAt);
+  return Number.isFinite(ms) && ms >= sinceMs;
+}
+
 // The pubid-scheme slug form (relaton#441): "/"-joined segments parse back
 // to the identifier structurally (engine-free), and the identifier's
 // canonical render runs the standard resolution chain. A slug of an
@@ -186,6 +207,26 @@ const flavorsRoute = createRoute({
       description: "Per-flavor coverage",
       content: { "application/json": { schema: z.any() } },
     },
+  },
+});
+
+const updatesRoute = createRoute({
+  method: "get",
+  path: "/v3/updates",
+  request: {
+    query: z.object({
+      since: z.string().optional().openapi({
+        description: "Only record sets whose updated_at is on/after this point: YYYY-MM-DD (UTC day start) or a full ISO 8601 timestamp",
+      }),
+    }),
+  },
+  responses: {
+    200: {
+      description: "Per-flavor last update: updated_at is the dataset's own last-update date (manifest `generated`) when recorded, else indexed_at",
+      content: { "application/json": { schema: z.any() } },
+    },
+    304: { description: "Not modified (ETag match)" },
+    400: { description: "Invalid since (not a valid YYYY-MM-DD date or ISO timestamp)", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
 
@@ -695,6 +736,27 @@ v3Routes.openapi(collectionRoute, async (c) => {
 // read off D1.
 const FLAVORS_CACHE = "public, max-age=120";
 
+interface FlavorV2Row {
+  flavor: string;
+  repo: string;
+  last_modified: string | null;
+  indexed_at: string;
+  doc_count: number;
+}
+
+// flavors_v2 rows (flavor-ordered) with each flavor's index generation
+// marker from the meta table.
+async function flavorsWithSha(db: D1Database): Promise<(FlavorV2Row & { index_sha256: string | null })[]> {
+  const { results } = await db.prepare(
+    "SELECT flavor, repo, last_modified, indexed_at, doc_count FROM flavors_v2 ORDER BY flavor",
+  ).all<FlavorV2Row>();
+  const { results: shas } = await db.prepare(
+    "SELECT key, value FROM meta WHERE key LIKE 'index_sha256:%'",
+  ).all<{ key: string; value: string }>();
+  const shaOf = new Map((shas ?? []).map((row) => [row.key.slice("index_sha256:".length), row.value]));
+  return (results ?? []).map((row) => ({ ...row, index_sha256: shaOf.get(row.flavor) ?? null }));
+}
+
 v3Routes.openapi(flavorsRoute, async (c) => {
   const edge = (caches as unknown as { default: Cache }).default;
   const cacheKey = edgeCacheKey(c.req.url);
@@ -704,22 +766,45 @@ v3Routes.openapi(flavorsRoute, async (c) => {
       return c.json(await hit.json<{ flavors: unknown[] }>(), 200, { "Cache-Control": FLAVORS_CACHE, "X-Relaton-Cache": "hit" });
     }
   } catch { /* cache unavailable in this runtime — answer from D1 */ }
-  const { results } = await c.env.DB.prepare(
-    "SELECT flavor, repo, last_modified, indexed_at, doc_count FROM flavors_v2 ORDER BY flavor",
-  ).all();
-  const { results: shas } = await c.env.DB.prepare(
-    "SELECT key, value FROM meta WHERE key LIKE 'index_sha256:%'",
-  ).all<{ key: string; value: string }>();
-  const shaOf = new Map((shas ?? []).map((row) => [row.key.slice("index_sha256:".length), row.value]));
-  const flavors = (results ?? []).map((row) => ({
-    ...(row as Record<string, unknown>),
-    index_sha256: shaOf.get((row as { flavor: string }).flavor) ?? null,
-  }));
+  const flavors = await flavorsWithSha(c.env.DB);
   const res = c.json({ flavors }, 200, { "Cache-Control": FLAVORS_CACHE, "X-Relaton-Cache": "miss" });
   try {
     c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
   } catch { /* no execution context — skip caching */ }
   return res;
+});
+
+// When each record set was last updated: updated_at is the dataset's own
+// last-update date (stamped from the machine index's `generated`), falling
+// back to indexed_at for rows ingested before that stamp existed. A short
+// shared cache plus conditional requests keeps this cheap to poll.
+const UPDATES_CACHE = "public, max-age=60";
+
+v3Routes.openapi(updatesRoute, async (c) => {
+  const q = c.req.valid("query");
+  const since = q.since === undefined ? null : sinceInstantOf(q.since);
+  if (q.since !== undefined && since === null) {
+    return problem(c, 400, "Bad Request", `since is not a valid YYYY-MM-DD date or ISO timestamp: ${q.since}`);
+  }
+  const flavors = (await flavorsWithSha(c.env.DB))
+    .map((row) => ({
+      flavor: row.flavor,
+      repo: row.repo,
+      doc_count: row.doc_count,
+      updated_at: row.last_modified ?? row.indexed_at,
+      indexed_at: row.indexed_at,
+      index_sha256: row.index_sha256,
+    }))
+    .filter((f) => since === null || updatedOnOrAfter(f.updated_at, since));
+  // generated_at is the answer's clock, not the data: the ETag covers the
+  // flavor list alone so a repeat conditional request still answers 304.
+  const etag = await etagOf(JSON.stringify(flavors));
+  const headers: Record<string, string> = { ETag: etag, "Cache-Control": UPDATES_CACHE };
+  if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) {
+    return c.body(null, 304, headers);
+  }
+  const body = JSON.stringify({ generated_at: new Date().toISOString(), flavors });
+  return c.body(body, 200, { ...headers, "content-type": JSON_TYPE });
 });
 
 v3Routes.openapi(versionRoute, async (c) => {

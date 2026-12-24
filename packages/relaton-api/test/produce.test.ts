@@ -15,10 +15,14 @@ docidentifier:
   primary: true
 `;
 
-function stubFetch(shards: Record<string, unknown>, docs: Record<string, string>): typeof fetch {
+function stubFetch(
+  shards: Record<string, unknown>,
+  docs: Record<string, string>,
+  manifest: Record<string, unknown> = { version: 2, shards: 1, count: 2 },
+): typeof fetch {
   return (async (input: string | URL) => {
     const url = String(input);
-    if (url.endsWith("manifest.json")) return new Response(MANIFEST);
+    if (url.endsWith("manifest.json")) return new Response(JSON.stringify(manifest));
     const shard = url.match(/(shard-\d{5}\.json)$/)?.[1];
     if (shard) {
       if (!(shard in shards)) return new Response("no", { status: 404 });
@@ -78,6 +82,46 @@ describe("produceV2Chunks", { timeout: 60_000 }, () => {
     const chunks = await collect(options({ chunkSize: 1 }));
     expect(chunks.map((c) => c.rows.length)).toEqual([1, 1]);
     expect(chunks.at(-1)!.final).toBe(true);
+  });
+
+  it("stamps the final chunk with the manifest's generated date", async () => {
+    const opts = options({
+      chunkSize: 10,
+      fetchImpl: stubFetch(
+        { "shard-00000.json": [{ r: "RFC 8446", file: "data/rfc8446.yaml" }, { r: "RFC 3986", file: "data/rfc3986.yaml" }] },
+        {
+          "data/rfc8446.yaml": YAML_DOC("RFC 8446"),
+          "data/rfc3986.yaml": YAML_DOC("RFC 3986"),
+        },
+        { version: 2, shards: 1, count: 2, generated: "2026-12-23" },
+      ),
+    });
+    const chunks = await collect(opts);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]!.final).toBe(true);
+    expect(chunks[0]!.lastModified).toBe("2026-12-23");
+  });
+
+  it("carries last_modified only on the final chunk, and null without a generated date", async () => {
+    const withoutGenerated = await collect(options({ chunkSize: 10 }));
+    expect(withoutGenerated).toHaveLength(1);
+    expect(withoutGenerated[0]!.lastModified).toBeNull();
+
+    const chunks = await collect(options({
+      chunkSize: 1,
+      fetchImpl: stubFetch(
+        { "shard-00000.json": [{ r: "RFC 8446", file: "data/rfc8446.yaml" }, { r: "RFC 3986", file: "data/rfc3986.yaml" }] },
+        {
+          "data/rfc8446.yaml": YAML_DOC("RFC 8446"),
+          "data/rfc3986.yaml": YAML_DOC("RFC 3986"),
+        },
+        { version: 2, shards: 1, count: 2, generated: "2026-12-23" },
+      ),
+    }));
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]!.lastModified).toBeUndefined();
+    expect(chunks[1]!.final).toBe(true);
+    expect(chunks[1]!.lastModified).toBe("2026-12-23");
   });
 
   it("skips missing dataset documents without failing the wave", async () => {

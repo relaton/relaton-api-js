@@ -68,11 +68,18 @@ export function wantsHtml(accept: string | undefined): boolean {
 /** Browsable list of collections. */
 export async function renderCollections(db: D1Database): Promise<string> {
   const flavors = (await v2.listFlavors(db))
-    .map((f) => ({ flavor: f.flavor, doc_count: f.doc_count, last_modified: f.last_modified }));
+    .map((f) => ({
+      flavor: f.flavor,
+      doc_count: f.doc_count,
+      last_modified: f.last_modified,
+      indexed_at: f.indexed_at,
+    }));
 
   const rows = flavors
     .map((f) => {
-      const updated = f.last_modified ?? "";
+      // The dataset's own last update, falling back to ingest time while
+      // last_modified is null; date part only.
+      const updated = f.last_modified ?? f.indexed_at ?? "";
       const publisher = publisherOf(f.flavor);
       const publisherCell = publisher.name !== f.flavor ? escapeHtml(publisher.name) : "";
       return `<tr><td><span class="coll-cell">${logoImg(f.flavor)}<a href="/collections/${escapeHtml(f.flavor)}">${escapeHtml(f.flavor)}</a></span></td>` +

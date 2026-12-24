@@ -233,7 +233,7 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
   const engine = opts.engine ?? (await flavorEngine(opts.flavor));
 
   const manifest = await pull(fetchImpl, `${pages}/index/manifest.json`)
-    .then((r) => r.json() as Promise<{ shards: number; index?: string; count?: number }>);
+    .then((r) => r.json() as Promise<{ shards: number; index?: string; count?: number; generated?: string }>);
   if (!Number.isInteger(manifest.shards) || manifest.shards < 0) throw new Error("manifest has no shard count");
   log(`manifest ok, shards=${manifest.shards}`);
 
@@ -451,6 +451,14 @@ export async function* produceV2Chunks(opts: ProduceOptions): AsyncGenerator<V2C
     // A truncated run must not stamp `final`: the wave's ghost cleanup
     // would delete every row the truncation never reached.
     last.final = completed;
+    // The dataset's own last-update date: the machine-index manifest's
+    // `generated` stamp (e.g. "2026-12-23"), carried on the final chunk so
+    // the flavors_v2 upsert records when the dataset itself changed rather
+    // than when it was ingested. No stamp (or a truncated run) leaves it
+    // null; the readers fall back to indexed_at.
+    last.lastModified = completed && typeof manifest.generated === "string" && manifest.generated
+      ? manifest.generated
+      : null;
     yield last;
   }
 }

@@ -97,6 +97,31 @@ function filterConditions(
 }
 
 /**
+ * The fuzzy lane of `/v3/documents?q=`: the trigram matches a full text page
+ * did not hold (the lane runs only when the text search left the page short).
+ *
+ * No `ORDER BY rank`: FTS5 scores every match of the term before it can apply
+ * the limit - 769 ms of D1 CPU for "management" at 99 rows read, where the
+ * unordered scan answers in 13 ms (relaton-api-js#295). The lane is a
+ * fallback for a normalized-token-only match, not a ranking.
+ *
+ * The scan is not filtered in SQL: a flavor filter on the join makes the
+ * planner drive the trigram matches and read the whole match set (57k rows
+ * for "management" in iso, relaton-api-js#295). The caller applies the scope
+ * to the few rows the bounded scan returns. The scope columns come along for
+ * that test.
+ */
+export function collectionFuzzyQuery(q: string, limit: number): BoundQuery {
+  return {
+    sql: `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status,
+       snippet(documents_search_trigram, -1, '<mark>', '</mark>', '…', 12) AS highlight
+ FROM documents_search_trigram t JOIN documents_search s ON s.rowid = t.rowid
+ WHERE documents_search_trigram MATCH ?1 LIMIT ?2`,
+    binds: [ftsPhrase(q), limit],
+  };
+}
+
+/**
  * The dense-query fast path (relaton-api-js#295): walk documents_search in
  * key order and test the substring with LIKE. SQLite streams the bounded
  * subquery, so a common term stops as soon as the page fills; a sparse term

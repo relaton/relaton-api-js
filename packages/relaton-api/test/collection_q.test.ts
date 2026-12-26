@@ -8,7 +8,7 @@ import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
-import { collectionLikeScanQuery, collectionTextQuery } from "../src/lib/collection_search";
+import { collectionFuzzyQuery, collectionLikeScanQuery, collectionTextQuery } from "../src/lib/collection_search";
 
 const DOC = (docid: string, type: string, year: string, title: string, language = "en") => ({
   doctype: "standard",
@@ -107,6 +107,16 @@ describe("GET /v3/documents?q= through the trigram index", () => {
     const body = await collection("q=O19115&limit=5");
     expect(body.items).toEqual([]);
     expect(body.fuzzy_hits.map((h) => h.key)).toContain("ISO 19115-1:2014");
+  });
+
+  it("scopes the fuzzy lane to the caller's filters (relaton-api-js#295)", async () => {
+    // The lane used to rank every match of the phrase corpus-wide: a query
+    // scoped to gost answered with ISO hits from the other flavor.
+    const scoped = await collection("q=O19115&flavor=gost");
+    expect(scoped.items).toEqual([]);
+    expect(scoped.fuzzy_hits).toEqual([]);
+    const own = await collection("q=O19115&flavor=iso");
+    expect(own.fuzzy_hits.map((h) => h.key)).toContain("ISO 19115-1:2014");
   });
 
   it("answers a q with a control character", async () => {
@@ -224,6 +234,27 @@ describe("collectionTextQuery", () => {
     expect(plan).not.toMatch(/\b(titles|identifiers|documents_v2)\b/);
     expect(plan).not.toMatch(/SCAN (s|documents_search)\b(?! USING)/);
     expect(plan).toMatch(/SCAN s USING INDEX sqlite_autoindex_documents_search_1/);
+    expect(plan).not.toMatch(/TEMP B-TREE/);
+  });
+});
+
+describe("collectionFuzzyQuery", () => {
+  it("is an unordered, unfiltered scan of the trigram index", async () => {
+    // ORDER BY rank makes FTS5 score every match before the limit: 769 ms of
+    // D1 CPU for a common term where the unordered scan answers in 13 ms.
+    // A SQL flavor filter makes the planner drive the trigram matches and
+    // read the whole match set instead - the caller scopes the rows
+    // (relaton-api-js#295).
+    const query = collectionFuzzyQuery("management", 50);
+    expect(query.sql).not.toMatch(/ORDER BY/);
+    expect(query.sql).not.toMatch(/flavor =/);
+    expect(query.sql).toMatch(/s\.year, s\.doctype, s\.status/);
+    expect(query.binds).toEqual(['"management"', 50]);
+    const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${query.sql}`)
+      .bind(...query.binds)
+      .all<{ detail: string }>();
+    const plan = (results ?? []).map((r) => r.detail).join("\n");
+    expect(plan).toMatch(/VIRTUAL TABLE INDEX/);
     expect(plan).not.toMatch(/TEMP B-TREE/);
   });
 });

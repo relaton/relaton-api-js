@@ -23,7 +23,7 @@ import { timingsFor } from "../lib/timing";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
-import { ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
+import { collectionFuzzyQuery, ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
 import { recordGrammarMiss } from "../lib/obs";
 import { readRemoteDocument, REMOTE_RETRY_AFTER_SECONDS, REMOTE_UNAVAILABLE_PROBLEM_TYPE } from "../remote/read";
 import { CITE_STYLES, isCiteStyle, renderCitation } from "../lib/cite";
@@ -761,21 +761,26 @@ v3Routes.openapi(collectionRoute, async (c) => {
     api: `/v3/documents/${encodeURIComponent(r.key)}`,
   }));
 
-  type FuzzyRow = { key: string; flavor: string; docid: string; title: string; highlight: string };
+  type FuzzyRow = {
+    key: string; flavor: string; docid: string; title: string;
+    year: number | null; doctype: string | null; status: string | null; highlight: string;
+  };
   let fuzzy: { key: string; flavor: string; docid: string; title: string | null; highlight: string }[] = [];
   if (text && text.length >= 3 && items.length < limit) {
-    const fuzzyMatches = await timings.measure("trigram", () => c.env.DB.prepare(
-      `SELECT s.key, s.flavor, s.docid, s.title,
-              snippet(documents_search_trigram, -1, '<mark>', '</mark>', '…', 12) AS highlight
-       FROM documents_search_trigram t
-       JOIN documents_search s ON s.rowid = t.rowid
-       WHERE documents_search_trigram MATCH ?
-       ORDER BY rank LIMIT ?`,
-    ).bind(ftsPhrase(text), limit * 2).all<FuzzyRow>());
+    // The lane is an unordered, unfiltered scan (see collectionFuzzyQuery):
+    // the scope is applied here, so a scoped query never answers with hits
+    // from another flavor, year, doctype or status.
+    const fuzzyQuery = collectionFuzzyQuery(text, limit * 2);
+    const fuzzyMatches = await timings.measure("trigram", () => c.env.DB.prepare(fuzzyQuery.sql)
+      .bind(...fuzzyQuery.binds).all<FuzzyRow>());
     timings.d1(fuzzyMatches);
     const seen = new Set(items.map((i) => i.key));
     fuzzy = (fuzzyMatches.results ?? [])
       .filter((m) => !seen.has(m.key))
+      .filter((m) => (!q.flavor || m.flavor === q.flavor)
+        && (q.year === undefined || m.year === q.year)
+        && (!q.doctype || m.doctype === q.doctype)
+        && (!q.status || m.status === q.status))
       .slice(0, limit)
       .map((m) => ({ key: m.key, flavor: m.flavor, docid: m.docid, title: m.title, highlight: m.highlight }));
   }

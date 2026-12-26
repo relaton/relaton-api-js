@@ -44,6 +44,7 @@ interface UpdateRow {
   updated_at: string;
   indexed_at: string;
   index_sha256: string | null;
+  ingest: boolean;
 }
 
 interface UpdatesBody {
@@ -109,6 +110,7 @@ describe("GET /v3/updates", () => {
         updated_at: "2026-12-21T00:00:00Z",
         indexed_at: "2026-12-21T00:00:00Z",
         index_sha256: null,
+        ingest: true,
       },
       {
         flavor: "iso",
@@ -117,6 +119,7 @@ describe("GET /v3/updates", () => {
         updated_at: "2026-12-20",
         indexed_at: "2026-12-22T00:00:00Z",
         index_sha256: "sha-iso",
+        ingest: true,
       },
     ]);
   });
@@ -190,6 +193,30 @@ describe("GET /v3/updates", () => {
     const doc = await res.json<{ paths: Record<string, { get?: { parameters?: { name: string }[] } }> }>();
     expect(doc.paths["/v3/updates"]).toBeDefined();
     expect((doc.paths["/v3/updates"]?.get?.parameters ?? []).map((p) => p.name)).toContain("since");
+  });
+
+  it("marks a flavor the fleet no longer ingests as ingest: false, and clears the mark when it returns", async () => {
+    // The sweep's ingest:<flavor> marker (relaton-api-js#311): a superseded
+    // dataset such as ids has a frozen indexed_at by decision, not by a
+    // missed wave, and both flavor surfaces say so.
+    const mark = (value: string) => env.DB.prepare(
+      "INSERT INTO meta (key, value) VALUES ('ingest:ietf', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ).bind(value).run();
+
+    await mark("false");
+    expect((await updates()).flavors).toMatchObject([
+      { flavor: "ietf", ingest: false },
+      { flavor: "iso", ingest: true },
+    ]);
+    const flavors = await (await SELF.fetch("http://localhost/v3/flavors")).json<{ flavors: { flavor: string; ingest: boolean }[] }>();
+    expect(Object.fromEntries(flavors.flavors.map((f) => [f.flavor, f.ingest]))).toEqual({ ietf: false, iso: true });
+
+    await mark("true");
+    expect((await updates()).flavors).toMatchObject([
+      { flavor: "ietf", ingest: true },
+      { flavor: "iso", ingest: true },
+    ]);
+    await env.DB.prepare("DELETE FROM meta WHERE key = 'ingest:ietf'").run();
   });
 });
 

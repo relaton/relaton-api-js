@@ -264,7 +264,7 @@ const flavorsRoute = createRoute({
   path: "/v3/flavors",
   responses: {
     200: {
-      description: "Per-flavor coverage",
+      description: "Per-flavor coverage. `ingest: false` marks a dataset a combined one supersedes (its indexed_at is frozen by decision, not stale)",
       content: { "application/json": { schema: z.any() } },
     },
   },
@@ -816,16 +816,32 @@ interface FlavorV2Row {
 }
 
 // flavors_v2 rows (flavor-ordered) with each flavor's index generation
-// marker from the meta table.
-async function flavorsWithSha(db: D1Database): Promise<(FlavorV2Row & { index_sha256: string | null })[]> {
+// marker from the meta table, and whether the fleet still ingests the
+// dataset: `ingest:<flavor> = 'false'` is a dataset a combined one
+// supersedes (relaton/relaton-support configs.yml), which the sweep never
+// re-ingests - so its indexed_at is frozen by decision, not by a missed
+// wave. Reported, because a frozen row with no marker reads as a stale
+// flavor (relaton-api-js#311).
+async function flavorsWithSha(db: D1Database): Promise<(FlavorV2Row & { index_sha256: string | null; ingest: boolean })[]> {
   const { results } = await db.prepare(
     "SELECT flavor, repo, last_modified, indexed_at, doc_count FROM flavors_v2 ORDER BY flavor",
   ).all<FlavorV2Row>();
-  const { results: shas } = await db.prepare(
-    "SELECT key, value FROM meta WHERE key LIKE 'index_sha256:%'",
+  const { results: markers } = await db.prepare(
+    "SELECT key, value FROM meta WHERE key LIKE 'index_sha256:%' OR key LIKE 'ingest:%'",
   ).all<{ key: string; value: string }>();
-  const shaOf = new Map((shas ?? []).map((row) => [row.key.slice("index_sha256:".length), row.value]));
-  return (results ?? []).map((row) => ({ ...row, index_sha256: shaOf.get(row.flavor) ?? null }));
+  const shaOf = new Map<string, string>();
+  const retired = new Set<string>();
+  for (const row of markers ?? []) {
+    if (row.key.startsWith("index_sha256:")) shaOf.set(row.key.slice("index_sha256:".length), row.value);
+    else if (row.key.startsWith("ingest:") && row.value === "false") retired.add(row.key.slice("ingest:".length));
+  }
+  return (results ?? []).map((row) => ({
+    ...row,
+    index_sha256: shaOf.get(row.flavor) ?? null,
+    // A flavor with no marker is ingested: only an explicit `ingest: false`
+    // retires a dataset.
+    ingest: !retired.has(row.flavor),
+  }));
 }
 
 v3Routes.openapi(flavorsRoute, async (c) => {
@@ -865,6 +881,7 @@ v3Routes.openapi(updatesRoute, async (c) => {
       updated_at: row.last_modified ?? row.indexed_at,
       indexed_at: row.indexed_at,
       index_sha256: row.index_sha256,
+      ingest: row.ingest,
     }))
     .filter((f) => since === null || updatedOnOrAfter(f.updated_at, since));
   // generated_at is the answer's clock, not the data: the ETag covers the

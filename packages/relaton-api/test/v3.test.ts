@@ -320,7 +320,7 @@ describe("GET /v3/flavors and /v3/version", () => {
   it("reports coverage and versions", async () => {
     const flavors = await SELF.fetch("http://localhost/v3/flavors");
     const flavorBody = await flavors.json<{ flavors: { flavor: string; doc_count: number }[] }>();
-    expect(flavorBody.flavors).toEqual([{ flavor: "iso", repo: "relaton/relaton-data-iso", last_modified: null, indexed_at: expect.any(String), doc_count: 3, index_sha256: null }]);
+    expect(flavorBody.flavors).toEqual([{ flavor: "iso", repo: "relaton/relaton-data-iso", last_modified: null, indexed_at: expect.any(String), doc_count: 3, index_sha256: null, ingest: true }]);
 
     const version = await SELF.fetch("http://localhost/v3/version");
     const versionBody = await version.json<{ release: string; relaton: string }>();

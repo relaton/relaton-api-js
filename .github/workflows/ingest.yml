@@ -147,6 +147,30 @@ jobs:
           echo "flavors=$(cat flavors.json)" >> "$GITHUB_OUTPUT"
           cat flavors.json
 
+      - name: Stamp the fleet's ingest membership
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # A dataset a combined one supersedes (`ingest: false` in the fleet
+          # census: ids, rfcs, rfcsubseries, itu-r) is never re-ingested, so
+          # its flavors_v2 row freezes - and /v3/flavors read that as a stale
+          # flavor for ten days (relaton-api-js#311). The sweep stamps the
+          # fleet's verdict into the meta table and the API reports the
+          # dataset as no longer ingested, so the frozen row is legible.
+          # Both lanes: the marker is not part of a wave, so the reader lane
+          # must see it without waiting for a promotion. Any failure keeps
+          # the stored markers - this step never fails a sweep.
+          if ! curl -sf https://raw.githubusercontent.com/relaton/support/main/data-index/configs.yml > ingest-configs.yml; then
+            echo "::warning::could not read the fleet census - keeping the stored ingest markers"
+            exit 0
+          fi
+          node tools/ingest_membership.mjs ingest-markers < ingest-configs.yml > ingest-markers.sql
+          for db in api-relaton-org api-relaton-org-shadow; do
+            npx wrangler d1 execute "$db" --remote --file=ingest-markers.sql --yes \
+              || echo "::warning::could not stamp the ingest markers into ${db}"
+          done
+
   ingest-v2:
     needs: matrix
     if: needs.matrix.outputs.flavors != '[]'

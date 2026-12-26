@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ingestMembership, skippedFlavors, staleFlavors, storedShas, sweepFlavors } from "./ingest_membership.mjs";
+import { ingestMarkerSql, ingestMembership, skippedFlavors, staleFlavors, storedShas, sweepFlavors } from "./ingest_membership.mjs";
 
 const configsYaml = `
 repos:
@@ -117,4 +117,27 @@ test("the CLI skipped command prints the ingest: false repos as JSON", () => {
   const result = spawnSync(process.execPath, [cliPath, "skipped"], { input: configsYaml, encoding: "utf8" });
   assert.equal(result.status, 0);
   assert.equal(result.stdout, '["ids","itu-r"]\n');
+});
+
+test("ingestMarkerSql writes one meta row per fleet row: 'false' for the skipped, 'true' for members", () => {
+  const sql = ingestMarkerSql(configsYaml);
+  assert.equal(sql, [
+    "INSERT INTO meta (key, value) VALUES ('ingest:ids', 'false') ON CONFLICT (key) DO UPDATE SET value = excluded.value;",
+    "INSERT INTO meta (key, value) VALUES ('ingest:iso', 'true') ON CONFLICT (key) DO UPDATE SET value = excluded.value;",
+    "INSERT INTO meta (key, value) VALUES ('ingest:itu', 'true') ON CONFLICT (key) DO UPDATE SET value = excluded.value;",
+    "INSERT INTO meta (key, value) VALUES ('ingest:itu-r', 'false') ON CONFLICT (key) DO UPDATE SET value = excluded.value;",
+  ].join("\n") + "\n");
+});
+
+test("ingestMarkerSql clears a marker when a repo is a member again, and quotes a hostile repo name", () => {
+  const sql = ingestMarkerSql("repos:\n  - { repo: \"o'hara\", ingest: true }\n");
+  assert.equal(sql, "INSERT INTO meta (key, value) VALUES ('ingest:o''hara', 'true') ON CONFLICT (key) DO UPDATE SET value = excluded.value;\n");
+  assert.equal(ingestMarkerSql("repos: []\n"), "");
+});
+
+test("the CLI ingest-markers command prints the marker SQL", () => {
+  const result = spawnSync(process.execPath, [cliPath, "ingest-markers"], { input: configsYaml, encoding: "utf8" });
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, ingestMarkerSql(configsYaml));
+  assert.match(result.stdout, /'ingest:ids', 'false'/);
 });

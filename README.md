@@ -15,8 +15,8 @@ can deploy its own instance of this API — see [Deploying your own](#deploying-
 | `GET /v3/search?q=&flavor=&doctype=&status=&year=&semantic=&cursor=&limit=` | Relevance-ranked hybrid search: identifier pin, then keyword (bm25) + trigram + semantic lanes fused by weighted RRF, per-lane ranks on every item — see [the rank contract](docs/search-rank-contract.md) |
 | `POST /v3/validate` | Citation validation (#182): `{references: [...]}` or `{text}` (one reference per line; list markers and titles after the first comma are dropped), optional `style`/`lang` → per reference `verdict` (`ok`/`warning`/`error`) with `parsed`, `resolved`, `dated`, `current`, `superseded`, `cited` checks and a `summary`; max 50 references; `?format=markdown` (or `Accept: text/markdown`) gives a report table. An undated reference is a warning that lists its editions as `alternatives` — the API never picks an edition for it |
 | `GET /v3/resolve?q=&flavor=&limit=&cursor=` | Any identifier string → the `@pubid/pubid` grammar parse (`parse_ok`, `flavor`, `parsed`, `canonical`) + ranked candidate record keys, one per record at its best tier: `exact` (record key, or the same id by the pubid model) > `lookup` / `slug` / `docid` (identity lanes) > `dated` > `undated` (newest first) > `subset` (adds a part or a copublisher) > `supplement` (all confirmed by the pubid subset match) > `substring` > `fuzzy` (trigram; these two only when nothing else matched). Cursor paging (`cursor` → `next_cursor`, `Link: rel="next"`) continues the ranked list while it has more. Candidates are discovery aids, never authority. Every flavor parses through its `@pubid/pubid` worker entry. The PARG flavors and itu load the shared wasm on first use. Wire types: `ResolveResponse` from `@relaton/api` |
-| `GET /v3/flavors`, `GET /v3/version` | Per-flavor coverage; release + model versions |
-| `GET /v3/updates?since=YYYY-MM-DD` | Per-flavor last update → `{generated_at, flavors: [{flavor, repo, doc_count, updated_at, indexed_at, index_sha256}]}`, flavor-ordered. `updated_at` is the dataset's own last-update date — the machine index manifest's `generated`, stamped on ingest as `last_modified` — falling back to `indexed_at` while it is null. `since` (a date, or a full ISO timestamp; a bare date reads at its UTC day start) keeps only record sets whose `updated_at` is on/after that point; an invalid value is 400 problem+json. Strong ETag, `If-None-Match` → 304, `Cache-Control: public, max-age=60` |
+| `GET /v3/flavors`, `GET /v3/version` | Per-flavor coverage — `[{flavor, repo, last_modified, indexed_at, doc_count, index_sha256, ingest}]`, flavor-ordered; `ingest: false` marks a dataset the fleet no longer ingests (a combined dataset supersedes it, so its `indexed_at` is frozen by decision); release + model versions |
+| `GET /v3/updates?since=YYYY-MM-DD` | Per-flavor last update → `{generated_at, flavors: [{flavor, repo, doc_count, updated_at, indexed_at, index_sha256, ingest}]}`, flavor-ordered. `updated_at` is the dataset's own last-update date — the machine index manifest's `generated`, stamped on ingest as `last_modified` — falling back to `indexed_at` while it is null. `since` (a date, or a full ISO timestamp; a bare date reads at its UTC day start) keeps only record sets whose `updated_at` is on/after that point; an invalid value is 400 problem+json. Strong ETag, `If-None-Match` → 304, `Cache-Control: public, max-age=60` |
 | `GET /schema`, `GET /schema/relaton-{bib-item,ietf-item}.json` | The model JSON Schemas (draft 2020-12), served from the `relaton` npm package |
 | `GET /openapi.json`, `GET /docs` | OpenAPI 3.1 spec + Scalar UI |
 | `POST /graphql` | GraphQL across all flavors (`document`, `documents(code/flavor/title/year/doctype, first/after)`, `flavors`, `version`); GraphiQL playground at GET `/graphql` |
@@ -465,7 +465,11 @@ D1/R2). To enable, add the binding in `wrangler.jsonc`:
 ## Status
 
 `GET /v3/flavors` is the public health signal: per-flavor coverage (repo,
-index timestamp, doc count). A flavor row with a stale `indexed_at` or a
+index timestamp, doc count, `ingest`). A flavor row with `ingest: false` is
+a dataset a combined one supersedes (relaton/support's `configs.yml`): the
+sweep never re-ingests it, its `indexed_at` is frozen by decision, and the
+freshness census does not expect it to move (`ids`, `rfcs`, `rfcsubseries`,
+`itu-r` today). Any other flavor row with a stale `indexed_at` or a
 dropped count means its ingest wave did not finish — re-run
 `relaton-api ingest <flavor> --v2`.
 

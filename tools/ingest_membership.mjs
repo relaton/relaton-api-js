@@ -48,6 +48,31 @@ export function ingestMembership(configsYaml, flavor) {
 }
 
 const INDEX_SHA_PREFIX = "index_sha256:";
+const INGEST_PREFIX = "ingest:";
+
+/**
+ * SQL that records the fleet's ingest membership in the meta table, one
+ * `ingest:<flavor>` row per fleet row: 'false' for a dataset configs.yml
+ * marks `ingest: false` (a combined dataset supersedes it, so the sweep
+ * never re-ingests it and its `indexed_at` stays where the last wave left
+ * it), 'true' for a member. `/v3/flavors` and `/v3/updates` read the marker
+ * to report the dataset as no longer ingested: a frozen indexed_at is a
+ * deliberate state, not a stale flavor (relaton-api-js#311 - the `ids` row
+ * read as stale for ten days after the ietf unified dataset took it over).
+ * @param {string} configsYaml The text of relaton/support data-index/configs.yml.
+ * @returns {string} The SQL script, one upsert per fleet row.
+ */
+export function ingestMarkerSql(configsYaml) {
+  const literals = (value) => String(value).replaceAll("'", "''");
+  const rows = fleetRows(configsYaml)
+    .map((row) => [row.repo, isIngestMember(row) ? "true" : "false"])
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return rows
+    .map(([flavor, value]) =>
+      `INSERT INTO meta (key, value) VALUES ('${INGEST_PREFIX}${literals(flavor)}', '${value}') ` +
+      "ON CONFLICT (key) DO UPDATE SET value = excluded.value;")
+    .join("\n") + (rows.length ? "\n" : "");
+}
 
 /**
  * The ingest members whose published machine index changed since their last full wave.
@@ -98,7 +123,7 @@ async function readableManifestShas(flavors) {
   return Object.fromEntries(entries);
 }
 
-const USAGE = "usage: ingest_membership.mjs member <flavor> | sweep | skipped | stale <wrangler-meta.json>  (configs.yml on stdin)\n";
+const USAGE = "usage: ingest_membership.mjs member <flavor> | sweep | skipped | ingest-markers | stale <wrangler-meta.json>  (configs.yml on stdin)\n";
 
 async function runCli([command, argument]) {
   const configsYaml = readFileSync(0, "utf8");
@@ -110,6 +135,8 @@ async function runCli([command, argument]) {
     process.stdout.write(`${JSON.stringify(sweepFlavors(configsYaml))}\n`);
   } else if (command === "skipped") {
     process.stdout.write(`${JSON.stringify(skippedFlavors(configsYaml))}\n`);
+  } else if (command === "ingest-markers") {
+    process.stdout.write(ingestMarkerSql(configsYaml));
   } else if (command === "stale" && argument) {
     const stored = storedShas(readFileSync(argument, "utf8"));
     const members = sweepFlavors(configsYaml);

@@ -8,7 +8,7 @@ declare const process: {
   exit(code?: number): never;
 };
 
-const { apiBase, adminToken, reconcile } = __cli;
+const { apiBase, adminToken, reconcile, renderSqlStatement, sqliteLiteral } = __cli;
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -64,5 +64,43 @@ describe("config helpers", () => {
     expect(adminToken({ admin: { token_env: "MY_TOKEN" } })).toBe("sekrit");
     expect(adminToken({}, "MY_TOKEN")).toBe("sekrit");
     delete process.env.MY_TOKEN;
+  });
+});
+
+// The `wrangler d1 execute --remote --file` import path (relaton-api-js#155):
+// a raw NUL byte anywhere in the file ends the import stream and wrangler
+// still exits 0, so every statement after it is silently lost. The etsi
+// legs of 2026-11-12 lost their tail to one abstract carrying a literal NUL.
+describe("the D1 import file has no NUL bytes", () => {
+  it("strips a NUL from a bound string", () => {
+    expect(sqliteLiteral("durin\u0000g")).toBe("'during'");
+    expect(sqliteLiteral("a\u0000b\u0000c")).toBe("'abc'");
+    expect(sqliteLiteral("durin\u0000g")).not.toContain("\u0000");
+  });
+
+  it("keeps quoting, numbers, booleans and NULL as SQLite literals", () => {
+    expect(sqliteLiteral("O'Hara")).toBe("'O''Hara'");
+    expect(sqliteLiteral(42)).toBe("42");
+    expect(sqliteLiteral(NaN)).toBe("NULL");
+    expect(sqliteLiteral(true)).toBe("1");
+    expect(sqliteLiteral(null)).toBe("NULL");
+    expect(sqliteLiteral(undefined)).toBe("NULL");
+  });
+
+  it("renders an ingest statement (bare ? binds) with no NUL and the trailing semicolon", () => {
+    const st = { sql: "INSERT INTO t (v) VALUES (?)", binds: ["durin\u0000g"] };
+    expect(renderSqlStatement(st)).toBe("INSERT INTO t (v) VALUES ('during');");
+  });
+
+  it("renders a numbered statement (?N binds) with no NUL", () => {
+    const st = { sql: "UPDATE t SET v = ?2 WHERE k = ?1", binds: ["k", "dur\u0000ing"] };
+    expect(renderSqlStatement(st)).toBe("UPDATE t SET v = 'during' WHERE k = 'k';");
+  });
+
+  it("fails the wave when a NUL is baked into the SQL text instead of letting wrangler drop the rest", () => {
+    // sqliteLiteral strips binds; a NUL in the statement text is the case the
+    // guard exists for - throw, so the dump exits non-zero before importing.
+    const st = { sql: "INSERT INTO t (v) VALUES ('durin\u0000g')", binds: [] };
+    expect(() => renderSqlStatement(st)).toThrow(/NUL/);
   });
 });

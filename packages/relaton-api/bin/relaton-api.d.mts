@@ -41,4 +41,6 @@ export declare const __cli: {
     token: string,
   ): Promise<void>;
   resolveEnvValue(value: unknown): unknown;
+  sqliteLiteral(value: unknown): string;
+  renderSqlStatement(statement: { sql: string; binds: unknown[] }): string;
 };

@@ -162,6 +162,26 @@ function sqliteLiteral(v) {
   return `'${String(v).replaceAll("\u0000", "").replaceAll("'", "''")}'`;
 }
 
+// One statement as the file line `wrangler d1 execute --remote --file`
+// reads it: ingest statements use bare "?" in positional order, the
+// reconcile and final-chunk statements use numbered "?N" binds.
+// A raw NUL byte that reaches the text (a literal baked into the SQL, not a
+// bind - sqliteLiteral strips binds) would end the D1 import stream:
+// wrangler drops every statement after it and still exits 0 (relaton-api-js#155,
+// the 2026-11-12 etsi legs). Fail here instead of truncating the wave.
+function renderSqlStatement(st) {
+  const rendered = /\?\d/.test(st.sql)
+    ? st.sql.replace(/\?(\d+)/g, (_, n) => sqliteLiteral(st.binds[Number(n) - 1]))
+    : st.sql.replace(/\?/g, () => sqliteLiteral(st.binds.shift()));
+  const text = rendered.endsWith(";") ? rendered : `${rendered};`;
+  if (text.includes("\u0000")) {
+    throw new Error(
+      "statement carries a raw NUL byte - wrangler d1 execute --remote would silently drop every statement after it (relaton-api-js#155)",
+    );
+  }
+  return text;
+}
+
 // Bulk mode: walk the machine index with the same producer (fetch throttle,
 // fatal enumeration, resume support) but write the statements as SQLite
 // literals instead of POSTing chunks - `wrangler d1 execute --remote --file` executes the
@@ -213,13 +233,7 @@ async function dumpSqlV2(flavor, values, outDir) {
   let rows = 0;
   const writeStmts = (stmts) => {
     for (const st of stmts) {
-      // ingest statements use bare "?" in positional order; the reconcile
-      // and final-chunk statements use numbered "?N" binds.
-      const rendered = /\?\d/.test(st.sql)
-        ? st.sql.replace(/\?(\d+)/g, (_, n) => sqliteLiteral(st.binds[Number(n) - 1]))
-        : st.sql.replace(/\?/g, () => sqliteLiteral(st.binds.shift()));
-      const text = rendered.endsWith(";") ? rendered : `${rendered};`;
-      const buf = `${text}\n`;
+      const buf = `${renderSqlStatement(st)}\n`;
       if (fileBytes + buf.length > FILE_CAP) {
         out.end();
         fileNo += 1;
@@ -504,7 +518,7 @@ async function check() {
 
 const commands = { init: scaffold, check, deploy, ingest, "": usage };
 
-export const __cli = { apiBase, adminToken, loadConfig, postJson, reconcile, ingestV2, resolveEnvValue };
+export const __cli = { apiBase, adminToken, loadConfig, postJson, reconcile, ingestV2, resolveEnvValue, renderSqlStatement, sqliteLiteral };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const fn = commands[command ?? ""];

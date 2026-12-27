@@ -66,10 +66,11 @@ walks and exports. Use `/v3/search` when the order must mean relevance.
       "score": 0.038573, "pinned": false,
       "lanes": { "keyword": 1, "trigram": 2, "semantic": 4 },
       "highlight": "<mark>Quality management</mark> systems — Requirements",
-      "api": "/v3/documents/ISO%209001%3A2015"
+      "api": "/v3/documents/ISO%209001%3A2015",
+      "availability": "preview"
     }
   ],
-  "facets": { "flavor": [{ "value": "iso", "count": 4 }], "doctype": [], "status": [] },
+  "facets": { "flavor": [{ "value": "iso", "count": 4 }], "doctype": [], "status": [], "availability": [{ "value": "preview", "count": 4 }] },
   "next_cursor": "…"
 }
 ```
@@ -82,6 +83,10 @@ walks and exports. Use `/v3/search` when the order must mean relevance.
   alone. This is never an error.
 - `facets` count the keyword-lane hits — the unfiltered top `depth` (100)
   keyword matches — so a client can show what each filter would leave.
+- `availability` on an item and the `availability` facet are the document's
+  availability class (`lib/availability`): `open`, `preview`, `commercial`
+  or `unknown`, a property of the flavour and not a rank input. `?availability=`
+  keeps one level in every lane, the identifier pin included.
 - A `Link: rel="next"` header repeats `next_cursor`.
 
 ## Cursors

@@ -3,6 +3,7 @@ import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
 import { getDocument, listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
 import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
+import { AVAILABILITY_VALUES, accessLinksFor, availabilityFacet, availabilityOf } from "../lib/availability";
 import {
   allPartsBaseOf,
   applyPublicationDateFilter,
@@ -236,7 +237,7 @@ const keyRoute = createRoute({
     }),
   },
   responses: {
-    200: { description: "The document in the negotiated representation: JSON (`application/json`, the default), Relaton XML (`application/relaton+xml`, `application/xml`), YAML (`application/yaml`, `application/x-yaml`), or a citation export — BibTeX (`application/x-bibtex`), RIS (`text/x-research-info-systems`), CSL-JSON (`application/vnd.citationstyles.csl+json`), also selectable with `?format=`. The response carries `Vary: Accept`; BibTeX/RIS/CSL-JSON set `Content-Disposition` as a download. A dataset document answers first; a key of a remote namespace (a DOI, behind the remote cache's allowlist) answers the item this API fetched, validated and stored from the upstream, with its provenance headers", content: { "*/*": { schema: z.any() } } },
+    200: { description: "The document in the negotiated representation: JSON (`application/json`, the default), Relaton XML (`application/relaton+xml`, `application/xml`), YAML (`application/yaml`, `application/x-yaml`), or a citation export — BibTeX (`application/x-bibtex`), RIS (`text/x-research-info-systems`), CSL-JSON (`application/vnd.citationstyles.csl+json`), also selectable with `?format=`. The response carries `Vary: Accept`; BibTeX/RIS/CSL-JSON set `Content-Disposition` as a download. The JSON representation carries `availability` — `open` | `preview` | `commercial` | `unknown`, the same flavour class the `/v3/documents/facets` facet and the `/v3/search` filter count — and `access`, the places the document can be obtained: the record's own normalised link (`role: publisher`, or `reseller` for a resold designation), any recorded preview link (`role: preview`), and the other realizations of the same work (co-publisher editions, and the authorised reseller's page for a resold designation, e.g. BSI's page for an ASTM work). A dataset document answers first; a key of a remote namespace (a DOI, behind the remote cache's allowlist) answers the item this API fetched, validated and stored from the upstream, with its provenance headers", content: { "*/*": { schema: z.any() } } },
     304: { description: "Not modified (ETag match)" },
     400: { description: "Invalid publication_date_before/after (not a valid YYYY-MM-DD date)", content: { "application/problem+json": { schema: z.any() } } },
     404: { description: "Unknown key, unknown flavor realization, or no edition in the requested publication date range. A remote-cached key answers 404 here too — a source-confirmed miss, or a namespace this deployment does not parse", content: { "application/problem+json": { schema: z.any() } } },
@@ -430,7 +431,10 @@ const facetsRoute = createRoute({
     }),
   },
   responses: {
-    200: { description: "Per-field value counts for the current query — the drill-down filters", content: { "application/json": { schema: z.any() } } },
+    200: {
+      description: "Per-field value counts for the current query — the drill-down filters. `availability` counts the three documented levels and `unknown` over the rows the other facets cover (a flavour class: `open` freely downloadable, `preview` a free preview link is recorded, `commercial` purchase required, `unknown` no recorded evidence)",
+      content: { "application/json": { schema: z.any() } },
+    },
   },
 });
 
@@ -541,14 +545,25 @@ v3Routes.openapi(facetsRoute, async (c) => {
     (await c.env.DB.prepare(
       `SELECT ${column} AS value, COUNT(*) AS n FROM documents_search ${withWhere} ${column} IS NOT NULL GROUP BY +${column} ORDER BY n DESC LIMIT 15`,
     ).bind(...binds).all<{ value: string | number; n: number }>()).results ?? [];
-  const [publisher, doctype, flavor, years] = await Promise.all([
+  // The flavor facet is cut to 15, but the availability facet is a fold of
+  // every flavour present (a flavour class, lib/availability) — one group-by
+  // answers both.
+  const flavorCounts = (await c.env.DB.prepare(
+    `SELECT flavor AS value, COUNT(*) AS n FROM documents_search ${withWhere} flavor IS NOT NULL GROUP BY +flavor ORDER BY n DESC`,
+  ).bind(...binds).all<{ value: string; n: number }>()).results ?? [];
+  const [publisher, doctype, years] = await Promise.all([
     facetOf("publisher"),
     facetOf("doctype"),
-    facetOf("flavor"),
     facetOf("year"),
   ]);
   return c.json({
-    facets: { publisher, doctype, flavor, year: years },
+    facets: {
+      publisher,
+      doctype,
+      flavor: flavorCounts.slice(0, 15),
+      year: years,
+      availability: availabilityFacet(flavorCounts),
+    },
   });
 });
 
@@ -801,7 +816,13 @@ v3Routes.openapi(keyRoute, async (c) => {
     // variant (all-parts, undated, date-range) exactly as JSON does.
     body = renderExport(doc.data, exportFormat);
   } else {
-    body = JSON.stringify(doc.data);
+    // The JSON representation carries the availability/access metadata
+    // (relaton-api-js#322): `availability` is the flavour class the facet
+    // and the search filter count, `access` the record's own normalised
+    // link plus every recorded realization of the Work (co-publisher and
+    // reseller pages, the recorded preview link).
+    const access = await accessLinksFor(c.env.DB, c.env.BUCKET, doc, realizations);
+    body = JSON.stringify({ ...doc.data, availability: availabilityOf(doc.flavor), access });
   }
 
   const etag = await etagOf(body);
@@ -1370,6 +1391,9 @@ const searchRoute = createRoute({
       doctype: z.string().optional(),
       status: z.string().optional(),
       year: z.coerce.number().int().optional(),
+      availability: z.enum(AVAILABILITY_VALUES).optional().openapi({
+        description: "Only documents of this availability level: `open` (freely downloadable), `preview` (a free preview link is recorded), `commercial` (purchase required), `unknown` (no recorded evidence) — the facet of the same name on /v3/documents/facets",
+      }),
       limit: z.coerce.number().int().min(1).max(100).optional(),
       cursor: z.string().optional(),
       semantic: z.enum(["0", "1", "false", "true"]).optional(),
@@ -1377,7 +1401,7 @@ const searchRoute = createRoute({
   },
   responses: {
     200: {
-      description: `Relevance-ranked documents under rank contract ${RANK_CONTRACT.version}, with per-lane ranks, a Link header while the ranked window has more. Each item carries \`api\` (the document URL, /v3/documents/{key}) and \`exports\` — that URL per export format: bibtex, ris, csl-json, xml, yaml. The Link header carries the watch feed for the query (\`rel="alternate"; type="application/atom+xml"\`)`,
+      description: `Relevance-ranked documents under rank contract ${RANK_CONTRACT.version}, with per-lane ranks, a Link header while the ranked window has more. Each item carries \`api\` (the document URL, /v3/documents/{key}), \`exports\` — that URL per export format: bibtex, ris, csl-json, xml, yaml — and \`availability\`. The \`facets\` carry the keyword-hit counts per flavor, doctype and status, and folded to \`availability\`. The Link header carries the watch feed for the query (\`rel="alternate"; type="application/atom+xml"\`)`,
       content: { "application/json": { schema: z.any() } },
     },
     422: { description: "Blank query or malformed cursor", content: { "application/problem+json": { schema: z.any() } } },
@@ -1436,6 +1460,7 @@ v3Routes.openapi(searchRoute, async (c) => {
     ? { items: [], semantic: false, nextOffset: null, facets: {} }
     : await timings.measure("search", () => rankedSearch(c.env.DB, semanticEnv, {
       q: text, flavor: q.flavor, doctype: q.doctype, status: q.status, year: q.year ?? null,
+      availability: q.availability,
       semantic: q.semantic === undefined ? true : q.semantic === "1" || q.semantic === "true",
       limit, offset,
     }, timings));

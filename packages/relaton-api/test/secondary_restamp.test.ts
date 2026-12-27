@@ -9,6 +9,7 @@ import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
+import { docBodyOf } from "../src/lib/doc_bodies";
 
 type Row = { key: string; file: string; data: Record<string, unknown>; keys: string[] };
 
@@ -58,11 +59,15 @@ function document(key: string, title: string): Row {
   };
 }
 
+// The body lives in R2 once the ingest offloads it (#320): read through the
+// same resolver the API uses.
 async function work(key: string) {
-  return env.DB
-    .prepare("SELECT flavor, data FROM documents_v2 WHERE key = ?1")
+  const row = await env.DB
+    .prepare("SELECT flavor, data, digest FROM documents_v2 WHERE key = ?1")
     .bind(key)
-    .first<{ flavor: string; data: string }>();
+    .first<{ flavor: string; data: string | null; digest: string | null }>();
+  if (!row) return null;
+  return { flavor: row.flavor, data: (await docBodyOf(env.BUCKET, row)) ?? "" };
 }
 
 async function tokenCount(key: string) {

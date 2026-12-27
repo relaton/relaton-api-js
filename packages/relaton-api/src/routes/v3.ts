@@ -593,8 +593,8 @@ v3Routes.openapi(
 v3Routes.openapi(realizationsRoute, async (c) => {
   const { key } = c.req.valid("param");
   const keyText = decodeURIComponent(key);
-  const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText))
-    ?? await getRealizationByDocid(c.env.DB, keyText);
+  const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText), c.env.BUCKET)
+    ?? await getRealizationByDocid(c.env.DB, keyText, c.env.BUCKET);
   if (!work) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const realizations = await listRealizations(c.env.DB, work.key, work.flavor);
@@ -634,7 +634,7 @@ v3Routes.openapi(keyRoute, async (c) => {
   // (relaton-api-js#300). The gem's cache key renders "... (all parts)".
   const allPartsBase = allPartsBaseOf(keyText);
   if (allPartsBase !== null) {
-    const aggregate = await resolveAllPartsDocument(c.env.DB, allPartsBase, {
+    const aggregate = await resolveAllPartsDocument(c.env.DB, allPartsBase, c.env.BUCKET, {
       flavorHint: requestedFlavor ?? null,
       range,
     });
@@ -655,14 +655,14 @@ v3Routes.openapi(keyRoute, async (c) => {
     if (range) {
       // Publication date range: select the edition among the key's family
       // lane and apply filter_item_by_date (relaton-api-js#300).
-      const selected = await resolveDocumentByDateRange(c.env.DB, keyText, range, requestedFlavor ?? null);
+      const selected = await resolveDocumentByDateRange(c.env.DB, keyText, range, requestedFlavor ?? null, c.env.BUCKET);
       if (!selected) {
         return problem(c, 404, "Not Found", `no edition of ${keyText} in the requested publication date range`);
       }
       doc = selected;
       primaryFlavor = selected.flavor;
       if (requestedFlavor && selected.flavor !== requestedFlavor) {
-        doc = await getRealization(c.env.DB, selected.key, requestedFlavor);
+        doc = await getRealization(c.env.DB, selected.key, requestedFlavor, c.env.BUCKET);
         if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${selected.key}`);
       }
       doc = { ...doc, data: applyPublicationDateFilter(doc.data, range) };
@@ -672,12 +672,12 @@ v3Routes.openapi(keyRoute, async (c) => {
       // Fast path: canonical Work key PK lookup + exact realization rows in one
       // D1 batch (1 round-trip instead of 2); only check publisher-qualified
       // realization docids and alias/slug fallbacks on miss (relaton-api-js#241, #246).
-      const { doc: direct, exactRows } = await getDocumentWithExactRealizations(c.env.DB, keyText);
+      const { doc: direct, exactRows } = await getDocumentWithExactRealizations(c.env.DB, keyText, c.env.BUCKET);
       if (direct) {
         primaryFlavor = direct.flavor;
         prefetchedExact = exactRows;
         if (requestedFlavor) {
-          doc = requestedFlavor === direct.flavor ? direct : await getRealization(c.env.DB, direct.key, requestedFlavor);
+          doc = requestedFlavor === direct.flavor ? direct : await getRealization(c.env.DB, direct.key, requestedFlavor, c.env.BUCKET);
           if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${direct.key}`);
           if (doc.key !== direct.key) prefetchedExact = undefined;
         } else {
@@ -685,11 +685,11 @@ v3Routes.openapi(keyRoute, async (c) => {
         }
       } else {
         if (!requestedFlavor) {
-          const qualified = await getRealizationByDocid(c.env.DB, keyText);
+          const qualified = await getRealizationByDocid(c.env.DB, keyText, c.env.BUCKET);
           if (qualified) doc = qualified;
         }
         if (!doc) {
-          const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText));
+          const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText), c.env.BUCKET);
           if (!work) {
             // No dataset document: the remote cache may hold this identity
             // (and may fetch it now), else the key is unknown as before.
@@ -704,7 +704,7 @@ v3Routes.openapi(keyRoute, async (c) => {
           }
           primaryFlavor = work.flavor;
           if (requestedFlavor) {
-            doc = requestedFlavor === work.flavor ? work : await getRealization(c.env.DB, work.key, requestedFlavor);
+            doc = requestedFlavor === work.flavor ? work : await getRealization(c.env.DB, work.key, requestedFlavor, c.env.BUCKET);
             if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${work.key}`);
           } else {
             doc = work;
@@ -1302,7 +1302,7 @@ v3Routes.openapi(graphRoute, async (c) => {
   const { key } = c.req.valid("param");
   const { depth, types } = c.req.valid("query");
   const keyText = decodeURIComponent(key);
-  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null);
+  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null, c.env.BUCKET);
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const docid = (await c.env.DB.prepare(
@@ -1323,7 +1323,7 @@ v3Routes.openapi(graphRoute, async (c) => {
 v3Routes.openapi(chainRoute, async (c) => {
   const { key } = c.req.valid("param");
   const keyText = decodeURIComponent(key);
-  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null);
+  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null, c.env.BUCKET);
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const docid = (await c.env.DB.prepare(
@@ -1490,7 +1490,7 @@ const timelineRoute = createRoute({
 v3Routes.openapi(timelineRoute, async (c) => {
   const { key } = c.req.valid("param");
   const keyText = decodeURIComponent(key);
-  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null);
+  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null, c.env.BUCKET);
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const row = await c.env.DB.prepare(
@@ -1555,7 +1555,7 @@ v3Routes.openapi(diffRoute, async (c) => {
   const { key } = c.req.valid("param");
   const { against } = c.req.valid("query");
   const keyText = decodeURIComponent(key);
-  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText));
+  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText), c.env.BUCKET);
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const edge = (caches as unknown as { default: Cache }).default;
@@ -1574,7 +1574,7 @@ v3Routes.openapi(diffRoute, async (c) => {
   let toKey: string;
   if (against !== undefined) {
     const againstText = decodeURIComponent(against);
-    const other = await resolveDocumentByKey(c.env.DB, againstText, normKey(againstText), parseSlugRender(againstText));
+    const other = await resolveDocumentByKey(c.env.DB, againstText, normKey(againstText), parseSlugRender(againstText), c.env.BUCKET);
     if (!other) return problem(c, 404, "Not Found", `unknown key ${againstText}`);
     if (other.key === doc.key) {
       return problem(c, 422, "Unprocessable Content", `against names the same document: ${doc.key}`);
@@ -1586,7 +1586,7 @@ v3Routes.openapi(diffRoute, async (c) => {
     toKey = previous;
   }
 
-  const other = await getDocument(c.env.DB, toKey);
+  const other = await getDocument(c.env.DB, toKey, c.env.BUCKET);
   if (!other) return problem(c, 404, "Not Found", `unknown key ${toKey}`);
   const to = await diffSideOf(c.env.DB, other);
   const diff = diffRecords(
@@ -1646,7 +1646,7 @@ v3Routes.openapi(citeRoute, async (c) => {
   let data: Record<string, unknown> | undefined = record;
   if (!data && key) {
     const keyText = decodeURIComponent(key);
-    const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null);
+    const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null, c.env.BUCKET);
     if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
     data = doc.data;
   }
@@ -1709,7 +1709,7 @@ v3Routes.openapi(validateRoute, async (c) => {
     return problem(c, 422, "Unprocessable Content", `at most ${MAX_REFERENCES} references per request (got ${references.length})`);
   }
 
-  const report = await validateReferences(c.env.DB, references, {
+  const report = await validateReferences(c.env.DB, references, c.env.BUCKET, {
     ...(style ? { style } : {}),
     ...(lang ? { lang } : {}),
   });

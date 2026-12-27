@@ -2,7 +2,9 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import type { AppEnv } from "../env";
 import { tokenMatches } from "../lib/admin_auth";
 import { decodeCursor, encodeCursor } from "../lib/cursor";
-import { buildIngestStatements } from "../lib/ingest_sql";
+import { buildIngestStatements, losingRealizationStatements } from "../lib/ingest_sql";
+import { docBodyOf, putDocBody } from "../lib/doc_bodies";
+import { isSecondaryRealization } from "../lib/realizations";
 import {
   DEFAULT_GENERATION,
   STORE_GENERATION_KEY,
@@ -60,13 +62,13 @@ interface StoreRow {
   flavor: string;
   file: string;
   digest: string | null;
-  data: string;
+  data: string | null;
 }
 
 // The digest a put records — the stored one, or computed for a row the
 // digest backfill has not reached yet.
-async function currentDigestOf(row: StoreRow): Promise<string> {
-  return row.digest ?? digestOf(JSON.parse(row.data));
+async function currentDigestOf(bucket: R2Bucket, row: StoreRow): Promise<string> {
+  return row.digest ?? digestOf(JSON.parse((await docBodyOf(bucket, row)) ?? "null"));
 }
 
 async function storeState(db: D1Database): Promise<{ generation: number; head_seq: number }> {
@@ -212,10 +214,12 @@ storeRoutes.openapi(storeObjectRoute, async (c) => {
   const keyText = decodeURIComponent(key);
   const row = await c.env.DB.prepare(
     "SELECT key, digest, data FROM documents_v2 WHERE key = ?1",
-  ).bind(keyText).first<{ key: string; digest: string | null; data: string }>();
+  ).bind(keyText).first<{ key: string; digest: string | null; data: string | null }>();
   if (!row) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
-  const parsed: unknown = JSON.parse(row.data);
+  const body = await docBodyOf(c.env.BUCKET, row);
+  if (body === null) return problem(c, 500, "Internal Server Error", `no stored body for ${keyText}`);
+  const parsed: unknown = JSON.parse(body);
   const canonical = canonicalJson(parsed);
   const digest = row.digest ?? (await digestOf(parsed));
   const headers: Record<string, string> = { ETag: entityTagOf(digest), "Cache-Control": STORE_CACHE };
@@ -277,7 +281,7 @@ storeRoutes.openapi(
     const row = await c.env.DB.prepare(
       "SELECT key, flavor, file, digest, data FROM documents_v2 WHERE key = ?1",
     ).bind(keyText).first<StoreRow>();
-    const currentDigest = row ? await currentDigestOf(row) : null;
+    const currentDigest = row ? await currentDigestOf(c.env.BUCKET, row) : null;
     if (!ifMatchSatisfied(c.req.header("If-Match"), currentDigest)) {
       return problem(c, 412, "Precondition Failed", `If-Match does not name the stored digest of ${keyText}`);
     }
@@ -307,7 +311,14 @@ storeRoutes.openapi(
       repo: `relaton/relaton-data-${flavor}`,
       rows: [{ key: keyText, file, data: body as Record<string, unknown>, keys: tokens }],
       blobs: {},
-    }, new Date().toISOString(), workerLaneKeys());
+    }, new Date().toISOString(), workerLaneKeys(), {
+      put: async (digest, data) => {
+        await putDocBody(c.env.BUCKET, digest, data);
+      },
+    });
+    if (!isSecondaryRealization(keyText, flavor)) {
+      stmts.push(...await losingRealizationStatements(c.env.DB, c.env.BUCKET, flavor, [keyText]));
+    }
 
     try {
       const prepared = stmts.map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));
@@ -346,7 +357,7 @@ storeRoutes.openapi(storeDeleteRoute, async (c) => {
     "SELECT key, flavor, file, digest, data FROM documents_v2 WHERE key = ?1",
   ).bind(keyText).first<StoreRow>();
   if (!row) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
-  const currentDigest = await currentDigestOf(row);
+  const currentDigest = await currentDigestOf(c.env.BUCKET, row);
   if (!ifMatchSatisfied(c.req.header("If-Match"), currentDigest)) {
     return problem(c, 412, "Precondition Failed", `If-Match does not name the stored digest of ${keyText}`);
   }

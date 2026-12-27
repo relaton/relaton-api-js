@@ -80,13 +80,13 @@ describe("primary realization data marker (D1 size limit)", () => {
   });
 
   it("reads the data of a primary realization from documents_v2 by key and flavor", async () => {
-    const doc = await getRealization(env.DB, "ISO/IEC 27001:2013", "iso");
+    const doc = await getRealization(env.DB, "ISO/IEC 27001:2013", "iso", env.BUCKET);
     expect(doc?.flavor).toBe("iso");
     expect(titleOf(doc?.data)).toBe("Security techniques — ISO edition");
   });
 
   it("reads the data of a primary realization from documents_v2 by its unique docid", async () => {
-    const doc = await getRealizationByDocid(env.DB, "ISO/IEC DIR 1 (ISO)");
+    const doc = await getRealizationByDocid(env.DB, "ISO/IEC DIR 1 (ISO)", env.BUCKET);
     expect(doc?.flavor).toBe("iso");
     expect(titleOf(doc?.data)).toBe("Directives (ISO Supplement)");
   });
@@ -95,9 +95,9 @@ describe("primary realization data marker (D1 size limit)", () => {
     const stored = await storedData("XYZ 1");
     expect(stored.beta).toBe("");
     expect(JSON.parse(stored.alpha!)).toMatchObject({ title: [{ content: "Alpha edition" }] });
-    expect(titleOf((await getRealization(env.DB, "XYZ 1", "alpha"))?.data)).toBe("Alpha edition");
-    expect(titleOf((await getRealization(env.DB, "XYZ 1", "beta"))?.data)).toBe("Beta edition");
-    expect(titleOf((await getRealizationByDocid(env.DB, "XYZ 1 (alpha)"))?.data)).toBe("Alpha edition");
+    expect(titleOf((await getRealization(env.DB, "XYZ 1", "alpha", env.BUCKET))?.data)).toBe("Alpha edition");
+    expect(titleOf((await getRealization(env.DB, "XYZ 1", "beta", env.BUCKET))?.data)).toBe("Beta edition");
+    expect(titleOf((await getRealizationByDocid(env.DB, "XYZ 1 (alpha)", env.BUCKET))?.data)).toBe("Alpha edition");
   });
 
   it("serves the primary realization over HTTP", async () => {

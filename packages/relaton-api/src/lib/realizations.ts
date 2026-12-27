@@ -9,6 +9,7 @@
 //     URI, and publisher-qualified reference such as "ISO/IEC DIR 1 (IEC)") is a
 //     distinct Manifestation stored losslessly in document_realizations(key, flavor).
 import type { StorageV2Doc } from "./storage2.ts";
+import { docBodyOf, parseDocBody } from "./doc_bodies.ts";
 import type { PhaseTimings } from "./timing";
 
 // Leading SDO token (uppercase) -> canonical Relaton flavor.
@@ -138,7 +139,8 @@ export interface RealizationSummary {
 export const PRIMARY_REALIZATION_DATA = "";
 
 const REALIZATION_SELECT = `SELECT r.key, r.flavor, r.file,
-    CASE WHEN r.data = '${PRIMARY_REALIZATION_DATA}' THEN d.data ELSE r.data END AS data, r.docid, r.indexed_at
+    CASE WHEN r.data = '${PRIMARY_REALIZATION_DATA}' THEN d.data ELSE r.data END AS data,
+    d.digest AS digest, r.docid, r.indexed_at
   FROM document_realizations AS r
   LEFT JOIN documents_v2 AS d
     ON r.data = '${PRIMARY_REALIZATION_DATA}' AND d.key = r.key AND d.flavor = r.flavor`;
@@ -147,19 +149,21 @@ type RawRealization = {
   key: string;
   flavor: string;
   file: string;
-  data: string;
+  data: string | null;
+  digest?: string | null;
   docid: string | null;
   indexed_at: string;
 };
 
-function toDoc(row: { key: string; flavor: string; file: string; data: string; indexed_at: string }): StorageV2Doc {
-  return {
-    key: row.key,
-    flavor: row.flavor,
-    file: row.file,
-    data: JSON.parse(row.data) as Record<string, unknown>,
-    indexedAt: row.indexed_at,
-  };
+// The document a realization row names: the inline body when the row carries
+// one, else the body the primary row's digest addresses in R2 (#320).
+async function toDoc(
+  bucket: R2Bucket,
+  row: { key: string; flavor: string; file: string; data: string | null; digest?: string | null; indexed_at: string },
+): Promise<StorageV2Doc | null> {
+  const data = parseDocBody(await docBodyOf(bucket, row));
+  if (!data) return null;
+  return { key: row.key, flavor: row.flavor, file: row.file, data, indexedAt: row.indexed_at };
 }
 
 type SummaryRow = {
@@ -200,6 +204,7 @@ export async function getRealization(
   db: D1Database,
   key: string,
   flavor: string,
+  bucket: R2Bucket,
 ): Promise<StorageV2Doc | null> {
   try {
     const row = await db
@@ -208,22 +213,27 @@ export async function getRealization(
       )
       .bind(key, flavor)
       .first<RawRealization>();
-    if (row?.data) return toDoc(row);
+    // An offloaded row carries the empty marker and its digest: toDoc
+    // resolves the body, and answers null when the row holds none.
+    if (row) {
+      const doc = await toDoc(bucket, row);
+      if (doc) return doc;
+    }
   } catch {
     // Table may be absent in minimal pre-0018 test schemas.
   }
   const fallback = await db
-    .prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE key = ?1 AND flavor = ?2")
+    .prepare("SELECT key, flavor, file, data, digest, indexed_at FROM documents_v2 WHERE key = ?1 AND flavor = ?2")
     .bind(key, flavor)
     .first<RawRealization>();
-  if (fallback) return toDoc(fallback);
+  if (fallback) return await toDoc(bucket, fallback);
 
   const target = workBaseAndYear(key);
   if (!target) return null;
   try {
     const res = await db
       .prepare(
-        `SELECT key, flavor, file, data, indexed_at FROM documents_v2
+        `SELECT key, flavor, file, data, digest, indexed_at FROM documents_v2
          WHERE key >= ?1 AND key < ?2 AND flavor = ?3 ORDER BY key LIMIT 25`,
       )
       .bind(target.base, `${target.base};`, flavor)
@@ -234,7 +244,7 @@ export async function getRealization(
         return p !== null && p.base === target.base && p.year === target.year;
       })
       .sort((a, b) => a.key.length - b.key.length || a.key.localeCompare(b.key));
-    return matching[0] ? toDoc(matching[0]) : null;
+    return matching[0] ? await toDoc(bucket, matching[0]) : null;
   } catch {
     return null;
   }
@@ -247,21 +257,22 @@ export async function getRealization(
 export async function getDocumentWithExactRealizations(
   db: D1Database,
   key: string,
+  bucket: R2Bucket,
 ): Promise<{ doc: StorageV2Doc | null; exactRows: SummaryRow[] | null }> {
   try {
     const [docRes, realRes] = await db.batch([
-      db.prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE key = ?1").bind(key),
+      db.prepare("SELECT key, flavor, file, data, digest, indexed_at FROM documents_v2 WHERE key = ?1").bind(key),
       db.prepare("SELECT key, flavor, file, docid, indexed_at FROM document_realizations WHERE key = ?1").bind(key),
     ]);
     const raw = (docRes?.results?.[0] ?? null) as RawRealization | null;
     const exactRows = (realRes?.results ?? []) as SummaryRow[];
-    return { doc: raw ? toDoc(raw) : null, exactRows };
+    return { doc: raw ? await toDoc(bucket, raw) : null, exactRows };
   } catch {
     const raw = await db
-      .prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE key = ?1")
+      .prepare("SELECT key, flavor, file, data, digest, indexed_at FROM documents_v2 WHERE key = ?1")
       .bind(key)
       .first<RawRealization>();
-    return { doc: raw ? toDoc(raw) : null, exactRows: null };
+    return { doc: raw ? await toDoc(bucket, raw) : null, exactRows: null };
   }
 }
 
@@ -272,6 +283,7 @@ export async function getDocumentWithExactRealizations(
 export async function getRealizationByDocid(
   db: D1Database,
   docid: string,
+  bucket: R2Bucket,
 ): Promise<StorageV2Doc | null> {
   try {
     const { results } = await db
@@ -282,7 +294,10 @@ export async function getRealizationByDocid(
       .all<RawRealization>();
     // Only pin to a specific realization when the docid uniquely identifies one
     // manifestation (e.g. "ISO/IEC DIR 1 (IEC)"), not when multiple share the same docid.
-    if (results?.length === 1 && results[0]!.data) return toDoc(results[0]!);
+    if (results?.length === 1) {
+      const doc = await toDoc(bucket, results[0]!);
+      if (doc) return doc;
+    }
   } catch {
     // Table may be absent in minimal pre-0018 test schemas.
   }

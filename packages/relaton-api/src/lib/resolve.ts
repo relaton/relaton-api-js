@@ -139,13 +139,13 @@ export function parseSlugRender(keyText: string): string | null {
 
 /** A pubid slug (`iso/9001/2015`) -> the document it names, through the
  * same chain the key route walks for a rendered identifier. */
-export async function getDocumentBySlug(db: D1Database, keyText: string): Promise<StorageV2Doc | null> {
+export async function getDocumentBySlug(db: D1Database, keyText: string, bucket: R2Bucket): Promise<StorageV2Doc | null> {
   const render = parseSlugRender(keyText);
   if (!render) return null;
-  return (await getDocument(db, render))
-    ?? (await getDocumentByLookupKey(db, normKey(render)))
-    ?? (await getDocumentByLookupKey(db, normKey(render).replace(/-/g, "")))
-    ?? (await getDocumentByDocid(db, render));
+  return (await getDocument(db, render, bucket))
+    ?? (await getDocumentByLookupKey(db, normKey(render), bucket))
+    ?? (await getDocumentByLookupKey(db, normKey(render).replace(/-/g, ""), bucket))
+    ?? (await getDocumentByDocid(db, render, bucket));
 }
 
 /** Lightweight batched identity lanes over documents_search (relaton-api-js#214):

@@ -24,6 +24,7 @@ import {
 } from "./storage2.ts";
 import { isSecondaryRealization, PRIMARY_REALIZATION_DATA } from "./realizations.ts";
 import { digestOf } from "./store_protocol.ts";
+import { digestHex, docBodyOf } from "./doc_bodies.ts";
 
 export interface IngestRow {
   key: string;
@@ -285,10 +286,55 @@ function multiRowInsertIgnore(table: string, columns: string[], tuples: unknown[
 // publishing an ISO/IEC standard) populate documents_v2 only if the Work is not
 // yet present, union their lookup tokens and identifiers onto the Work, and
 // never steal ownership or delete the primary publisher's projections.
+// A body sink stores a row's body outside D1 (the worker route puts it in
+// the BUCKET content-addressed by the row's digest, relaton-api-js#320).
+// With a sink every digest-addressed row is written with data = '' and the
+// body object; a row the sink was not called for keeps its inline body.
+export interface IngestBodySink {
+  put(digest: string, data: string): void | Promise<void>;
+}
+
+/**
+ * Realization rows of another flavor whose documents_v2 row this ingest's
+ * primary rows take over. restoreLosingRealizationData copies d.data into
+ * them in SQL; once the body lives in R2 (relaton-api-js#320) d.data is the
+ * empty offloaded marker, so the body is read from the bucket here and
+ * written into the realization row inline.
+ */
+export async function losingRealizationStatements(
+  db: D1Database,
+  bucket: R2Bucket,
+  flavor: string,
+  keys: string[],
+): Promise<SqlStatement[]> {
+  const out: SqlStatement[] = [];
+  for (let i = 0; i < keys.length; i += BIND_CAP - 1) {
+    const group = keys.slice(i, i + BIND_CAP - 1);
+    const list = group.map((_, j) => `?${j + 3}`).join(", ");
+    const { results } = await db.prepare(
+      `SELECT r.key, r.flavor, d.data, d.digest FROM document_realizations AS r
+       JOIN documents_v2 AS d ON d.key = r.key AND d.flavor = r.flavor
+       WHERE r.data = ?1 AND r.flavor <> ?2 AND r.key IN (${list})`,
+    ).bind(PRIMARY_REALIZATION_DATA, flavor, ...group)
+      .all<{ key: string; flavor: string; data: string | null; digest: string | null }>();
+    for (const row of results ?? []) {
+      if (row.data !== PRIMARY_REALIZATION_DATA) continue; // inline body: the SQL copy carries it
+      const body = await docBodyOf(bucket, row);
+      if (body === null) continue;
+      out.push({
+        sql: "UPDATE document_realizations SET data = ?1 WHERE key = ?2 AND flavor = ?3",
+        binds: [body, row.key, row.flavor],
+      });
+    }
+  }
+  return out;
+}
+
 export async function buildIngestStatements(
   chunk: IngestChunkLike,
   ingestedAt: string,
   laneKeysFor: LaneKeysFor,
+  bodies: IngestBodySink | null = null,
 ): Promise<SqlStatement[]> {
   const flavor = chunk.flavor;
   const primaryRows = chunk.rows.filter((r) => !isSecondaryRealization(r.key, flavor));
@@ -313,12 +359,25 @@ export async function buildIngestStatements(
     digests.set(r.key, await digestOf(r.data));
   }));
 
+  // Offloaded rows: the body goes to the sink under its digest, the
+  // documents_v2 row keeps the digest and the empty data marker.
+  const offloaded = new Set<string>();
+  if (bodies) {
+    for (const r of chunk.rows) {
+      const digest = digests.get(r.key)!;
+      if (!digestHex(digest)) continue;
+      await bodies.put(digest, JSON.stringify(r.data));
+      offloaded.add(r.key);
+    }
+  }
+  const bodyText = (r: IngestRow): string => (offloaded.has(r.key) ? "" : JSON.stringify(r.data));
+
   // 2. Primary-owned rows upsert documents_v2 & documents_search normally.
   if (primaryRows.length) {
     const columns = ["key", "flavor", "file", "data", "digest", "indexed_at"];
     const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
     const rowSql = `(${columns.map(() => "?").join(", ")})`;
-    const tuples = primaryRows.map((r) => [r.key, r.file, JSON.stringify(r.data), digests.get(r.key)!]);
+    const tuples = primaryRows.map((r) => [r.key, r.file, bodyText(r), digests.get(r.key)!]);
     for (const group of groupTuples(tuples, maxRows)) {
       stmts.push({
         sql: `INSERT INTO documents_v2 (key, flavor, file, data, digest, indexed_at)
@@ -344,7 +403,7 @@ export async function buildIngestStatements(
     const columns = ["key", "flavor", "file", "data", "digest", "indexed_at"];
     const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
     const rowSql = `(${columns.map(() => "?").join(", ")})`;
-    const tuples = secondaryRows.map((r) => [r.key, r.file, JSON.stringify(r.data), digests.get(r.key)!]);
+    const tuples = secondaryRows.map((r) => [r.key, r.file, bodyText(r), digests.get(r.key)!]);
     for (const group of groupTuples(tuples, maxRows)) {
       stmts.push({
         sql: `INSERT INTO documents_v2 (key, flavor, file, data, digest, indexed_at)

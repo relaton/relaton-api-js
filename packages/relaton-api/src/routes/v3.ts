@@ -1,7 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
-import { listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
+import { getDocument, listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
 import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
 import {
   allPartsBaseOf,
@@ -28,6 +28,7 @@ import {
 } from "../lib/export_formats";
 import { timingsFor } from "../lib/timing";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
+import { diffRecords, previousEdition, relationBetween, type DiffSide } from "../lib/edition_diff";
 import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
 import { collectionFuzzyQuery, ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
@@ -1357,6 +1358,91 @@ v3Routes.openapi(timelineRoute, async (c) => {
   };
   const events = buildTimeline(rootNode, outRel, incRel, nodes);
   return c.json({ root: { key: doc.key }, count: events.length, events });
+});
+
+// --- edition diff (#318) ----------------------------------------------------
+// A structured metadata delta between two records — the field changes an
+// edition carries (title per type, abstract, dates, status, edition, pages,
+// contributors, identifiers, relations, language/script, keywords, ICS) plus
+// a human summary. With no `against=` the other side is the previous
+// edition, resolved through the edition chain (lib/edition_diff).
+
+const diffRoute = createRoute({
+  method: "get",
+  path: "/v3/documents/{key}/diff",
+  request: {
+    params: z.object({ key: z.string().min(1) }),
+    query: z.object({
+      against: z.string().min(1).optional().openapi({
+        description: "The other record to diff against — any key / identifier the document route resolves, in this or any other flavour. An explicit pair is always diffed, related or not. Without it the other side is the previous edition of this document (resolved through the edition chain), and the answer is 404 when there is none",
+      }),
+    }),
+  },
+  responses: {
+    200: { description: "The structured metadata delta: both sides (key, flavour, docid, year), the stored relation edges between them, a field-sorted `changes` list (scalar fields as before/after, list fields as added/removed) and a human `summary` in the same order", content: { "application/json": { schema: z.any() } } },
+    404: { description: "Unknown key on either side, or no previous edition when `against` is omitted", content: { "application/problem+json": { schema: z.any() } } },
+    422: { description: "`against` names the same document as the path key — there is nothing to diff", content: { "application/problem+json": { schema: z.any() } } },
+  },
+});
+
+async function diffSideOf(db: D1Database, doc: StorageV2Doc): Promise<DiffSide> {
+  const row = await db.prepare("SELECT docid, year FROM documents_search WHERE key = ?")
+    .bind(doc.key).first<{ docid: string | null; year: number | null }>();
+  return { key: doc.key, flavor: doc.flavor, docid: row?.docid ?? null, year: row?.year ?? null };
+}
+
+v3Routes.openapi(diffRoute, async (c) => {
+  const { key } = c.req.valid("param");
+  const { against } = c.req.valid("query");
+  const keyText = decodeURIComponent(key);
+  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText));
+  if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
+
+  const edge = (caches as unknown as { default: Cache }).default;
+  const cacheKey = edgeCacheKey(c.req.url);
+  try {
+    const hit = await edge.match(cacheKey);
+    if (hit) {
+      const served = new Response(hit.body, hit);
+      served.headers.set("X-Relaton-Cache", "hit");
+      served.headers.set("Server-Timing", EDGE_HIT_TIMING);
+      return served;
+    }
+  } catch { /* cache unavailable in this runtime — answer from D1 */ }
+
+  const from = await diffSideOf(c.env.DB, doc);
+  let toKey: string;
+  if (against !== undefined) {
+    const againstText = decodeURIComponent(against);
+    const other = await resolveDocumentByKey(c.env.DB, againstText, normKey(againstText), parseSlugRender(againstText));
+    if (!other) return problem(c, 404, "Not Found", `unknown key ${againstText}`);
+    if (other.key === doc.key) {
+      return problem(c, 422, "Unprocessable Content", `against names the same document: ${doc.key}`);
+    }
+    toKey = other.key;
+  } else {
+    const previous = await previousEdition(c.env.DB, from);
+    if (!previous) return problem(c, 404, "Not Found", `no previous edition of ${doc.key}`);
+    toKey = previous;
+  }
+
+  const other = await getDocument(c.env.DB, toKey);
+  if (!other) return problem(c, 404, "Not Found", `unknown key ${toKey}`);
+  const to = await diffSideOf(c.env.DB, other);
+  const diff = diffRecords(
+    { ...from, data: doc.data },
+    { ...to, data: other.data },
+    await relationBetween(c.env.DB, from, to),
+  );
+  const res = c.json(diff, 200, { "Cache-Control": LIST_CACHE, "X-Relaton-Cache": "miss" });
+  try {
+    c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
+  } catch { /* no execution context — skip caching */ }
+  return res;
+}, (result, c) => {
+  if (!result.success) {
+    return problem(c, 400, "Bad Request", result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
+  }
 });
 
 // --- cite (epic #175, issue #177) ------------------------------------------

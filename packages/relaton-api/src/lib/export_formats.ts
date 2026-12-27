@@ -164,7 +164,7 @@ function languageList(data: Rec): string[] {
   return asArray(data.language).map(contentOf).filter(Boolean);
 }
 
-function keywordTexts(data: Rec): string[] {
+export function keywordTexts(data: Record<string, unknown>): string[] {
   return asArray(data.keyword)
     .map((kw) => {
       if (!isRec(kw)) return contentOf(kw);

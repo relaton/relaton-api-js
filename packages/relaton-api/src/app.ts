@@ -27,7 +27,7 @@ records for standards (ISO, IEC, IETF/BCP/RFC, ITU, NIST, IEEE, W3C, 3GPP,
 IHO, OGC, …) with identifier parsing that matches the pubid gem.
 
 ## HTTP API (read-only, no auth)
-- GET /v3/documents/{key} — one record by key; Accept: application/json | application/relaton+xml | application/yaml
+- GET /v3/documents/{key} — one record by key; Accept: application/json | application/relaton+xml | application/xml | application/yaml | application/x-bibtex | text/x-research-info-systems | application/vnd.citationstyles.csl+json (or ?format=json|xml|yaml|bibtex|ris|csl-json)
 - GET /v3/documents?q=…&flavor=…&doctype=…&status=…&year=…&cursor=…&limit=… — key-ordered search, Link-header paging
 - GET /v3/documents/keys?flavor=…&cursor=…&limit=… — every document key of a flavor, key-ordered, up to 50000 a page → {keys, next_cursor, total}
 - GET /v3/search?q=…&flavor=…&doctype=…&status=…&year=…&cursor=…&limit=… — relevance-ranked hybrid search (identifier pin, then keyword + trigram + semantic lanes fused; per-lane ranks in "lanes"; rank contract version in "rank_contract")

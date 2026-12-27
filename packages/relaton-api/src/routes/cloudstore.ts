@@ -4,6 +4,7 @@ import { renderCollections, renderEntry, recordContentType, wantsHtml, findEntry
 import { renderNotFound } from "./ui/chrome";
 import { renderSearchPage } from "./search";
 import * as v2 from "../lib/search2";
+import { renderExport } from "../lib/export_formats";
 
 // The lutaml cloud store contract (spike distilled from this API and
 // generalized; see TODO.relaton-cloud-store item 3):
@@ -107,7 +108,7 @@ for (const exportFormat of Object.keys(EXPORT_FORMATS)) {
     if (!obj) return c.text(`no such entry: ${key}`, 404);
     const body = await obj.text();
 
-    const { parse, fromXml, toBibtex, toRis, toCslJson, toJsonLd } = await import("relaton");
+    const { parse, fromXml, toJsonLd } = await import("relaton");
     // Collections store YAML (the data repos' format) or XML (bibxml builds):
     // XML goes through the loose DOM parser, everything else through the
     // sniffing validator, so exports work over either storage form.
@@ -115,10 +116,11 @@ for (const exportFormat of Object.keys(EXPORT_FORMATS)) {
     if (!parsed.ok) return c.text("record could not be parsed for export", 502);
     const slug = row.docid?.replace(/[^A-Za-z0-9]+/g, "") || "relaton";
 
-    const content = format === "bib" ? toBibtex(parsed.item)
-      : format === "ris" ? toRis(parsed.item)
-      : format === "jsonld" ? toJsonLd(parsed.item)
-      : toCslJson(parsed.item);
+    // BibTeX, RIS and CSL-JSON come from the one export module the API has
+    // (lib/export_formats), the same serialisers /v3/documents/{key} answers.
+    const record = parsed.item as unknown as Record<string, unknown>;
+    const content = format === "jsonld" ? toJsonLd(parsed.item)
+      : renderExport(record, format === "bib" ? "bibtex" : format === "ris" ? "ris" : "csl-json");
     return c.text(content, 200, {
       "content-type": spec.type + "; charset=utf-8",
       "content-disposition": `attachment; filename="${slug}.${spec.ext}"`,

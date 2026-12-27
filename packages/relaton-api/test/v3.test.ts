@@ -197,6 +197,77 @@ describe("GET /v3/documents/{key}", () => {
     expect(res.status).toBe(404);
     expect(res.headers.get("content-type")).toContain("application/problem+json");
   });
+
+  // Citation export formats (#317): the stored record serialised as BibTeX,
+  // RIS and CSL-JSON — by ?format= and by Accept negotiation — with the same
+  // ETag/immutable-caching edge layer as the other representations.
+  it("serves BibTeX, RIS and CSL-JSON via ?format=", async () => {
+    const cases: [string, string, string][] = [
+      ["bibtex", "application/x-bibtex", "@misc{ISO999992999,\n  title = {No XML here},\n  year = {2999},\n  month = {jan},\n  month_numeric = {1}\n}\n"],
+      ["ris", "text/x-research-info-systems", "TY  - STD\r\nTI  - No XML here\r\nID  - ISO 99999:2999\r\nPY  - 2999\r\nER  - \r\n"],
+      ["csl-json", "application/vnd.citationstyles.csl+json", "[{\"id\":\"ISO 99999:2999\",\"type\":\"standard\",\"title\":\"No XML here\",\"issued\":{\"date-parts\":[[\"2999\"]]},\"number\":\"ISO 99999:2999\"}]\n"],
+    ];
+    for (const [format, type, expected] of cases) {
+      const res = await SELF.fetch(`http://localhost/v3/documents/ISO%2099999:2999?format=${format}`);
+      expect(res.status, format).toBe(200);
+      expect(res.headers.get("content-type"), format).toContain(type);
+      expect(res.headers.get("Vary"), format).toBe("Accept");
+      expect(await res.text(), format).toBe(expected);
+    }
+  });
+
+  it("negotiates the same exports on the Accept header", async () => {
+    const cases: [string, string, string][] = [
+      ["application/x-bibtex", "application/x-bibtex", "@misc{ISO1911512018,"],
+      ["text/x-research-info-systems", "text/x-research-info-systems", "TY  - STD"],
+      ["application/x-research-info-systems", "text/x-research-info-systems", "TY  - STD"],
+      ["application/vnd.citationstyles.csl+json", "application/vnd.citationstyles.csl+json", "[{"],
+      ["application/xml", "application/relaton+xml", XML("ISO 19115-1:2018")],
+      ["application/x-yaml", "application/yaml", "title:"],
+    ];
+    for (const [accept, type, expected] of cases) {
+      const res = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1:2018", { headers: { Accept: accept } });
+      expect(res.status, accept).toBe(200);
+      expect(res.headers.get("content-type"), accept).toContain(type);
+      expect(await res.text(), accept).toContain(expected);
+    }
+  });
+
+  it("sets Content-Disposition on bibtex and ris downloads", async () => {
+    const bib = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1:2018?format=bibtex");
+    expect(bib.headers.get("content-disposition")).toBe('attachment; filename="ISO1911512018.bib"');
+    await bib.text();
+    const ris = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1:2018?format=ris");
+    expect(ris.headers.get("content-disposition")).toBe('attachment; filename="ISO1911512018.ris"');
+    await ris.text();
+  });
+
+  it("caches an export like any representation and keeps its headers", async () => {
+    // ISO 19115-1:2014 has not been fetched in csl-json yet — a genuine miss.
+    const url = "http://localhost/v3/documents/ISO%2019115-1:2014?format=csl-json";
+    const first = await SELF.fetch(url);
+    expect(first.headers.get("X-Relaton-Cache")).toBe("miss");
+    expect(first.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable");
+    const body = await first.text();
+    const second = await SELF.fetch(url);
+    expect(second.headers.get("X-Relaton-Cache")).toBe("hit");
+    expect(second.headers.get("content-type")).toContain("application/vnd.citationstyles.csl+json");
+    expect(await second.text()).toBe(body);
+  });
+
+  it("still 406s an export Accept header when only another type is served", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1:2018?format=bibtex", {
+      headers: { Accept: "image/png" },
+    });
+    // An explicit format wins over an Accept the route cannot serve.
+    expect(res.status).toBe(200);
+    await res.text();
+    const unknown = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1:2018", {
+      headers: { Accept: "text/csv" },
+    });
+    expect(unknown.status).toBe(406);
+    await unknown.text();
+  });
 });
 
 describe("GET /v3/documents", () => {

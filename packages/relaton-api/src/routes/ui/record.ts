@@ -5,7 +5,8 @@
 
 import { logoUrl } from "../../lib/publishers";
 import { escapeHtml } from "./chrome";
-import { fromXml, toXml, toAsciiBib, slugAnchor, toYaml, toIso690, toChicago, toApa, toBibtex, toRis, toCslJson } from "relaton";
+import { fromXml, toXml, toAsciiBib, slugAnchor, toYaml, toIso690, toChicago, toApa } from "relaton";
+import { renderExport } from "../../lib/export_formats";
 import { highlightXml, highlightYaml } from "../../lib/highlight";
 
 // Field → relaton.org model documentation page
@@ -511,9 +512,10 @@ ${asciibib ? `
     panes.push(`<div class="pane-wrap" id="wrap-${id}"${first ? "" : " hidden"}><div class="pane-bar"><button type="button" class="copy-btn" data-copy-text="${escapeHtml(rawText)}">Copy ${label}</button></div><pre id="pane-${id}" role="tabpanel" aria-labelledby="tab-btn-${id}">${contentHtml}</pre></div>`);
   };
 
-  const bibtex = item ? toBibtex(item) : "";
-  const ris = item ? toRis(item) : "";
-  const csl = item ? toCslJson(item) : "";
+  const exportRecord = item as unknown as Record<string, unknown> | null;
+  const bibtex = exportRecord ? renderExport(exportRecord, "bibtex") : "";
+  const ris = exportRecord ? renderExport(exportRecord, "ris") : "";
+  const csl = exportRecord ? renderExport(exportRecord, "csl-json") : "";
   if (yamlText) addTab("yaml", "Relaton YAML", highlightYaml(yamlText), yamlText);
   addTab("xml", isXml ? "Relaton XML" : "Source", highlightXml(body), body);
   if (asciibib) addTab("asciibib", "AsciiBib", escapeHtml(asciibib), asciibib);

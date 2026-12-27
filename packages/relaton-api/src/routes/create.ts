@@ -1,6 +1,7 @@
 import type { AppEnv } from "../env";
 import { layout, escapeHtml } from "./ui/chrome";
-import { parseItem, toYaml, toXml, toJson, toAsciiBib, toIso690, toBibtex, toRis, toCslJson, slugAnchor, type RelatonItem } from "relaton";
+import { parseItem, toYaml, toXml, toJson, toAsciiBib, toIso690, slugAnchor, type RelatonItem } from "relaton";
+import { renderExport } from "../lib/export_formats";
 import { parse as parsePubid } from "../pubid/index.ts";
 import { RECORD_CSS } from "./ui/record";
 
@@ -308,9 +309,9 @@ export function renderCreatePreview(p: CreatePayload): PreviewResult {
     docid: fetchDocid,
     fetchEntry,
     iso690: toIso690(validated),
-    bibtex: toBibtex(validated),
-    ris: toRis(validated),
-    csl: toCslJson(validated),
+    bibtex: renderExport(validated as unknown as Record<string, unknown>, "bibtex"),
+    ris: renderExport(validated as unknown as Record<string, unknown>, "ris"),
+    csl: renderExport(validated as unknown as Record<string, unknown>, "csl-json"),
     warnings: warnings.length ? warnings : undefined,
     yaml: toYaml(validated),
     xml: toXml(validated),

@@ -12,6 +12,11 @@
 //     node --experimental-strip-types scripts/backfill_bodies.ts \
 //       --database api-relaton-org [--after KEY] [--limit N] [--rows 200] [--verify 20]
 //
+//   # or drive the worker's own /admin/offload-bodies route (its R2 binding;
+//   # the object API's request rate is the slow path for a corpus this size):
+//   ADMIN_TOKEN=… node --experimental-strip-types scripts/backfill_bodies.ts \
+//     --worker https://api.relaton.org [--after KEY] [--limit N]
+//
 // --limit caps the rows handled by this run (ids resume via --after <last key>);
 // --verify re-reads N offloaded objects and checks the parsed body's canonical
 // digest equals the row digest (a byte-identical round trip).
@@ -29,10 +34,11 @@ interface Argv {
   rows: number;
   verify: number;
   concurrency: number;
+  worker: string;
 }
 
 function parseArgs(argv: string[]): Argv {
-  const out: Argv = { database: "api-relaton-org", after: "", limit: Number.POSITIVE_INFINITY, rows: 200, verify: 20, concurrency: 16 };
+  const out: Argv = { database: "api-relaton-org", after: "", limit: Number.POSITIVE_INFINITY, rows: 1000, verify: 20, concurrency: 64, worker: "" };
   for (let i = 0; i < argv.length; i++) {
     const next = argv[i + 1];
     switch (argv[i]) {
@@ -42,6 +48,7 @@ function parseArgs(argv: string[]): Argv {
       case "--rows": out.rows = Number(next ?? 0) || out.rows; i++; break;
       case "--verify": out.verify = Number(next ?? 0) || 0; i++; break;
       case "--concurrency": out.concurrency = Number(next ?? 0) || out.concurrency; i++; break;
+      case "--worker": out.worker = (next ?? "").replace(/\/+$/, ""); i++; break;
       default: break;
     }
   }
@@ -51,10 +58,6 @@ function parseArgs(argv: string[]): Argv {
 const env = process.env as CfEnv & { CLOUDFLARE_R2_BUCKET?: string };
 const accountId = env.CLOUDFLARE_ACCOUNT_ID ?? "";
 const token = env.CLOUDFLARE_API_TOKEN ?? "";
-if (!accountId || !token) {
-  console.error("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required");
-  process.exit(1);
-}
 const bucketName = env.CLOUDFLARE_R2_BUCKET ?? BUCKET;
 const api = `https://api.cloudflare.com/client/v4/accounts/${accountId}`;
 const args = parseArgs(process.argv.slice(2));
@@ -118,7 +121,37 @@ async function mapPool<T>(items: T[], concurrency: number, fn: (item: T) => Prom
   await Promise.all(workers);
 }
 
+// Drive the worker's /admin/offload-bodies route: same move, but the R2
+// puts go through the worker's bucket binding, not the rate-limited object
+// API.
+async function offloadViaWorker(): Promise<void> {
+  const adminToken = env.ADMIN_TOKEN ?? "";
+  if (!adminToken) throw new Error("ADMIN_TOKEN is required with --worker");
+  let after = args.after;
+  let handled = 0;
+  let skipped = 0;
+  let bytes = 0;
+  const started = Date.now();
+  while (handled < args.limit) {
+    const url = new URL(`${args.worker}/admin/offload-bodies`);
+    url.searchParams.set("limit", String(Math.min(args.rows, 900)));
+    if (after) url.searchParams.set("after", after);
+    const res = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${adminToken}` } });
+    if (!res.ok) throw new Error(`offload-bodies ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const out = await res.json() as { scanned: number; offloaded: number; bytes: number; after: string; next: string | null };
+    handled += out.offloaded;
+    skipped += out.scanned - out.offloaded;
+    bytes += out.bytes;
+    after = out.after;
+    console.log(JSON.stringify({ via: args.worker, handled, skipped, bytes, after, elapsed_s: Math.round((Date.now() - started) / 1000) }));
+    if (!out.next) break;
+  }
+  console.log(JSON.stringify({ done: true, via: args.worker, after, handled, skipped, bytes }));
+}
+
 async function main(): Promise<void> {
+  if (args.worker) return offloadViaWorker();
+  if (!accountId || !token) throw new Error("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required (or pass --worker)");
   const databases = await apiJson(`${api}/d1/database?per_page=100`) as Array<{ name: string; uuid: string }>;
   const database = databases.find((d) => d.name === args.database);
   if (!database) throw new Error(`no database named ${args.database} (have: ${databases.map((d) => d.name).join(", ")})`);
@@ -151,12 +184,10 @@ async function main(): Promise<void> {
     });
 
     if (offload.length) {
-      // One multi-statement request per chunk (no binds): D1's HTTP API runs
-      // the statements server-side in order.
-      const sql = offload
-        .map((item) => `UPDATE documents_v2 SET data = '' WHERE key = ${sqlText(item.key)} AND data <> ''`)
-        .join(";\n") + ";";
-      await dbQuery(dbId, sql);
+      // One UPDATE for the whole chunk: D1 runs a single statement per
+      // request, and 200 single-row UPDATEs cost 200 sequential writes.
+      const list = offload.map((item) => sqlText(item.key)).join(", ");
+      await dbQuery(dbId, `UPDATE documents_v2 SET data = '' WHERE data <> '' AND key IN (${list})`);
     }
     handled += offload.length;
     after = rows[rows.length - 1]!.key;

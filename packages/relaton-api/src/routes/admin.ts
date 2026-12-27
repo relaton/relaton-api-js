@@ -455,6 +455,60 @@ adminRoutes.post("/admin/build-store-digests", async (c) => {
 // see a generation they do not hold adopt the corrected generation wholesale
 // instead of merging records across epochs. The marker rides the journal in
 // wire order (key and digest null).
+// Document body offload (relaton-api-js#320): moves inline bodies of
+// documents_v2 into the BUCKET, content-addressed by the row's digest, and
+// clears the inline copy — the same move scripts/backfill_bodies.ts makes
+// over the Cloudflare API, but through the worker's own R2 binding (the
+// object API's request rate makes the HTTP path the slow one). Paged by
+// `after` (last key), so a run resumes where it stopped; idempotent — a row
+// already offloaded (data = '') is never selected. One invocation handles at
+// most 900 rows: the R2 puts are the invocation's subrequests.
+function offloadKeyList(keys: string[]): string {
+  return keys.map((key) => `'${key.replaceAll("'", "''")}'`).join(", ");
+}
+
+adminRoutes.post("/admin/offload-bodies", async (c) => {
+  if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
+    return c.text("Forbidden.", 403);
+  }
+  const limit = Math.min(900, Math.max(1, Number(c.req.query("limit") ?? "500") || 500));
+  const after = c.req.query("after") ?? "";
+  const { results } = await c.env.DB.prepare(
+    "SELECT key, data, digest FROM documents_v2 WHERE key > ?1 AND data <> '' ORDER BY key LIMIT ?2",
+  ).bind(after, limit).all<{ key: string; data: string; digest: string | null }>();
+  const rows = results ?? [];
+
+  const offloaded: string[] = [];
+  let bytes = 0;
+  for (let i = 0; i < rows.length; i += 100) {
+    const group = rows.slice(i, i + 100);
+    const stored = await Promise.all(group.map(async (row) => {
+      // putDocBody answers false for a row without a usable digest: that row
+      // keeps its inline body.
+      return (await putDocBody(c.env.BUCKET, row.digest, row.data)) ? row : null;
+    }));
+    for (const row of stored) {
+      if (row === null) continue;
+      offloaded.push(row.key);
+      bytes += row.data.length;
+    }
+  }
+  if (offloaded.length) {
+    // One UPDATE for the page: a single-row UPDATE per key would cost one
+    // D1 write each.
+    const list = offloadKeyList(offloaded);
+    await c.env.DB.prepare(`UPDATE documents_v2 SET data = '' WHERE data <> '' AND key IN (${list})`).run();
+  }
+  const lastKey = rows.length ? rows[rows.length - 1]!.key : after;
+  return c.json({
+    scanned: rows.length,
+    offloaded: offloaded.length,
+    bytes,
+    after: lastKey,
+    next: rows.length === limit ? lastKey : null,
+  });
+});
+
 adminRoutes.post("/admin/store-generation/bump", async (c) => {
   if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
     return c.text("Forbidden.", 403);

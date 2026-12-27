@@ -142,6 +142,30 @@ describe("document bodies in R2 (#320)", () => {
     expect(report.summary.error).toBe(0);
   });
 
+  it("offloads an inline body through the admin route, page by page", async () => {
+    // An inline row (the shape the bulk SQL import writes) and the route that
+    // moves it: the worker's R2 binding does the puts, one UPDATE clears the page.
+    await env.DB.prepare("UPDATE documents_v2 SET data = ?1, indexed_at = ?2 WHERE key = ?3")
+      .bind(JSON.stringify(DOC_2015), "2026-03-01T00:00:00Z", "ISO 9001:2015").run();
+
+    const res = await SELF.fetch("http://localhost/admin/offload-bodies?limit=900", auth({ method: "POST" }));
+    expect(res.status).toBe(200);
+    const out = await res.json() as { scanned: number; offloaded: number; after: string; next: string | null };
+    expect(out.scanned).toBe(1);
+    expect(out.offloaded).toBe(1);
+    expect(out.next).toBeNull();
+
+    const row = await env.DB.prepare("SELECT data FROM documents_v2 WHERE key = ?1").bind("ISO 9001:2015")
+      .first<{ data: string }>();
+    expect(row?.data).toBe("");
+    const doc = await SELF.fetch("http://localhost/v3/documents/ISO%209001:2015");
+    expect(JSON.parse(await doc.text())).toEqual(DOC_2015);
+
+    // A second page finds nothing left to offload.
+    const again = await SELF.fetch("http://localhost/admin/offload-bodies?limit=900", auth({ method: "POST" }));
+    expect((await again.json() as { scanned: number }).scanned).toBe(0);
+  });
+
   it("answers 404 when the body object is gone, and serves again when it is back", async () => {
     // Move the edge-cache key so the read reaches the bucket.
     await env.DB.prepare("UPDATE documents_v2 SET indexed_at = ?1 WHERE key = ?2")

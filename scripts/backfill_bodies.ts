@@ -35,10 +35,11 @@ interface Argv {
   verify: number;
   concurrency: number;
   worker: string;
+  until: string;
 }
 
 function parseArgs(argv: string[]): Argv {
-  const out: Argv = { database: "api-relaton-org", after: "", limit: Number.POSITIVE_INFINITY, rows: 1000, verify: 20, concurrency: 64, worker: "" };
+  const out: Argv = { database: "api-relaton-org", after: "", limit: Number.POSITIVE_INFINITY, rows: 1000, verify: 20, concurrency: 64, worker: "", until: "" };
   for (let i = 0; i < argv.length; i++) {
     const next = argv[i + 1];
     switch (argv[i]) {
@@ -49,6 +50,7 @@ function parseArgs(argv: string[]): Argv {
       case "--verify": out.verify = Number(next ?? 0) || 0; i++; break;
       case "--concurrency": out.concurrency = Number(next ?? 0) || out.concurrency; i++; break;
       case "--worker": out.worker = (next ?? "").replace(/\/+$/, ""); i++; break;
+      case "--until": out.until = next ?? ""; i++; break;
       default: break;
     }
   }
@@ -136,6 +138,7 @@ async function offloadViaWorker(): Promise<void> {
     const url = new URL(`${args.worker}/admin/offload-bodies`);
     url.searchParams.set("limit", String(Math.min(args.rows, 900)));
     if (after) url.searchParams.set("after", after);
+    if (args.until) url.searchParams.set("before", args.until);
     const res = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${adminToken}` } });
     if (!res.ok) throw new Error(`offload-bodies ${res.status}: ${(await res.text()).slice(0, 200)}`);
     const out = await res.json() as { scanned: number; offloaded: number; bytes: number; after: string; next: string | null };

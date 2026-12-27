@@ -10,7 +10,7 @@ import { normKey as normKeyOf } from "../pubid/keys.ts";
 import type { LaneKeys } from "@pubid/pubid/dist/lane-keys.js";
 import type { LaneKeysFor } from "../pubid/stored_lane_keys.ts";
 import type { PhaseTimings } from "./timing";
-import { docBodyOf, parseDocBody } from "./doc_bodies";
+import { docBodyOf, parseDocBody } from "./doc_bodies.ts";
 
 export interface StorageV2Doc {
   key: string;

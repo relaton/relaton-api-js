@@ -19,6 +19,7 @@ interface Hit {
   lanes: Record<string, number | string>;
   highlight?: string;
   api: string;
+  exports: Record<string, string>;
 }
 interface Body {
   rank_contract: string;
@@ -46,6 +47,20 @@ describe("GET /v3/search", () => {
     expect(body.rank_contract).toBe(RANK_CONTRACT.version);
     expect(body.semantic).toBe(false);
     expect(body.items[0]!.api).toBe(`/v3/documents/${encodeURIComponent(body.items[0]!.key)}`);
+  });
+
+  it("links each hit's export formats on its document URL (#317)", async () => {
+    const { body } = await search("q=quality");
+    const hit = body.items.find((h) => h.key === "ISO 9001:2015")!;
+    const base = `/v3/documents/${encodeURIComponent("ISO 9001:2015")}`;
+    expect(hit.api).toBe(base);
+    expect(hit.exports).toEqual({
+      bibtex: `${base}?format=bibtex`,
+      ris: `${base}?format=ris`,
+      "csl-json": `${base}?format=csl-json`,
+      xml: `${base}?format=xml`,
+      yaml: `${base}?format=yaml`,
+    });
   });
 
   it("pins the identifier hit first, colon form included", async () => {

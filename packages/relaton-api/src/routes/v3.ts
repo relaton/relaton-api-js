@@ -19,6 +19,13 @@ import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from 
 import { normKey } from "../pubid/keys.ts";
 import { decodeCursor, encodeCursor } from "../lib/cursor";
 import { parseSlugRender, resolveId } from "../lib/resolve";
+import {
+  EXPORT_MEDIA_TYPES,
+  exportFilename,
+  exportFormatOfMediaType,
+  isExportFormat,
+  renderExport,
+} from "../lib/export_formats";
 import { timingsFor } from "../lib/timing";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { RANK_CONTRACT } from "../lib/rank";
@@ -47,6 +54,20 @@ const JSON_TYPE = "application/json";
 const XML_TYPE = "application/relaton+xml";
 const YAML_TYPE = "application/yaml";
 
+// The Accept header spellings each representation answers to (#317). A
+// client asks for a representation, not a spelling: the table names every
+// accepted alias (the generic `application/xml`, `application/x-yaml`, the
+// RIS alias, …) and maps it to the representation it selects. Order is the
+// negotiation precedence when an Accept offers several.
+const NEGOTIABLE: { representation: string; accepts: string[] }[] = [
+  { representation: XML_TYPE, accepts: [XML_TYPE, "application/xml", "text/xml"] },
+  { representation: YAML_TYPE, accepts: [YAML_TYPE, "application/x-yaml", "text/yaml"] },
+  { representation: EXPORT_MEDIA_TYPES.bibtex, accepts: [EXPORT_MEDIA_TYPES.bibtex] },
+  { representation: EXPORT_MEDIA_TYPES.ris, accepts: [EXPORT_MEDIA_TYPES.ris, "application/x-research-info-systems"] },
+  { representation: EXPORT_MEDIA_TYPES["csl-json"], accepts: [EXPORT_MEDIA_TYPES["csl-json"]] },
+  { representation: JSON_TYPE, accepts: [JSON_TYPE, "application/*", "*/*"] },
+];
+
 const IMMUTABLE = "public, max-age=31536000, immutable";
 
 function problem(c: any, status: number, title: string, detail?: string, headers: Record<string, string> = {}) {
@@ -72,11 +93,14 @@ async function remoteDocumentResponse(
     waitUntil = (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise);
   } catch { /* no execution context — no background revalidation */ }
   const timings = timingsFor(c.req.raw);
+  // The remote cache stores the record and its XML; a citation export is
+  // rendered from the stored record in the same request (#317).
+  const exportFormat = representation ? exportFormatOfMediaType(representation) : null;
   const outcome = await timings.measure("remote", () => readRemoteDocument({
     env: c.env,
     keyText,
-    representation,
-    ifNoneMatch: c.req.header("If-None-Match"),
+    representation: exportFormat ? JSON_TYPE : representation,
+    ifNoneMatch: exportFormat ? undefined : c.req.header("If-None-Match"),
     method: c.req.method === "HEAD" ? "HEAD" : "GET",
     flavorHint,
     ...(waitUntil ? { waitUntil } : {}),
@@ -87,6 +111,20 @@ async function remoteDocumentResponse(
   if (outcome.kind === "document") {
     if (outcome.status === 304) return c.body(null, 304, outcome.headers);
     const serverTiming = timings.serverTiming();
+    if (exportFormat && outcome.body !== null) {
+      const body = renderExport(JSON.parse(outcome.body) as Record<string, unknown>, exportFormat);
+      const etag = await etagOf(body);
+      const headers = {
+        ...outcome.headers,
+        ETag: etag,
+        "Content-Type": representation!,
+        "Content-Disposition": `attachment; filename="${exportFilename(exportFormat, keyText)}"`,
+        ...(serverTiming ? { "Server-Timing": serverTiming } : {}),
+      };
+      if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) return c.body(null, 304, headers);
+      if (c.req.method === "HEAD") return c.body(null, 200, headers);
+      return c.body(body, 200, headers);
+    }
     const headers = { ...outcome.headers, ...(serverTiming ? { "Server-Timing": serverTiming } : {}) };
     if (c.req.method === "HEAD" || outcome.body === null) return c.body(null, 200, headers);
     // A document outcome is only built for a negotiated representation.
@@ -114,16 +152,19 @@ async function remoteDocumentResponse(
 }
 
 // The representation the request asks for, or null when an Accept header
-// names only types this route cannot serve (406).
+// names only types this route cannot serve (406). `?format=` names one
+// directly (json, xml, yaml, bibtex, ris, csl-json); otherwise the Accept
+// header is matched against NEGOTIABLE, first table entry wins.
 function negotiate(accept: string | undefined, format: string | undefined): string | null {
-  if (format === "xml" || format === "yaml" || format === "json") {
-    return { xml: XML_TYPE, yaml: YAML_TYPE, json: JSON_TYPE }[format];
-  }
+  if (format === "xml") return XML_TYPE;
+  if (format === "yaml") return YAML_TYPE;
+  if (format === "json") return JSON_TYPE;
+  if (format !== undefined && isExportFormat(format)) return EXPORT_MEDIA_TYPES[format];
   const offered = (accept ?? "").split(",").map((t) => t.split(";")[0]!.trim().toLowerCase()).filter(Boolean);
   if (!offered.length) return JSON_TYPE;
-  if (offered.includes(XML_TYPE)) return XML_TYPE;
-  if (offered.includes(YAML_TYPE)) return YAML_TYPE;
-  if (offered.includes(JSON_TYPE) || offered.includes("application/*") || offered.includes("*/*")) return JSON_TYPE;
+  for (const candidate of NEGOTIABLE) {
+    if (candidate.accepts.some((type) => offered.includes(type))) return candidate.representation;
+  }
   return null;
 }
 
@@ -178,7 +219,9 @@ const keyRoute = createRoute({
   request: {
     params: z.object({ key: z.string().min(1) }),
     query: z.object({
-      format: z.enum(["json", "xml", "yaml"]).optional(),
+      format: z.enum(["json", "xml", "yaml", "bibtex", "ris", "csl-json"]).optional().openapi({
+        description: "The representation of the record: `json` (default), `xml` (the stored bibdata XML), `yaml`, or a citation export — `bibtex`, `ris`, `csl-json`. An explicit format overrides the Accept header.",
+      }),
       flavor: z.string().min(1).optional().openapi({
         description: "Select a specific publisher realization (ISO 690 manifestation) of a jointly published work, e.g. `iso` or `iec`",
       }),
@@ -191,11 +234,11 @@ const keyRoute = createRoute({
     }),
   },
   responses: {
-    200: { description: "The document in the negotiated representation. A dataset document answers first; a key of a remote namespace (a DOI, behind the remote cache's allowlist) answers the item this API fetched, validated and stored from the upstream, with its provenance headers", content: { "*/*": { schema: z.any() } } },
+    200: { description: "The document in the negotiated representation: JSON (`application/json`, the default), Relaton XML (`application/relaton+xml`, `application/xml`), YAML (`application/yaml`, `application/x-yaml`), or a citation export — BibTeX (`application/x-bibtex`), RIS (`text/x-research-info-systems`), CSL-JSON (`application/vnd.citationstyles.csl+json`), also selectable with `?format=`. The response carries `Vary: Accept`; BibTeX/RIS/CSL-JSON set `Content-Disposition` as a download. A dataset document answers first; a key of a remote namespace (a DOI, behind the remote cache's allowlist) answers the item this API fetched, validated and stored from the upstream, with its provenance headers", content: { "*/*": { schema: z.any() } } },
     304: { description: "Not modified (ETag match)" },
     400: { description: "Invalid publication_date_before/after (not a valid YYYY-MM-DD date)", content: { "application/problem+json": { schema: z.any() } } },
     404: { description: "Unknown key, unknown flavor realization, or no edition in the requested publication date range. A remote-cached key answers 404 here too — a source-confirmed miss, or a namespace this deployment does not parse", content: { "application/problem+json": { schema: z.any() } } },
-    406: { description: "XML requested but no bibdata XML is stored (or the answer is a synthesized all-parts/undated/date-range representation), or an Accept header names only unsupported types", content: { "application/problem+json": { schema: z.any() } } },
+    406: { description: "XML requested but no bibdata XML is stored (or the answer is a synthesized all-parts/undated/date-range representation), or an Accept header names only types this route cannot serve (anything outside application/relaton+xml, application/xml, application/yaml, application/x-yaml, application/x-bibtex, text/x-research-info-systems, application/vnd.citationstyles.csl+json, application/json)", content: { "application/problem+json": { schema: z.any() } } },
     503: { description: "The remote cache is enabled for this key's namespace, nothing is stored for it, and the upstream could not answer. Retry after Retry-After", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
@@ -677,6 +720,13 @@ v3Routes.openapi(keyRoute, async (c) => {
     } catch { /* cache unavailable in this runtime — build normally */ }
   }
 
+  // A citation export is a download: the file name is the record's own key
+  // slug, the same name the record page and the collection downloads give.
+  const exportFormat = exportFormatOfMediaType(type);
+  const representationHeaders: Record<string, string> = exportFormat
+    ? { "Content-Disposition": `attachment; filename="${exportFilename(exportFormat, doc.key)}"` }
+    : {};
+
   let body: string;
   if (type === XML_TYPE) {
     if (!xmlAvailable) {
@@ -689,12 +739,16 @@ v3Routes.openapi(keyRoute, async (c) => {
     body = await obj.text();
   } else if (type === YAML_TYPE) {
     body = yamlOf(doc.data);
+  } else if (exportFormat) {
+    // The exports derive from the stored record, so they answer for every
+    // variant (all-parts, undated, date-range) exactly as JSON does.
+    body = renderExport(doc.data, exportFormat);
   } else {
     body = JSON.stringify(doc.data);
   }
 
   const etag = await etagOf(body);
-  const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "miss", ...realizationHeaders };
+  const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "miss", ...realizationHeaders, ...representationHeaders };
   if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) {
     return c.body(null, 304, caching);
   }
@@ -1139,6 +1193,17 @@ v3Routes.openapi(chainRoute, async (c) => {
 // this is the relevance-ordered surface. Each item carries its rank per
 // lane, so the order explains itself.
 
+// The document URL per export format: what a search hit needs to point a
+// client at a citation file without knowing the query parameter (#317).
+const DOCUMENT_EXPORT_FORMATS = ["bibtex", "ris", "csl-json", "xml", "yaml"] as const;
+
+function documentLinks(key: string): { api: string; exports: Record<string, string> } {
+  const api = `/v3/documents/${encodeURIComponent(key)}`;
+  const exports: Record<string, string> = {};
+  for (const format of DOCUMENT_EXPORT_FORMATS) exports[format] = `${api}?format=${format}`;
+  return { api, exports };
+}
+
 const searchRoute = createRoute({
   method: "get",
   path: "/v3/search",
@@ -1156,7 +1221,7 @@ const searchRoute = createRoute({
   },
   responses: {
     200: {
-      description: `Relevance-ranked documents under rank contract ${RANK_CONTRACT.version}, with per-lane ranks, a Link header while the ranked window has more`,
+      description: `Relevance-ranked documents under rank contract ${RANK_CONTRACT.version}, with per-lane ranks, a Link header while the ranked window has more. Each item carries \`api\` (the document URL, /v3/documents/{key}) and \`exports\` — that URL per export format: bibtex, ris, csl-json, xml, yaml`,
       content: { "application/json": { schema: z.any() } },
     },
     422: { description: "Blank query or malformed cursor", content: { "application/problem+json": { schema: z.any() } } },
@@ -1233,7 +1298,7 @@ v3Routes.openapi(searchRoute, async (c) => {
     rank_contract: RANK_CONTRACT.version,
     q: text,
     semantic: result.semantic,
-    items: result.items.map((h) => ({ ...h, api: `/v3/documents/${encodeURIComponent(h.key)}` })),
+    items: result.items.map((h) => ({ ...h, ...documentLinks(h.key) })),
     facets: result.facets,
     next_cursor: nextCursor,
   }, 200, headers);

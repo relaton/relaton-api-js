@@ -281,14 +281,18 @@ interface LaneRow {
   year: number | null;
 }
 
+// Resolve a relation target to record keys through the indexed projections
+// only: doc_keys (primary key) and identifiers (idx_identifiers_raw). The
+// documents_search.docid column is not indexed — a `docid = ?` scan over the
+// whole table blows D1's query budget ("Dataset busy").
 async function resolveTargetKeys(db: D1Database, target: string): Promise<string[]> {
   const keys = new Set<string>();
-  const byDocid = await db.prepare("SELECT key FROM documents_search WHERE docid = ?")
-    .bind(target).all<{ key: string }>();
-  for (const row of byDocid.results ?? []) keys.add(row.key);
   const byLookup = await db.prepare("SELECT document AS key FROM doc_keys WHERE key = ?")
     .bind(target).all<{ key: string }>();
   for (const row of byLookup.results ?? []) keys.add(row.key);
+  const byIdentifier = await db.prepare("SELECT DISTINCT document AS key FROM identifiers WHERE raw = ?")
+    .bind(target).all<{ key: string }>();
+  for (const row of byIdentifier.results ?? []) keys.add(row.key);
   return [...keys];
 }
 

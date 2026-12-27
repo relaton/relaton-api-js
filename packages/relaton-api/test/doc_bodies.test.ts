@@ -166,6 +166,33 @@ describe("document bodies in R2 (#320)", () => {
     expect((await again.json() as { scanned: number }).scanned).toBe(0);
   });
 
+  it("bounds a page with before, so disjoint key ranges offload in parallel", async () => {
+    await env.DB.prepare("UPDATE documents_v2 SET data = ?1 WHERE key = ?2").bind(JSON.stringify(DOC_2008), "ISO 9001:2008").run();
+    await env.DB.prepare("UPDATE documents_v2 SET data = ?1 WHERE key = ?2").bind(JSON.stringify(DOC_2015), "ISO 9001:2015").run();
+
+    const res = await SELF.fetch(
+      `http://localhost/admin/offload-bodies?limit=900&before=${encodeURIComponent("ISO 9001:2015")}`,
+      auth({ method: "POST" }),
+    );
+    expect(res.status).toBe(200);
+    const out = await res.json() as { scanned: number; offloaded: number; next: string | null };
+    expect(out.scanned).toBe(1);
+    expect(out.offloaded).toBe(1);
+    expect(out.next).toBeNull();
+
+    const rows = await env.DB.prepare("SELECT key, data FROM documents_v2 ORDER BY key").all<{ key: string; data: string }>();
+    expect(rows.results).toEqual([
+      { key: "ISO 9001:2008", data: "" },
+      { key: "ISO 9001:2015", data: JSON.stringify(DOC_2015) },
+    ]);
+
+    // The unbounded page takes the rest.
+    const rest = await SELF.fetch("http://localhost/admin/offload-bodies?limit=900&after=ISO%209001%3A2008", auth({ method: "POST" }));
+    expect((await rest.json() as { offloaded: number }).offloaded).toBe(1);
+    const after = await env.DB.prepare("SELECT data FROM documents_v2 WHERE key = ?1").bind("ISO 9001:2015").first<{ data: string }>();
+    expect(after?.data).toBe("");
+  });
+
   it("answers 404 when the body object is gone, and serves again when it is back", async () => {
     // Move the edge-cache key so the read reaches the bucket.
     await env.DB.prepare("UPDATE documents_v2 SET indexed_at = ?1 WHERE key = ?2")

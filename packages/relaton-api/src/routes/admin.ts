@@ -473,9 +473,12 @@ adminRoutes.post("/admin/offload-bodies", async (c) => {
   }
   const limit = Math.min(900, Math.max(1, Number(c.req.query("limit") ?? "500") || 500));
   const after = c.req.query("after") ?? "";
+  // `before` bounds the walk to a key range, so several drivers can offload
+  // disjoint ranges of the corpus at once without racing the same keys.
+  const before = c.req.query("before") ?? "";
   const { results } = await c.env.DB.prepare(
-    "SELECT key, data, digest FROM documents_v2 WHERE key > ?1 AND data <> '' ORDER BY key LIMIT ?2",
-  ).bind(after, limit).all<{ key: string; data: string; digest: string | null }>();
+    "SELECT key, data, digest FROM documents_v2 WHERE key > ?1 AND data <> '' AND (?3 = '' OR key < ?3) ORDER BY key LIMIT ?2",
+  ).bind(after, limit, before).all<{ key: string; data: string; digest: string | null }>();
   const rows = results ?? [];
 
   const offloaded: string[] = [];
@@ -500,12 +503,13 @@ adminRoutes.post("/admin/offload-bodies", async (c) => {
     await c.env.DB.prepare(`UPDATE documents_v2 SET data = '' WHERE data <> '' AND key IN (${list})`).run();
   }
   const lastKey = rows.length ? rows[rows.length - 1]!.key : after;
+  const next = rows.length === limit && (before === "" || lastKey < before) ? lastKey : null;
   return c.json({
     scanned: rows.length,
     offloaded: offloaded.length,
     bytes,
     after: lastKey,
-    next: rows.length === limit ? lastKey : null,
+    next,
   });
 });
 

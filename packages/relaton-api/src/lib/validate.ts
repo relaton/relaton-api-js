@@ -111,13 +111,14 @@ export function splitReferences(text: string): string[] {
 async function resolveIdentity(
   db: D1Database,
   q: string,
+  bucket: R2Bucket,
 ): Promise<{ doc: StorageV2Doc; tier: ResolveTier } | null> {
   const lanes: [ResolveTier, () => Promise<StorageV2Doc | null>][] = [
-    ["exact", () => getDocument(db, q)],
-    ["lookup", () => getDocumentByLookupKey(db, normKey(q))],
-    ["lookup", () => getDocumentByLookupKey(db, normKey(q).replace(/-/g, ""))],
-    ["slug", () => getDocumentBySlug(db, q)],
-    ["docid", () => getDocumentByDocid(db, q)],
+    ["exact", () => getDocument(db, q, bucket)],
+    ["lookup", () => getDocumentByLookupKey(db, normKey(q), bucket)],
+    ["lookup", () => getDocumentByLookupKey(db, normKey(q).replace(/-/g, ""), bucket)],
+    ["slug", () => getDocumentBySlug(db, q, bucket)],
+    ["docid", () => getDocumentByDocid(db, q, bucket)],
   ];
   for (const [tier, lane] of lanes) {
     const doc = await lane();
@@ -146,6 +147,7 @@ function emptyResult(input: string, reference: string): ValidationResult {
 async function validateOne(
   db: D1Database,
   input: string,
+  bucket: R2Bucket,
   opts: { style?: CiteStyle; lang?: string },
 ): Promise<ValidationResult> {
   let reference = referenceId(input);
@@ -199,7 +201,7 @@ async function validateOne(
     reference = currentEdition;
   }
 
-  const hit = await resolveIdentity(db, reference);
+  const hit = await resolveIdentity(db, reference, bucket);
   if (!hit) {
     fail(parse.ok ? "not found in the Index" : "not a recognized identifier, and not found in the Index");
     return result;
@@ -269,12 +271,13 @@ async function validateOne(
 export async function validateReferences(
   db: D1Database,
   references: string[],
+  bucket: R2Bucket,
   opts: { style?: CiteStyle; lang?: string } = {},
 ): Promise<ValidationReport> {
   const results: ValidationResult[] = [];
   for (let i = 0; i < references.length; i += CONCURRENCY) {
     const chunk = references.slice(i, i + CONCURRENCY);
-    results.push(...(await Promise.all(chunk.map((r) => validateOne(db, r, opts)))));
+    results.push(...(await Promise.all(chunk.map((r) => validateOne(db, r, bucket, opts)))));
   }
   const count = (v: Verdict) => results.filter((r) => r.verdict === v).length;
   return {

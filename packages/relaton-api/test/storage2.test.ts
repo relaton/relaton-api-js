@@ -89,12 +89,12 @@ describe("POST /admin/ingest-v2/:flavor", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, rows: 1, blobs: 0 });
 
-    const doc = await getDocument(env.DB, "ISO 19115-1:2014");
+    const doc = await getDocument(env.DB, "ISO 19115-1:2014", env.BUCKET);
     expect(doc?.flavor).toBe("iso");
     expect(doc?.file).toBe("data/iso-19115-1-2014.yaml");
     expect(doc?.data).toEqual(DOC);
 
-    const byKey = await getDocumentByLookupKey(env.DB, "ISO19115-1:2014");
+    const byKey = await getDocumentByLookupKey(env.DB, "ISO19115-1:2014", env.BUCKET);
     expect(byKey?.key).toBe("ISO 19115-1:2014");
 
     const titles = await env.DB.prepare("SELECT lang, text FROM titles WHERE document = ?1 ORDER BY lang")
@@ -261,7 +261,7 @@ describe("getDocumentByDocid", () => {
       edition("ISO 7777:2008", [{ content: "ISO 7777:2008", type: "ISO", primary: true }, { content: "ISO 7777", type: "iso-undated" }]),
     ]);
     expect(res.status).toBe(200);
-    expect((await getDocumentByDocid(env.DB, "ISO 7777"))?.key).toBe("ISO 7777:2020");
+    expect((await getDocumentByDocid(env.DB, "ISO 7777", env.BUCKET))?.key).toBe("ISO 7777:2020");
   });
 
   it("prefers a primary identifier match over a non-primary one", async () => {
@@ -270,7 +270,7 @@ describe("getDocumentByDocid", () => {
       edition("ISO 7778:2020", [{ content: "ISO 7778:2020", type: "ISO", primary: true }, { content: "ISO 7778:2014", type: "iso-reference" }]),
     ]);
     expect(res.status).toBe(200);
-    expect((await getDocumentByDocid(env.DB, "ISO 7778:2014"))?.key).toBe("ISO 7778");
+    expect((await getDocumentByDocid(env.DB, "ISO 7778:2014", env.BUCKET))?.key).toBe("ISO 7778");
   });
 });
 

@@ -13,6 +13,7 @@
 // and edit it; they never touch the stored row. Identifier rewrites go
 // through the pubid model's own toHash/fromHash (never string surgery).
 import { getDocument, scalarText, type StorageV2Doc } from "./storage2.ts";
+import { docBodyOf } from "./doc_bodies.ts";
 import { componentsOf, editionYearOf, parseId, parseIdUrn } from "../pubid/engine.ts";
 import { lanesFor, placeholders } from "../pubid/lanes.ts";
 
@@ -464,6 +465,7 @@ function numericPartOf(part: string): number {
 export async function resolveAllPartsDocument(
   db: D1Database,
   base: string,
+  bucket: R2Bucket,
   opts: { flavorHint?: string | null; range?: DateRange | null } = {},
 ): Promise<StorageV2Doc | null> {
   const lanes = await lanesFor(base, opts.flavorHint ?? null);
@@ -509,7 +511,7 @@ export async function resolveAllPartsDocument(
   const others = members
     .filter((member) => member.part !== baseMember.part)
     .sort((a, b) => compareTextDesc(a.docid, b.docid));
-  const baseDoc = await getDocument(db, baseMember.row.key);
+  const baseDoc = await getDocument(db, baseMember.row.key, bucket);
   if (!baseDoc) return null;
   const transformed = await allPartsData(baseDoc.data, baseMember.row.flavor, others.map((member) => member.docid));
   if (!transformed) return null;
@@ -529,7 +531,8 @@ export async function resolveAllPartsDocument(
 // --- publication date range resolution -------------------------------------
 
 interface RangeRow extends FamilyRow {
-  data: string;
+  data: string | null;
+  digest: string | null;
 }
 
 async function rowMatchesYear(row: FamilyRow, queryYear: string): Promise<boolean> {
@@ -548,14 +551,15 @@ export async function resolveDocumentByDateRange(
   db: D1Database,
   keyText: string,
   range: DateRange,
-  flavorHint?: string | null,
+  flavorHint: string | null,
+  bucket: R2Bucket,
 ): Promise<StorageV2Doc | null> {
   const lanes = await lanesFor(keyText, flavorHint ?? null);
   if (!lanes.undated.length) return null;
   const parsedKey = await parseId(keyText, flavorHint ?? null);
   const queryYear = parsedKey.ok ? editionYearOf(parsedKey.id) : null;
   const { results } = await db.prepare(
-    `SELECT s.key, s.flavor, s.file, s.docid, s.year, d.data, d.indexed_at
+    `SELECT s.key, s.flavor, s.file, s.docid, s.year, d.data, d.digest, d.indexed_at
      FROM documents_search AS s JOIN documents_v2 AS d ON d.key = s.key
      WHERE s.undated_norm IN (${placeholders(lanes.undated)})`,
   ).bind(...lanes.undated).all<RangeRow>();
@@ -575,7 +579,8 @@ export async function resolveDocumentByDateRange(
   for (const row of candidates) {
     let data: Record<string, unknown>;
     try {
-      const parsed = JSON.parse(row.data) as unknown;
+      const body = await docBodyOf(bucket, row);
+      const parsed = body === null ? null : JSON.parse(body) as unknown;
       const record = recordOf(parsed);
       if (!record) continue;
       data = record;

@@ -282,9 +282,9 @@ interface DocumentsArgs {
 const resolvers = {
   Query: {
     document: async (_p: unknown, args: { key: string }, ctx: GqlContext) =>
-      (await getDocument(ctx.env.DB, args.key))
-      ?? (await getDocumentByLookupKey(ctx.env.DB, normKey(args.key)))
-      ?? (await getDocumentByLookupKey(ctx.env.DB, normKey(args.key).replace(/-/g, ""))),
+      (await getDocument(ctx.env.DB, args.key, ctx.env.BUCKET))
+      ?? (await getDocumentByLookupKey(ctx.env.DB, normKey(args.key), ctx.env.BUCKET))
+      ?? (await getDocumentByLookupKey(ctx.env.DB, normKey(args.key).replace(/-/g, ""), ctx.env.BUCKET)),
 
     documents: async (_p: unknown, args: DocumentsArgs, ctx: GqlContext) => {
       const first = Math.min(Math.max(args.first ?? 20, 1), 100);
@@ -304,7 +304,7 @@ const resolvers = {
       const hasNextPage = rows.length > first;
       const page = rows.slice(0, first);
       const { titleOf, primaryOf } = await pageSummaries(ctx.env.DB, page.map((r) => r.key));
-      const docs = await Promise.all(page.map((r) => getDocument(ctx.env.DB, r.key)));
+      const docs = await Promise.all(page.map((r) => getDocument(ctx.env.DB, r.key, ctx.env.BUCKET)));
       const edges = docs
         .filter((d): d is StorageV2Doc => d !== null)
         .map((doc) => ({
@@ -348,7 +348,7 @@ const resolvers = {
       relation.bibitem?.docidentifier?.[0]?.content ?? relation.target ?? null,
     item: async (relation: { bibitem?: { docidentifier?: { content?: string }[] }; target?: string }, _a: unknown, ctx: GqlContext) => {
       const target = relation.bibitem?.docidentifier?.[0]?.content ?? relation.target;
-      return target ? getDocument(ctx.env.DB, target) : null;
+      return target ? getDocument(ctx.env.DB, target, ctx.env.BUCKET) : null;
     },
   },
 

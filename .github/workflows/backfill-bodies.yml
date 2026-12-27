@@ -1,0 +1,85 @@
+name: backfill-bodies
+
+# Moves document bodies from documents_v2.data to the R2 bucket,
+# content-addressed by the row's digest (relaton-api-js#320). The read path
+# resolves both shapes, so the switch is per row. Resumable: pass `after`
+# with the last key of an interrupted run; idempotent (rows already offloaded
+# are skipped; a re-put object is the same bytes). `verify` re-reads that many
+# offloaded objects and checks each parsed body's canonical digest equals the
+# row digest.
+
+on:
+  workflow_dispatch:
+    inputs:
+      database:
+        description: "The database to backfill"
+        type: choice
+        required: true
+        options:
+          - api-relaton-org
+          - api-relaton-org-shadow
+      after:
+        description: "Start after this key (from an interrupted run)"
+        type: string
+        required: false
+        default: ""
+      limit:
+        description: "Process at most N rows (empty = all)"
+        type: string
+        required: false
+        default: ""
+      verify:
+        description: "How many offloaded objects to re-read and verify"
+        type: string
+        required: false
+        default: "20"
+
+permissions:
+  contents: read
+
+concurrency:
+  # The ingest lane: never interleave with an ingest wave.
+  group: ingest-d1
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Backfill document bodies to R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DATABASE: ${{ inputs.database }}
+          AFTER: ${{ inputs.after }}
+          LIMIT: ${{ inputs.limit }}
+          VERIFY: ${{ inputs.verify }}
+        run: |
+          set -eo pipefail
+          node --experimental-strip-types scripts/backfill_bodies.ts \
+            --database "$DATABASE" --rows 200 --verify "${VERIFY:-20}" \
+            ${LIMIT:+--limit "$LIMIT"} ${AFTER:+--after "$AFTER"} | tee backfill.jsonl
+          {
+            echo "## Document bodies backfill ($DATABASE)"
+            echo '```jsonl'
+            tail -1 backfill.jsonl
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report the database size
+        if: ${{ !cancelled() }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -e
+          curl -sf -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?per_page=50" \
+            | jq -r '.result[] | select(.name | test("api-relaton-org")) | "\(.name): \(.file_size) bytes"' \
+            | tee -a "$GITHUB_STEP_SUMMARY"

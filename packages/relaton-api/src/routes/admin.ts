@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../env";
-import { buildDatesStatements, buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, type SqlStatement } from "../lib/ingest_sql";
+import { buildDatesStatements, buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, losingRealizationStatements, type SqlStatement } from "../lib/ingest_sql";
 import {
   isDatesChanged,
   isSearchRowChanged,
@@ -13,6 +13,8 @@ import { emptyTally, tallyRow, type StoredLaneKeys } from "../lib/lane_key_chang
 import { workerLaneKeys } from "../pubid/lanes";
 import { tokenMatches } from "../lib/admin_auth";
 import { digestOf } from "../lib/store_protocol";
+import { docBodyOf, putDocBody } from "../lib/doc_bodies";
+import { isSecondaryRealization } from "../lib/realizations";
 import { WARM_MAX_IDENTIFIERS, remoteCacheStatus, warmRemoteEntries } from "../remote/warm";
 import {
   projectClassifications,
@@ -64,7 +66,16 @@ adminRoutes.post("/admin/ingest-v2/:flavor", async (c) => {
   // consumers: this route executes the statements through D1 batched
   // prepared statements, and the CLI's --dump-sql mode renders the same
   // statements as literals for `wrangler d1 execute --remote --file` (relaton-api-js#137).
-  const stmts: SqlStatement[] = await buildIngestStatements(chunk, ingestedAt, workerLaneKeys());
+  // The body goes to the BUCKET content-addressed by the row's digest and
+  // documents_v2 keeps the key row (relaton-api-js#320): one pass, bodies
+  // first so a D1 failure can only leave an unreferenced object.
+  const stmts: SqlStatement[] = await buildIngestStatements(chunk, ingestedAt, workerLaneKeys(), {
+    put: async (digest, data) => {
+      await putDocBody(c.env.BUCKET, digest, data);
+    },
+  });
+  const primaryKeys = chunk.rows.filter((r) => !isSecondaryRealization(r.key, flavor)).map((r) => r.key);
+  stmts.push(...await losingRealizationStatements(c.env.DB, c.env.BUCKET, flavor, primaryKeys));
   const d1Stmts = stmts.map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));
 
   try {
@@ -128,14 +139,23 @@ adminRoutes.post("/admin/build-search", async (c) => {
   const cursor = c.req.query("cursor") ?? "";
   const laneKeysFor = workerLaneKeys();
 
+  // documents_v2.data is the empty string once the body lives in R2 (#320):
+  // every scan row resolves its body through the bucket.
+  const hydrate = async <T extends { data: string | null; digest?: string | null }>(
+    rows: T[],
+  ): Promise<(T & { data: string })[]> => Promise.all(rows.map(async (r) => ({
+    ...r,
+    data: (await docBodyOf(c.env.BUCKET, r)) ?? "",
+  })));
+
   if (c.req.query("dry_run") === "1") {
     const { results } = await c.env.DB.prepare(
-      `SELECT d.key, d.flavor, d.file, d.data,
+      `SELECT d.key, d.flavor, d.file, d.data, d.digest,
          s.key AS stored_key, s.norm, s.undated_norm, s.allparts_norm
        FROM documents_v2 AS d LEFT JOIN documents_search AS s ON s.key = d.key
        WHERE d.key > ?1 ORDER BY d.key LIMIT ?2`,
-    ).bind(cursor, limit).all<BuildSearchSource & StoredLaneKeys & { stored_key: string | null }>();
-    const scanned = results ?? [];
+    ).bind(cursor, limit).all<BuildSearchSource & StoredLaneKeys & { stored_key: string | null; digest?: string | null }>();
+    const scanned = await hydrate(results ?? []);
     const tally = emptyTally();
     for (const r of parsedRecords(scanned)) {
       const row = await searchRowOf(r.key, r.flavor, r.file, r.record.data, laneKeysFor);
@@ -147,12 +167,12 @@ adminRoutes.post("/admin/build-search", async (c) => {
   }
 
   const { results } = await c.env.DB.prepare(
-    `SELECT d.key, d.flavor, d.file, d.data, ${STORED_SEARCH_SELECT}
+    `SELECT d.key, d.flavor, d.file, d.data, d.digest, ${STORED_SEARCH_SELECT}
      FROM documents_v2 AS d LEFT JOIN documents_search AS s ON s.key = d.key
      WHERE d.key > ?1 ORDER BY d.key LIMIT ?2`,
-  ).bind(cursor, limit).all<BuildSearchSource & Record<string, unknown>>();
+  ).bind(cursor, limit).all<BuildSearchSource & Record<string, unknown> & { digest?: string | null }>();
 
-  const scanned = results ?? [];
+  const scanned = await hydrate(results ?? []);
   const { lastKey } = pageOf(scanned, cursor, limit);
   const { results: storedDates } = await c.env.DB.prepare(
     `SELECT document, type, on_date FROM dates WHERE document > ?1 AND document <= ?2`,
@@ -391,12 +411,13 @@ adminRoutes.post("/admin/build-store-digests", async (c) => {
   const cursor = c.req.query("cursor") ?? "";
   const { results } = await target.prepare(
     "SELECT key, digest, data FROM documents_v2 WHERE key > ?1 ORDER BY key LIMIT ?2",
-  ).bind(cursor, limit).all<{ key: string; digest: string | null; data: string }>();
+  ).bind(cursor, limit).all<{ key: string; digest: string | null; data: string | null }>();
   const rows = results ?? [];
 
   const computed = await Promise.all(rows.map(async (row) => {
     try {
-      return [row.key, await digestOf(JSON.parse(row.data))] as const;
+      const body = await docBodyOf(c.env.BUCKET, row);
+      return [row.key, await digestOf(JSON.parse(body ?? ""))] as const;
     } catch {
       return [row.key, null] as const;
     }

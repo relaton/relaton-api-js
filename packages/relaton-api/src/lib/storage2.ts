@@ -10,6 +10,7 @@ import { normKey as normKeyOf } from "../pubid/keys.ts";
 import type { LaneKeys } from "@pubid/pubid/dist/lane-keys.js";
 import type { LaneKeysFor } from "../pubid/stored_lane_keys.ts";
 import type { PhaseTimings } from "./timing";
+import { docBodyOf, parseDocBody } from "./doc_bodies";
 
 export interface StorageV2Doc {
   key: string;
@@ -159,60 +160,61 @@ export function projectClassifications(data: Record<string, unknown>): { type: s
     .filter((c): c is { type: string | null; value: string } => c.value !== null);
 }
 
-export async function getDocument(db: D1Database, key: string): Promise<StorageV2Doc | null> {
-  const row = await db
-    .prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE key = ?1")
-    .bind(key)
-    .first<{ key: string; flavor: string; file: string; data: string; indexed_at: string }>();
-  if (!row) return null;
-  return {
-    key: row.key,
-    flavor: row.flavor,
-    file: row.file,
-    data: JSON.parse(row.data) as Record<string, unknown>,
-    indexedAt: row.indexed_at,
-  };
+// A documents_v2 key row plus whatever body state it carries: the inline
+// body (empty once offloaded to R2), or the digest that addresses it in R2.
+export interface DocRow {
+  key: string;
+  flavor: string;
+  file: string;
+  data: string | null;
+  digest: string | null;
+  indexed_at: string;
 }
 
-export async function getDocumentByLookupKey(db: D1Database, key: string): Promise<StorageV2Doc | null> {
+// The document a row names: the body from `data` when inline, else the R2
+// object the row's digest addresses (#320), parsed into the stored model JSON.
+export async function docOf(bucket: R2Bucket | undefined, row: DocRow | null | undefined): Promise<StorageV2Doc | null> {
+  if (!row) return null;
+  const data = parseDocBody(await docBodyOf(bucket, row));
+  if (!data) return null;
+  return { key: row.key, flavor: row.flavor, file: row.file, data, indexedAt: row.indexed_at };
+}
+
+const DOC_COLUMNS = "key, flavor, file, data, digest, indexed_at";
+
+export async function getDocument(db: D1Database, key: string, bucket: R2Bucket): Promise<StorageV2Doc | null> {
+  const row = await db
+    .prepare(`SELECT ${DOC_COLUMNS} FROM documents_v2 WHERE key = ?1`)
+    .bind(key)
+    .first<DocRow>();
+  return docOf(bucket, row);
+}
+
+export async function getDocumentByLookupKey(db: D1Database, key: string, bucket: R2Bucket): Promise<StorageV2Doc | null> {
   const doc = await db
     .prepare(
-      `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+      `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
        FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
        WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
     )
     .bind(key)
-    .first<{ key: string; flavor: string; file: string; data: string; indexed_at: string }>();
-  if (!doc) return null;
-  return {
-    key: doc.key,
-    flavor: doc.flavor,
-    file: doc.file,
-    data: JSON.parse(doc.data) as Record<string, unknown>,
-    indexedAt: doc.indexed_at,
-  };
+    .first<DocRow>();
+  return docOf(bucket, doc);
 }
 
 // Exact primary-docidentifier match: datasets whose doc_keys carry only
 // the undated canonical token still resolve their dated printed form
 // (ISO 19115-1:2014 names a record keyed ISO 19115-1).
-export async function getDocumentByDocid(db: D1Database, docid: string): Promise<StorageV2Doc | null> {
+export async function getDocumentByDocid(db: D1Database, docid: string, bucket: R2Bucket): Promise<StorageV2Doc | null> {
   const doc = await db
     .prepare(
-      `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+      `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
        FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key
        WHERE i.raw = ?1 ORDER BY i.is_primary DESC, d.key DESC LIMIT 1`,
     )
     .bind(docid)
-    .first<{ key: string; flavor: string; file: string; data: string; indexed_at: string }>();
-  if (!doc) return null;
-  return {
-    key: doc.key,
-    flavor: doc.flavor,
-    file: doc.file,
-    data: JSON.parse(doc.data) as Record<string, unknown>,
-    indexedAt: doc.indexed_at,
-  };
+    .first<DocRow>();
+  return docOf(bucket, doc);
 }
 
 export interface SearchFilters {
@@ -241,21 +243,10 @@ export async function resolveDocumentByKey(
   keyText: string,
   norm: string,
   slugRender: string | null,
+  bucket: R2Bucket,
 ): Promise<StorageV2Doc | null> {
-  type RawDoc = { key: string; flavor: string; file: string; data: string; indexed_at: string };
-  const toDoc = (row: RawDoc | undefined): StorageV2Doc | null =>
-    row
-      ? {
-          key: row.key,
-          flavor: row.flavor,
-          file: row.file,
-          data: JSON.parse(row.data) as Record<string, unknown>,
-          indexedAt: row.indexed_at,
-        }
-      : null;
-
   // Fast PK lookup first (95%+ hit rate on canonical keys).
-  const direct = await getDocument(db, keyText);
+  const direct = await getDocument(db, keyText, bucket);
   if (direct) return direct;
 
   // On miss, run all fallback lookups in a single D1 batch instead of 4-8
@@ -263,7 +254,7 @@ export async function resolveDocumentByKey(
   const noHyphen = norm.replace(/-/g, "");
   const stmts: D1PreparedStatement[] = [
     db.prepare(
-      `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+      `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
        FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
        WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
     ).bind(norm),
@@ -271,7 +262,7 @@ export async function resolveDocumentByKey(
   if (noHyphen !== norm) {
     stmts.push(
       db.prepare(
-        `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+        `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
          FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
          WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
       ).bind(noHyphen),
@@ -279,7 +270,7 @@ export async function resolveDocumentByKey(
   }
   stmts.push(
     db.prepare(
-      `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+      `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
        FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key
        WHERE i.raw = ?1 ORDER BY i.is_primary DESC, d.key DESC LIMIT 1`,
     ).bind(keyText),
@@ -288,9 +279,9 @@ export async function resolveDocumentByKey(
     const slugNorm = normKeyOf(slugRender);
     const slugNoHyphen = slugNorm.replace(/-/g, "");
     stmts.push(
-      db.prepare("SELECT key, flavor, file, data, indexed_at FROM documents_v2 WHERE key = ?1").bind(slugRender),
+      db.prepare("SELECT key, flavor, file, data, digest, indexed_at FROM documents_v2 WHERE key = ?1").bind(slugRender),
       db.prepare(
-        `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+        `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
          FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
          WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
       ).bind(slugNorm),
@@ -298,7 +289,7 @@ export async function resolveDocumentByKey(
     if (slugNoHyphen !== slugNorm) {
       stmts.push(
         db.prepare(
-          `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+          `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
            FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
            WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
         ).bind(slugNoHyphen),
@@ -306,16 +297,16 @@ export async function resolveDocumentByKey(
     }
     stmts.push(
       db.prepare(
-        `SELECT d.key, d.flavor, d.file, d.data, d.indexed_at
+        `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
          FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key
          WHERE i.raw = ?1 ORDER BY i.is_primary DESC, d.key DESC LIMIT 1`,
       ).bind(slugRender),
     );
   }
 
-  const results = await db.batch<RawDoc>(stmts);
+  const results = await db.batch<DocRow>(stmts);
   for (const res of results) {
-    const doc = toDoc(res.results?.[0]);
+    const doc = await docOf(bucket, res.results?.[0]);
     if (doc) return doc;
   }
   return null;

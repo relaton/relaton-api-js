@@ -29,6 +29,7 @@ import {
 import { timingsFor } from "../lib/timing";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { diffRecords, previousEdition, relationBetween, type DiffSide } from "../lib/edition_diff";
+import { renderAtomFeed } from "../lib/atom";
 import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
 import { collectionFuzzyQuery, ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
@@ -331,6 +332,53 @@ const updatesRoute = createRoute({
     },
     304: { description: "Not modified (ETag match)" },
     400: { description: "Invalid since (not a valid YYYY-MM-DD date or ISO timestamp)", content: { "application/problem+json": { schema: z.any() } } },
+  },
+});
+
+// Atom update feeds (#319): the /v3/updates stream as Atom 1.0, fleet-wide
+// and per flavor, with a per-query watch URL — `?q=` is resolved by the same
+// parser /v3/resolve uses (a designation, a prefix, a keyword) and narrows
+// the feed to the flavours the query reaches. Short edge cache; no secrets
+// in URLs.
+const updatesAtomRoute = createRoute({
+  method: "get",
+  path: "/v3/updates.atom",
+  request: {
+    query: z.object({
+      q: z.string().optional().openapi({
+        description: "Watch query — a designation (`ASTM D638`), a prefix (`ASTM`) or a keyword — resolved by the /v3/resolve parser; the feed keeps the flavours the query reaches",
+      }),
+      since: z.string().optional().openapi({
+        description: "Only record sets whose updated_at is on/after this point: YYYY-MM-DD (UTC day start) or a full ISO 8601 timestamp",
+      }),
+    }),
+  },
+  responses: {
+    200: {
+      description: "Atom 1.0 feed: one entry per flavour's dataset update (id, title, updated, link, summary). A `q=` watch feed is the same stream narrowed to the flavours the query resolves to",
+      content: { "application/atom+xml": { schema: z.any() } },
+    },
+    400: { description: "Invalid since, or blank / over-long q", content: { "application/problem+json": { schema: z.any() } } },
+  },
+});
+
+const flavorUpdatesAtomRoute = createRoute({
+  method: "get",
+  path: "/v3/flavors/{flavor}/updates.atom",
+  request: {
+    params: z.object({ flavor: z.string().min(1) }),
+    query: z.object({
+      q: z.string().optional().openapi({ description: "Watch query — narrows the flavour's feed to the flavours the query resolves to" }),
+      since: z.string().optional().openapi({ description: "Only record sets whose updated_at is on/after this point" }),
+    }),
+  },
+  responses: {
+    200: {
+      description: "Atom 1.0 feed of one flavour's dataset update (one entry)" ,
+      content: { "application/atom+xml": { schema: z.any() } },
+    },
+    400: { description: "Invalid since, or blank / over-long q", content: { "application/problem+json": { schema: z.any() } } },
+    404: { description: "Unknown flavor", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
 
@@ -686,6 +734,14 @@ v3Routes.openapi(keyRoute, async (c) => {
       .map((r) => `<${r.href}>; rel="alternate"; title="${r.flavor} realization"`);
     if (alts.length) realizationHeaders.Link = alts.join(", ");
   }
+  // Atom discovery (#319): the flavour's update feed and a watch URL for
+  // this document, alongside the realization alternates.
+  const origin = new URL(c.req.url).origin;
+  const atomLinks = [
+    `<${origin}/v3/flavors/${encodeURIComponent(doc.flavor)}/updates.atom>; rel="alternate"; type="application/atom+xml"; title="${doc.flavor} updates"`,
+    `<${origin}/v3/updates.atom?q=${encodeURIComponent(doc.key)}>; rel="alternate"; type="application/atom+xml"; title="watch this document"`,
+  ];
+  realizationHeaders.Link = [realizationHeaders.Link, ...atomLinks].filter(Boolean).join(", ");
 
   const type = negotiate(c.req.header("Accept"), format);
   if (!type) {
@@ -955,6 +1011,105 @@ v3Routes.openapi(updatesRoute, async (c) => {
   return c.body(body, 200, { ...headers, "content-type": JSON_TYPE });
 });
 
+// The Atom update feeds (#319): the same per-flavour update rows as
+// /v3/updates, rendered as Atom 1.0. A `q=` watch is resolved with the same
+// parser /v3/resolve uses (identifier pin, slug, then text lanes) and keeps
+// the flavours its candidates reach; a watch that reaches nothing is a
+// valid empty feed. Short edge cache like the listing.
+const ATOM_TYPE = "application/atom+xml; charset=utf-8";
+const ATOM_CACHE = "public, max-age=120";
+
+async function watchFlavors(db: D1Database, q: string): Promise<Set<string>> {
+  const result = await resolveId(db, q, { limit: 25 });
+  const flavors = new Set<string>();
+  if (result.parse_ok && result.flavor) flavors.add(result.flavor);
+  for (const candidate of result.candidates) {
+    flavors.add(candidate.flavor);
+    for (const realization of candidate.realizations ?? []) flavors.add(realization);
+  }
+  return flavors;
+}
+
+async function updatesAtomResponse(
+  c: any,
+  opts: { flavor: string | null; q: string | undefined; since: string | undefined },
+): Promise<Response> {
+  const edge = (caches as unknown as { default: Cache }).default;
+  const cacheKey = edgeCacheKey(c.req.url);
+  try {
+    const hit = await edge.match(cacheKey);
+    if (hit) {
+      const served = new Response(hit.body, hit);
+      served.headers.set("X-Relaton-Cache", "hit");
+      return served;
+    }
+  } catch { /* cache unavailable in this runtime — answer from D1 */ }
+
+  const sinceMs = opts.since === undefined ? null : sinceInstantOf(opts.since);
+  if (opts.since !== undefined && sinceMs === null) {
+    return problem(c, 400, "Bad Request", `since is not a valid YYYY-MM-DD date or ISO timestamp: ${opts.since}`);
+  }
+  const q = opts.q?.trim() ?? "";
+  if (opts.q !== undefined && (q === "" || q.length > 200)) {
+    return problem(c, 400, "Bad Request", "q must be 1-200 characters");
+  }
+
+  const rows = (await flavorsWithSha(c.env.DB)).map((row) => ({
+    ...row,
+    updated_at: row.last_modified ?? row.indexed_at,
+  }));
+  let flavors = rows;
+  if (opts.flavor !== null) {
+    flavors = flavors.filter((row) => row.flavor === opts.flavor);
+    if (!flavors.length) return problem(c, 404, "Not Found", `unknown flavor: ${opts.flavor}`);
+  }
+  if (q) {
+    const watched = await watchFlavors(c.env.DB, q);
+    flavors = flavors.filter((row) => watched.has(row.flavor));
+  }
+  if (sinceMs !== null) flavors = flavors.filter((row) => updatedOnOrAfter(row.updated_at, sinceMs));
+  flavors.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || a.flavor.localeCompare(b.flavor));
+
+  const origin = new URL(c.req.url).origin;
+  const entries = flavors.map((row) => ({
+    id: `${origin}/v3/flavors/${encodeURIComponent(row.flavor)}/updates.atom`,
+    title: `${row.flavor} — ${row.doc_count} documents`,
+    updated: row.updated_at,
+    link: `${origin}/v3/documents?flavor=${encodeURIComponent(row.flavor)}`,
+    summary: `${row.doc_count} documents; dataset updated ${row.updated_at}; indexed ${row.indexed_at}`
+      + (row.index_sha256 ? `; index ${row.index_sha256.slice(0, 12)}` : "")
+      + (row.ingest ? "" : "; retired (superseded dataset)"),
+  }));
+  const feedUrl = new URL(c.req.url).toString();
+  const title = opts.flavor !== null
+    ? `Relaton API — ${opts.flavor} updates`
+    : q ? `Relaton API — updates matching ${q}` : "Relaton API — dataset updates";
+  const body = renderAtomFeed({
+    id: feedUrl,
+    title,
+    self: feedUrl,
+    alternateJson: opts.flavor !== null ? `${origin}/v3/flavors` : `${origin}/v3/updates`,
+    updated: entries[0]?.updated ?? new Date().toISOString(),
+    entries,
+  });
+  const res = c.body(body, 200, { "Content-Type": ATOM_TYPE, "Cache-Control": ATOM_CACHE, "X-Relaton-Cache": "miss" });
+  try {
+    c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
+  } catch { /* no execution context — skip caching */ }
+  return res;
+}
+
+v3Routes.openapi(updatesAtomRoute, async (c) => {
+  const q = c.req.valid("query");
+  return updatesAtomResponse(c, { flavor: null, q: q.q, since: q.since });
+});
+
+v3Routes.openapi(flavorUpdatesAtomRoute, async (c) => {
+  const { flavor } = c.req.valid("param");
+  const q = c.req.valid("query");
+  return updatesAtomResponse(c, { flavor: decodeURIComponent(flavor), q: q.q, since: q.since });
+});
+
 v3Routes.openapi(versionRoute, async (c) => {
   const release = c.env.API_VERSION ?? "dev";
   const relaton = (await c.env.DB.prepare(`SELECT value FROM meta WHERE key = 'relaton_version'`).first<{ value: string }>())?.value ?? "data-repos";
@@ -1222,7 +1377,7 @@ const searchRoute = createRoute({
   },
   responses: {
     200: {
-      description: `Relevance-ranked documents under rank contract ${RANK_CONTRACT.version}, with per-lane ranks, a Link header while the ranked window has more. Each item carries \`api\` (the document URL, /v3/documents/{key}) and \`exports\` — that URL per export format: bibtex, ris, csl-json, xml, yaml`,
+      description: `Relevance-ranked documents under rank contract ${RANK_CONTRACT.version}, with per-lane ranks, a Link header while the ranked window has more. Each item carries \`api\` (the document URL, /v3/documents/{key}) and \`exports\` — that URL per export format: bibtex, ris, csl-json, xml, yaml. The Link header carries the watch feed for the query (\`rel="alternate"; type="application/atom+xml"\`)`,
       content: { "application/json": { schema: z.any() } },
     },
     422: { description: "Blank query or malformed cursor", content: { "application/problem+json": { schema: z.any() } } },
@@ -1295,6 +1450,11 @@ v3Routes.openapi(searchRoute, async (c) => {
     next.searchParams.set("limit", String(limit));
     headers.Link = `<${next.pathname}${next.search}>; rel="next"`;
   }
+  // Atom discovery (#319): every search answer names the watch feed for its
+  // own query, so a client can subscribe to "this query" with no account.
+  const searchOrigin = new URL(c.req.url).origin;
+  const watchLink = `<${searchOrigin}/v3/updates.atom?q=${encodeURIComponent(text)}>; rel="alternate"; type="application/atom+xml"; title="watch this query"`;
+  headers.Link = headers.Link ? `${headers.Link}, ${watchLink}` : watchLink;
   const res = c.json({
     rank_contract: RANK_CONTRACT.version,
     q: text,

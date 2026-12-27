@@ -52,6 +52,24 @@ const PRIMARY_PREFIX_FLAVOR: Record<string, string> = {
   IALA: "iala",
   UN: "un",
   WMO: "wmo",
+  // Publisher families the datasets resell under the publisher's own
+  // designation (relaton-data-bsi#4): a reseller's row (BSI resells
+  // "ASTM D5585 - 21", "AAMI TIR30:2011 (2016)", "EN 13306:2016") is a
+  // secondary realization of the publisher's Work, so it never takes the
+  // Work's ownership from the publisher's own dataset.
+  ASTM: "astm",
+  ASME: "asme",
+  AAMI: "aami",
+  API: "api",
+  UL: "ul",
+  ANSI: "ansi",
+  CSA: "csa",
+  EN: "cen",
+  CLC: "cen",
+  CWA: "cen",
+  HD: "cen",
+  CISPR: "iec",
+  IWA: "iso",
 };
 
 /**

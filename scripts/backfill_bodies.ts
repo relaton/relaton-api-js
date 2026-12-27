@@ -139,9 +139,25 @@ async function offloadViaWorker(): Promise<void> {
     url.searchParams.set("limit", String(Math.min(args.rows, 900)));
     if (after) url.searchParams.set("after", after);
     if (args.until) url.searchParams.set("before", args.until);
-    const res = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${adminToken}` } });
-    if (!res.ok) throw new Error(`offload-bodies ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    const out = await res.json() as { scanned: number; offloaded: number; bytes: number; after: string; next: string | null };
+    // D1 answers 503 "Dataset busy" when the page budget is momentarily
+    // spent (a parallel wave or an ingest): wait and retry, honouring
+    // Retry-After, instead of dropping the range.
+    let out: { scanned: number; offloaded: number; bytes: number; after: string; next: string | null };
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${adminToken}` } });
+      if (res.ok) {
+        out = await res.json() as typeof out;
+        break;
+      }
+      const body = await res.text();
+      if ((res.status === 429 || res.status === 503) && attempt < 12) {
+        const retryAfter = Number(res.headers.get("Retry-After") ?? "") || Math.min(60, 5 * 2 ** attempt);
+        await new Promise((r) => setTimeout(r, Math.min(retryAfter, 60) * 1000));
+        continue;
+      }
+      throw new Error(`offload-bodies ${res.status}: ${body.slice(0, 200)}`);
+    }
+    await new Promise((r) => setTimeout(r, 400));
     handled += out.offloaded;
     skipped += out.scanned - out.offloaded;
     bytes += out.bytes;

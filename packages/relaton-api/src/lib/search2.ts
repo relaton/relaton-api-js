@@ -8,6 +8,7 @@ import { lanesFor, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import { fuseLanes, RANK_CONTRACT, type RankedLanes } from "./rank";
 import { identifierCandidateRows } from "./resolve";
 import { multiRealizationFlavorsByKey } from "./realizations";
+import { availabilityCounts, availabilityOf, availabilityWhere, type Availability } from "./availability";
 import { ftsPhrase } from "./collection_search";
 import { supplementRows } from "./supplement_match";
 import type { PhaseTimings } from "./timing";
@@ -208,6 +209,8 @@ export interface RankedParams {
   doctype?: string;
   status?: string;
   year?: number | null;
+  /** Only documents of this availability level (a flavour class, lib/availability). */
+  availability?: Availability;
   /** Default on; the lane still needs the AI + VECTORIZE bindings. */
   semantic?: boolean;
   limit: number;
@@ -225,6 +228,7 @@ export interface RankedHit {
   lanes: RankedLanes;
   highlight?: string;
   realizations?: string[];
+  availability?: Availability;
 }
 
 export interface RankedResult {
@@ -260,6 +264,11 @@ function filterClause(p: RankedParams, alias: string): { sql: string; bind: unkn
   if (p.doctype) { parts.push(`${alias}.doctype = ?`); bind.push(p.doctype); }
   if (p.status) { parts.push(`${alias}.status = ?`); bind.push(p.status); }
   if (p.year != null) { parts.push(`${alias}.year = ?`); bind.push(p.year); }
+  if (p.availability) {
+    const level = availabilityWhere(p.availability, `${alias}.flavor`);
+    parts.push(level.sql);
+    bind.push(...level.bind);
+  }
   return { sql: parts.map((x) => ` AND ${x}`).join(""), bind };
 }
 
@@ -334,6 +343,7 @@ export async function rankedSearch(
     : -1;
   const facetStart = batchStmts.length;
   let facetIdx = -1;
+  let availabilityFacetIdx = -1;
   if (match) {
     // Facets count the keyword-lane hits (the unfiltered top `depth` rows),
     // not a scan of every match (relaton-api-js#249). Without filters the
@@ -361,6 +371,15 @@ export async function rankedSearch(
         ).bind(...textOnly.bind),
       );
     }
+    // Availability is a flavour class (lib/availability): count every
+    // flavour present, then fold — the top-12 flavor facet cannot be folded.
+    availabilityFacetIdx = batchStmts.push(
+      db.prepare(
+        `SELECT flavor AS value, COUNT(*) AS count FROM documents_search
+         ${textOnly.where ? textOnly.where + " AND " : "WHERE "}flavor IS NOT NULL
+         GROUP BY +flavor`,
+      ).bind(...textOnly.bind),
+    ) - 1;
   }
 
   const [idRows, batchRes, semantic] = await Promise.all([
@@ -408,6 +427,7 @@ export async function rankedSearch(
     for (const { row } of idRows) {
       if (p.flavor && row.flavor !== p.flavor) continue;
       if (p.year != null && row.year !== p.year) continue;
+      if (p.availability && availabilityOf(row.flavor) !== p.availability) continue;
       if (!rows.has(row.key)) rows.set(row.key, row);
     }
   }
@@ -459,6 +479,7 @@ export async function rankedSearch(
     const hit: RankedHit = {
       key: h.key, flavor: row.flavor, docid: row.docid, title: row.title, year: row.year,
       score: Number(h.score.toFixed(6)), pinned: h.pinned, lanes: h.lanes,
+      availability: availabilityOf(row.flavor),
     };
     const highlight = highlights.get(h.key);
     if (highlight) hit.highlight = highlight;
@@ -473,20 +494,26 @@ export async function rankedSearch(
           flavor: string | null; doctype: string | null; status: string | null;
         }[],
       )
-    : Object.fromEntries(
-        dims.map((dim, i) => [
-          dim,
-          ((batchRes[facetStart + i]?.results ?? []) as { value: string; count: number }[])
-            .map((r) => ({ value: r.value, count: r.count })),
-        ]),
-      );
+    : {
+        ...Object.fromEntries(
+          dims.map((dim, i) => [
+            dim,
+            ((batchRes[facetStart + i]?.results ?? []) as { value: string; count: number }[])
+              .map((r) => ({ value: r.value, count: r.count })),
+          ]),
+        ),
+        availability: availabilityCounts(
+          (batchRes[availabilityFacetIdx]?.results ?? []) as { value: string; count: number }[],
+        ),
+      };
 
   const end = p.offset + p.limit;
   return { items, semantic: semantic.length > 0, nextOffset: end < fused.length ? end : null, facets };
 }
 
 // The keyword-hit facets: count the top `depth` keyword matches by the three
-// dimensions, cut to the top 12 per dimension.
+// dimensions, cut to the top 12 per dimension. Availability is folded from
+// the same rows' flavours.
 function keywordFacets(
   rows: { flavor: string | null; doctype: string | null; status: string | null }[],
 ): FacetCountsV2 {
@@ -500,15 +527,20 @@ function keywordFacets(
       map.set(value, (map.get(value) ?? 0) + 1);
     }
   }
-  return Object.fromEntries(
-    dims.map((dim) => [
-      dim,
-      [...counts.get(dim)!.entries()]
-        .map(([value, count]) => ({ value, count }))
-        .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
-        .slice(0, 12),
-    ]),
-  );
+  return {
+    ...Object.fromEntries(
+      dims.map((dim) => [
+        dim,
+        [...counts.get(dim)!.entries()]
+          .map(([value, count]) => ({ value, count }))
+          .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
+          .slice(0, 12),
+      ]),
+    ),
+    availability: availabilityCounts(
+      rows.flatMap((row) => (row.flavor == null ? [] : [{ value: row.flavor, count: 1 }])),
+    ),
+  };
 }
 
 export async function searchDocuments(

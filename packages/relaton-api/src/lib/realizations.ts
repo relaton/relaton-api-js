@@ -94,6 +94,53 @@ export function isSecondaryRealization(key: string, flavor: string): boolean {
   return primary !== null && primary !== flavor;
 }
 
+// Flavours that publish one another's documents under the same publisher:
+// a retired dataset (ids, rfcs, rfcsubseries) is the same publisher, not a
+// different publisher's realization, and itu-r is ITU's radio sector.
+const PUBLISHER_FAMILY: Record<string, string> = {
+  ids: "ietf",
+  rfcs: "ietf",
+  rfcsubseries: "ietf",
+  "itu-r": "itu",
+};
+
+function publisherFamily(flavor: string): string {
+  return PUBLISHER_FAMILY[flavor] ?? flavor;
+}
+
+const LEADING_PUBLISHERS = /^((?:[A-Za-z0-9]+)(?:\/[A-Za-z0-9]+)*)\s/;
+
+/**
+ * The publisher flavours named in the leading co-published prefix of a key:
+ * "ISO/IEC 27001:2022" -> ["iso", "iec"]; a single-publisher key -> the one
+ * flavour its prefix names ([] when no prefix is known).
+ */
+export function copublisherFlavors(key: string): string[] {
+  const match = key.trim().match(LEADING_PUBLISHERS);
+  if (!match) return [];
+  const flavors = match[1]!
+    .split("/")
+    .map((token) => PRIMARY_PREFIX_FLAVOR[token.toUpperCase()] ?? null)
+    .filter((flavor): flavor is string => flavor !== null);
+  return [...new Set(flavors)];
+}
+
+/**
+ * True when `flavor`'s realization of `key` is a resale: the Work belongs to
+ * another publisher (the primary publisher of the designation, ISO 690:2021
+ * clause 8.11.2.2), and `flavor` is neither that publisher nor a co-publisher
+ * named in the designation. BSI's resold ASTM rows are the working case: the
+ * BSI purchase page for "ASTM D4175 - 23a" is a reseller realization of the
+ * ASTM Work.
+ */
+export function isResellerRealization(key: string, flavor: string): boolean {
+  const primary = primaryPublisherFlavor(key);
+  if (primary === null) return false;
+  const family = publisherFamily(flavor);
+  if (family === publisherFamily(primary)) return false;
+  return !copublisherFlavors(key).map(publisherFamily).includes(family);
+}
+
 const COPUB_PREFIX = /^(?:[A-Z]{2,6}\s+)?[A-Z0-9]+(?:\/[A-Z0-9]+)+\s+/;
 const YEAR_SUFFIX = /:((?:19|20)\d{2}(?:-\d{2})?)$/;
 const PUB_VARIANT_SUFFIX =

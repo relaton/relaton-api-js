@@ -28,6 +28,11 @@ const DOC_2015 = {
   edition: { content: "5" },
 };
 
+// The JSON the document route serves: the stored record plus the derived
+// availability/access metadata (relaton-api-js#322). The stored body, the
+// R2 object and the store object stay exactly DOC_2015.
+const SERVED_2015 = { ...DOC_2015, availability: "preview", access: [] };
+
 const DOC_2008 = {
   type: "standard",
   title: [{ content: "Quality management systems — Requirements", type: "main", language: ["en"] }],
@@ -89,7 +94,7 @@ describe("document bodies in R2 (#320)", () => {
 
   it("serves the document from R2 with the same bytes and ETag as the inline shape", async () => {
     const body = await (await SELF.fetch("http://localhost/v3/documents/ISO%209001:2015")).text();
-    expect(JSON.parse(body)).toEqual(DOC_2015);
+    expect(JSON.parse(body)).toEqual(SERVED_2015);
     const response = await SELF.fetch("http://localhost/v3/documents/ISO%209001:2015");
     const etag = response.headers.get("ETag");
     expect(etag).toMatch(/^"[0-9a-f]{64}"$/);
@@ -159,7 +164,7 @@ describe("document bodies in R2 (#320)", () => {
       .first<{ data: string }>();
     expect(row?.data).toBe("");
     const doc = await SELF.fetch("http://localhost/v3/documents/ISO%209001:2015");
-    expect(JSON.parse(await doc.text())).toEqual(DOC_2015);
+    expect(JSON.parse(await doc.text())).toEqual(SERVED_2015);
 
     // A second page finds nothing left to offload.
     const again = await SELF.fetch("http://localhost/admin/offload-bodies?limit=900", auth({ method: "POST" }));
@@ -211,6 +216,6 @@ describe("document bodies in R2 (#320)", () => {
     await env.BUCKET.put(key, saved);
     const restored = await SELF.fetch("http://localhost/v3/documents/ISO%209001:2015");
     expect(restored.status).toBe(200);
-    expect(JSON.parse(await restored.text())).toEqual(DOC_2015);
+    expect(JSON.parse(await restored.text())).toEqual(SERVED_2015);
   });
 });

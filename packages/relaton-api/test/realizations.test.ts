@@ -184,6 +184,22 @@ describe("ISO 690 primary publisher precedence (#241)", () => {
     expect(isSecondaryRealization("ISO/IEC 27001:2013", "bsi")).toBe(true);
     expect(isSecondaryRealization("BS ISO/IEC 27001:2013", "bsi")).toBe(false);
   });
+
+  it("gives a resold publisher's designation to the publisher it resells (#4)", () => {
+    // BSI resells other publishers' standards under the publisher's own
+    // designation (relaton-data-bsi#4): the reseller's row is a secondary
+    // realization of the publisher's Work, never its owner.
+    expect(primaryPublisherFlavor("ASTM D5585 - 21")).toBe("astm");
+    expect(primaryPublisherFlavor("ASME B5.50-2015")).toBe("asme");
+    expect(primaryPublisherFlavor("AAMI TIR30:2011 (2016)")).toBe("aami");
+    expect(primaryPublisherFlavor("EN 13306:2016")).toBe("cen");
+    expect(primaryPublisherFlavor("CISPR 11:2024 CMV")).toBe("iec");
+    expect(isSecondaryRealization("ASTM D5585 - 21", "bsi")).toBe(true);
+    expect(isSecondaryRealization("ASTM D5585 - 21", "astm")).toBe(false);
+    expect(isSecondaryRealization("AAMI TIR30:2011 (2016)", "aami")).toBe(false);
+    expect(isSecondaryRealization("ANSI/AAMI/ISO 14117:2019/(R)2025", "bsi")).toBe(true);
+    expect(isSecondaryRealization("CISPR 11:2024 CMV", "iec")).toBe(false);
+  });
 });
 
 describe("One Work, multiple publisher realizations (#241)", () => {

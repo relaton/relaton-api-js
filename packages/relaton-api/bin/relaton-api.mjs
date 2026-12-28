@@ -5,7 +5,8 @@
 //   deploy — generate worker/wrangler.jsonc from the config, apply D1
 //            migrations, run `wrangler deploy`
 //   ingest — ingest a flavor's dataset into D1 (storage v2; --dump-sql
-//            writes the SQL to import instead)
+//            writes the SQL to import instead and puts each document body
+//            in R2: CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN required)
 
 import { mkdirSync, writeFileSync, existsSync, readFileSync, cpSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -22,7 +23,9 @@ function usage() {
   relaton-api check             validate relaton-api.yaml in the current dir
   relaton-api deploy [dir]      generate wrangler.jsonc, migrate D1, deploy the worker
   relaton-api ingest <flavor> --v2   ingest the flavor's dataset into the API
-                                     (--dump-sql DIR writes the SQL instead)
+                                     (--dump-sql DIR writes the SQL instead;
+                                      puts document bodies in R2 - needs
+                                      CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN)
 `);
 }
 
@@ -192,13 +195,34 @@ async function dumpSqlV2(flavor, values, outDir) {
   const { produceV2Chunks } = await import("../src/ingest/produce.ts");
   const { buildIngestStatements, buildReconcileStatements, bulkTriggerDropStatements } = await import("../src/lib/ingest_sql.ts");
   const { nodeLaneKeys } = await import("../src/pubid/node_lane_keys.ts");
+  const { cloudflareBodySink, R2_BUCKET } = await import("../src/lib/r2_body_sink.ts");
   const laneKeysFor = nodeLaneKeys();
   const fs = await import("node:fs");
+
+  // Document bodies go to the worker's R2 bucket at dump time
+  // (relaton-api-js#335): the SQL writes documents_v2.data = '' with the
+  // digest set, so an ingest no longer re-inlines the bodies the offload
+  // freed. The body is content-addressed exactly as docBodyOf reads it
+  // (lib/doc_bodies) and the PUT uses the same Cloudflare API request as
+  // scripts/backfill_bodies.ts's direct mode - it needs the account and
+  // the token (R2 Storage: Edit).
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID ?? "";
+  const token = process.env.CLOUDFLARE_API_TOKEN ?? "";
+  if (!accountId || !token) {
+    console.error(
+      "ingest --dump-sql writes document bodies to R2 and needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN " +
+        "(optional CLOUDFLARE_R2_BUCKET; default relaton-api-data)",
+    );
+    process.exit(1);
+  }
+  const bucketName = process.env.CLOUDFLARE_R2_BUCKET || R2_BUCKET;
+  const bodies = cloudflareBodySink({ accountId, token, bucket: bucketName });
   fs.mkdirSync(outDir, { recursive: true });
   const before = new Date().toISOString();
 
   const isFtsBypass = Boolean(values["fts-bypass"]);
   console.log(`${flavor}: ${isFtsBypass ? "FTS bypass (triggers dropped, repair after the import)" : "search triggers on"}`);
+  console.log(`${flavor}: bodies -> R2 ${bucketName} (docs/<hex[0:2]>/<hex>.json, content-addressed by digest; documents_v2.data = '')`);
 
   // With --data-clone, dataset reads come off a local clone of the data
   // repo instead of raw.githubusercontent: an 80k-dataset walk over HTTP
@@ -261,7 +285,7 @@ async function dumpSqlV2(flavor, values, outDir) {
   })) {
     chunks += 1;
     try {
-      writeStmts(await buildIngestStatements(chunk, before, laneKeysFor));
+      writeStmts(await buildIngestStatements(chunk, before, laneKeysFor, bodies));
       rows += chunk.rows.length;
       console.log(`${flavor}: chunk ${chunks} dumped (rows=${chunk.rows.length})`);
     } catch (e) {

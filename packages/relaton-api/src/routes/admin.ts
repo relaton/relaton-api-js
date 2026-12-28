@@ -503,7 +503,20 @@ adminRoutes.post("/admin/offload-bodies", async (c) => {
     await c.env.DB.prepare(`UPDATE documents_v2 SET data = '' WHERE data <> '' AND key IN (${list})`).run();
   }
   const lastKey = rows.length ? rows[rows.length - 1]!.key : after;
-  const next = rows.length === limit && (before === "" || lastKey < before) ? lastKey : null;
+  let next: string | null = null;
+  if (rows.length === limit && (before === "" || lastKey < before)) {
+    next = lastKey;
+  } else if (rows.length) {
+    // A short page ends the range only when a bounded follow-up query agrees
+    // no inline body remains after it: D1 can cut a page short under pressure
+    // ("Dataset busy"), and the drivers read `next: null` as range-complete
+    // (relaton-api-js#335). Answer null only on confirmation, never off the
+    // page size alone.
+    const rest = await c.env.DB.prepare(
+      "SELECT key FROM documents_v2 WHERE key > ?1 AND data <> '' AND (?2 = '' OR key < ?2) ORDER BY key LIMIT 1",
+    ).bind(lastKey, before).first<{ key: string }>();
+    if (rest) next = lastKey;
+  }
   return c.json({
     scanned: rows.length,
     offloaded: offloaded.length,

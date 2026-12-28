@@ -62,6 +62,8 @@ npx relaton-api deploy   # generate wrangler.jsonc, apply D1 migrations, deploy
 npx relaton-api ingest <flavor> --v2   # ingest a flavor's dataset (--dump-sql DIR writes the SQL)
 ```
 
+`--dump-sql` puts each document body in the worker's R2 bucket (`relaton-api-data`, content-addressed by the record digest) and writes `documents_v2.data = ''` with the digest set; it needs `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (optional `CLOUDFLARE_R2_BUCKET`).
+
 ## Contract fixtures
 
 The executable API contract (`contract/run.mjs` + `contract/fixtures.json`)

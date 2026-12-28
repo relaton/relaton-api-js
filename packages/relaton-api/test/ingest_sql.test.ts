@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { laneKeysFrom } from "@pubid/pubid/dist/lane-keys.js";
 import { buildDatesStatements, buildIngestStatements, buildReconcileStatements, type IngestChunkLike } from "../src/lib/ingest_sql";
+import { digestOf } from "../src/lib/store_protocol";
 
 // D1 rejects any single SQL statement longer than 100KB, and wrangler's
 // sql.ingest splitter stalls on statements near that size (the 2026-11-12
@@ -136,5 +137,60 @@ describe("buildReconcileStatements", () => {
     expect(stmts.every((s) => !s.sql.includes("IS NULL OR"))).toBe(true);
     expect(stmts.at(-1)!.sql).toContain("doc_count");
     for (const s of stmts) expect(s.binds.length).toBeLessThanOrEqual(2);
+  });
+});
+
+// documents_v2 upsert binds in row order: key, flavor, file, data, digest,
+// indexed_at (relaton-api-js#335).
+function documentsV2Rows(stmts: { sql: string; binds: unknown[] }[]): unknown[][] {
+  return stmts
+    .filter((s) => s.sql.includes("INSERT INTO documents_v2"))
+    .flatMap((s) => {
+      const rows: unknown[][] = [];
+      for (let i = 0; i < s.binds.length; i += 6) rows.push(s.binds.slice(i, i + 6));
+      return rows;
+    });
+}
+
+describe("the body sink (relaton-api-js#335)", () => {
+  it("stores each body outside D1: data = '' with the digest set", async () => {
+    // ISO 1 and ISO 2 are primary rows of iso; IEC 60000 is iso's secondary
+    // realization of the iec Work - both upsert documents_v2.
+    const rows = [row("ISO 1"), row("ISO 2", 300), row("IEC 60000")];
+    const puts: { digest: string; data: string }[] = [];
+    const stmts = await buildIngestStatements(chunk(rows), "2026-11-12T00:00:00Z", typedLaneKeys, {
+      put: (digest, data) => {
+        puts.push({ digest, data });
+      },
+    });
+    expect(puts).toHaveLength(3);
+    for (const r of rows) {
+      expect(puts).toContainEqual({ digest: await digestOf(r.data), data: JSON.stringify(r.data) });
+    }
+    const stored = documentsV2Rows(stmts);
+    expect(stored.map((r) => r[0])).toEqual(["ISO 1", "ISO 2", "IEC 60000"]);
+    for (const [, , , data, digest] of stored) {
+      expect(data).toBe("");
+      expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    }
+  });
+
+  it("keeps the inline body when no sink is given", async () => {
+    const rows = [row("ISO 1")];
+    const stored = documentsV2Rows(await build(rows));
+    expect(stored[0]![3]).toBe(JSON.stringify(rows[0]!.data));
+    expect(stored[0]![4]).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it("puts every row of a chunk larger than the pool", async () => {
+    const rows = Array.from({ length: 100 }, (_, i) => row(`ISO ${i}`));
+    const puts: string[] = [];
+    await buildIngestStatements(chunk(rows), "2026-11-12T00:00:00Z", typedLaneKeys, {
+      put: (digest) => {
+        puts.push(digest);
+      },
+    });
+    expect(puts).toHaveLength(100);
+    expect(new Set(puts).size).toBe(100);
   });
 });

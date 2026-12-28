@@ -405,8 +405,8 @@ adminRoutes.post("/admin/build-store-digests", async (c) => {
   if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
     return c.text("Forbidden.", 403);
   }
-  const target = c.req.query("target") === "shadow" ? c.env.SHADOW : c.env.DB;
-  if (!target) return c.text("no shadow binding.", 400);
+  if (c.req.query("target") === "shadow") return c.text("no shadow binding.", 400);
+  const target = c.env.DB;
   const limit = Math.min(1000, Math.max(1, Number(c.req.query("limit") ?? "200") || 200));
   const cursor = c.req.query("cursor") ?? "";
   const { results } = await target.prepare(

@@ -91,8 +91,9 @@ export interface CfSettings {
 export interface Lane {
   live_name: string;
   live_id: string;
-  dark_name: string;
-  dark_id: string;
+  /** The blue-green shadow database; null once the shadow is retired. */
+  dark_name: string | null;
+  dark_id: string | null;
   bluegreen: string;
 }
 
@@ -129,17 +130,19 @@ export function makeFetchApi(env: CfEnv): CFApi {
   };
 }
 
-/** The blue-green pair: the live database and its -shadow twin. */
-export function pickPair(databases: CfDatabase[]): [CfDatabase, CfDatabase] {
+/** The blue-green pair: the live database and its -shadow twin. The shadow
+ * is optional: once it is retired (single-database mode) only api-relaton-org
+ * exists. The live database is whichever member the worker binding names. */
+export function pickPair(databases: CfDatabase[]): CfDatabase[] {
   const pair = databases.filter(
     (db) => db.name === "api-relaton-org" || db.name === "api-relaton-org-shadow",
   );
-  if (pair.length !== 2) {
+  if (pair.length === 0 || pair.length > 2) {
     throw new Error(
-      `expected the api-relaton-org pair, got: ${databases.map((d) => d.name).join(", ")}`,
+      `expected api-relaton-org (and optionally its -shadow), got: ${databases.map((d) => d.name).join(", ")}`,
     );
   }
-  return [pair[0]!, pair[1]!];
+  return pair;
 }
 
 export function bindingOf(settings: CfSettings): CfBinding & { id: string } {
@@ -166,18 +169,18 @@ export function stateOf(settings: CfSettings): string {
  * Which database is live, which is dark, and the machine state.
  * LIVE_DB_ID is advisory (reported by /v3/status); the binding decides.
  */
-export function laneOf(settings: CfSettings, pair: [CfDatabase, CfDatabase]): Lane {
+export function laneOf(settings: CfSettings, pair: CfDatabase[]): Lane {
   const bound = bindingOf(settings).id;
   const live = pair.find((db) => db.uuid === bound);
   if (!live) {
     throw new Error(`worker DB binding points at ${bound}, which is not one of the pair`);
   }
-  const dark = pair.find((db) => db.uuid !== bound)!;
+  const dark = pair.find((db) => db.uuid !== bound) ?? null;
   return {
     live_name: live.name,
     live_id: live.uuid,
-    dark_name: dark.name,
-    dark_id: dark.uuid,
+    dark_name: dark?.name ?? null,
+    dark_id: dark?.uuid ?? null,
     bluegreen: stateOf(settings),
   };
 }
@@ -185,6 +188,13 @@ export function laneOf(settings: CfSettings, pair: [CfDatabase, CfDatabase]): La
 async function listPair(fetchApi: CFApi, accountId: string) {
   const dbs = (await fetchApi(`/accounts/${accountId}/d1/database`)) as CfDatabase[];
   return pickPair(dbs);
+}
+
+function requireDark(lane: Lane): { id: string; name: string } {
+  if (!lane.dark_id || !lane.dark_name) {
+    throw new Error("no shadow database: blue-green is off (single-database mode)");
+  }
+  return { id: lane.dark_id, name: lane.dark_name };
 }
 
 async function getSettings(fetchApi: CFApi, accountId: string): Promise<CfSettings> {
@@ -312,7 +322,7 @@ function writeCtx(opts: WriteOpts, env: CfEnv): { fetchApi: CFApi; accountId: st
 function renderConfigFrom(
   settings: CfSettings,
   lane: Lane,
-  pair: [CfDatabase, CfDatabase],
+  pair: CfDatabase[],
   opts: WriteOpts,
 ): void {
   if (!opts.io || !opts.srcPath || !opts.dstPath) {
@@ -435,13 +445,13 @@ export async function deployWorker(opts: WriteOpts, env: CfEnv): Promise<Lane> {
 export async function promote(
   opts: WriteOpts & { requireArmed?: boolean } = {},
   env: CfEnv,
-): Promise<{ promoted: string; previous_live: string; bluegreen: string }> {
+): Promise<{ promoted: string | null; previous_live: string; bluegreen: string }> {
   const { before } = await mutateViaDeploy(
     (lane) => {
       if (opts.requireArmed && lane.bluegreen !== "armed") {
         throw new Error(`refusing to promote while bluegreen is "${lane.bluegreen}" (need "armed")`);
       }
-      return { dbId: lane.dark_id };
+      return { dbId: requireDark(lane).id };
     },
     opts,
     env,
@@ -537,14 +547,14 @@ async function laneCounts(opts: WriteOpts, env: CfEnv) {
   const pair = await listPair(fetchApi, accountId);
   const lane = laneOf(await getSettings(fetchApi, accountId), pair);
   const live = await countTables(fetchApi, accountId, lane.live_id, opts.retryDelaysMs);
-  const dark = await countTables(fetchApi, accountId, lane.dark_id, opts.retryDelaysMs);
+  const dark = await countTables(fetchApi, accountId, requireDark(lane).id, opts.retryDelaysMs);
   return { fetchApi, accountId, lane, live, dark };
 }
 
 export async function diff(
   opts: { fetchApi?: CFApi } = {},
   env: CfEnv,
-): Promise<{ live: string; dark: string; bluegreen: string; drift: TableDrift[] }> {
+): Promise<{ live: string; dark: string | null; bluegreen: string; drift: TableDrift[] }> {
   const { lane, live, dark } = await laneCounts(opts, env);
   return { live: lane.live_name, dark: lane.dark_name, bluegreen: lane.bluegreen, drift: driftOf(live, dark) };
 }
@@ -602,11 +612,12 @@ export async function probe(
   const pair = await listPair(fetchApi, accountId);
   const lane = laneOf(await getSettings(fetchApi, accountId), pair);
   const results = [];
+  const dark = requireDark(lane);
   for (const key of keys.map(decodedKey)) {
     results.push({
       key,
       live: await lookupsOn(fetchApi, accountId, { id: lane.live_id, name: lane.live_name }, key),
-      dark: await lookupsOn(fetchApi, accountId, { id: lane.dark_id, name: lane.dark_name }, key),
+      dark: await lookupsOn(fetchApi, accountId, dark, key),
     });
   }
   return results;
@@ -658,7 +669,7 @@ export async function arm(
   }
 
   const live = await countTables(fetchApi, accountId, lane.live_id, opts.retryDelaysMs);
-  const dark = await countTables(fetchApi, accountId, lane.dark_id, opts.retryDelaysMs);
+  const dark = await countTables(fetchApi, accountId, requireDark(lane).id, opts.retryDelaysMs);
 
   const waivers = opts.waive ?? [];
   const isWaived = (table: CountedTable, flavor: string) =>
@@ -684,7 +695,7 @@ export async function arm(
     throw new Error(`partial shadow, refusing to arm: ${detail}`);
   }
   const darkSearch = await searchHealth((sql) =>
-    queryDb(fetchApi, accountId, lane.dark_id, sql, undefined, opts.retryDelaysMs),
+    queryDb(fetchApi, accountId, requireDark(lane).id, sql, undefined, opts.retryDelaysMs),
   );
   const searchProblems = searchHealthProblems(darkSearch);
   if (searchProblems.length) {
@@ -739,7 +750,7 @@ export async function renderConfig(
   const lane = laneOf(settings, pair);
 
   const target = opts.shadow
-    ? pair.find((db) => db.uuid === lane.dark_id)
+    ? pair.find((db) => db.uuid === requireDark(lane).id)
     : pair.find((db) => db.uuid === lane.live_id);
   if (!target) throw new Error("could not resolve the config target database");
 

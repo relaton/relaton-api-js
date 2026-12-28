@@ -117,8 +117,12 @@ describe("pickPair", () => {
     const dbs = [LIVE, { uuid: "x", name: "events-relaton-org" }, SHADOW];
     expect(pickPair(dbs)).toEqual([LIVE, SHADOW]);
   });
-  it("refuses when the shadow is missing", () => {
-    expect(() => pickPair([LIVE])).toThrow(/pair/);
+  it("accepts the single live database once the shadow is retired", () => {
+    const dbs = [LIVE, { uuid: "x", name: "events-relaton-org" }];
+    expect(pickPair(dbs)).toEqual([LIVE]);
+  });
+  it("refuses when no api-relaton-org database exists", () => {
+    expect(() => pickPair([{ uuid: "x", name: "events-relaton-org" }])).toThrow(/api-relaton-org/);
   });
 });
 
@@ -130,6 +134,16 @@ describe("laneOf", () => {
       live_id: LIVE.uuid,
       dark_name: "api-relaton-org-shadow",
       dark_id: SHADOW.uuid,
+      bluegreen: "off",
+    });
+  });
+  it("reports no dark database in single-database mode", () => {
+    const lane = laneOf(settingsWith(LIVE.uuid, "off"), [LIVE]);
+    expect(lane).toEqual({
+      live_name: "api-relaton-org",
+      live_id: LIVE.uuid,
+      dark_name: null,
+      dark_id: null,
       bluegreen: "off",
     });
   });

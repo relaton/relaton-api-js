@@ -195,7 +195,7 @@ async function dumpSqlV2(flavor, values, outDir) {
   const { produceV2Chunks } = await import("../src/ingest/produce.ts");
   const { buildIngestStatements, buildReconcileStatements, bulkTriggerDropStatements } = await import("../src/lib/ingest_sql.ts");
   const { nodeLaneKeys } = await import("../src/pubid/node_lane_keys.ts");
-  const { cloudflareBodySink, R2_BUCKET } = await import("../src/lib/r2_body_sink.ts");
+  const { cloudflareBodySink, workerBodySink, R2_BUCKET } = await import("../src/lib/r2_body_sink.ts");
   const laneKeysFor = nodeLaneKeys();
   const fs = await import("node:fs");
 
@@ -203,20 +203,28 @@ async function dumpSqlV2(flavor, values, outDir) {
   // (relaton-api-js#335): the SQL writes documents_v2.data = '' with the
   // digest set, so an ingest no longer re-inlines the bodies the offload
   // freed. The body is content-addressed exactly as docBodyOf reads it
-  // (lib/doc_bodies) and the PUT uses the same Cloudflare API request as
-  // scripts/backfill_bodies.ts's direct mode - it needs the account and
-  // the token (R2 Storage: Edit).
+  // (lib/doc_bodies). With ADMIN_TOKEN the CLI POSTs each body to the
+  // worker's /admin/doc-bodies route, which stores it through its BUCKET
+  // binding — the Cloudflare REST object API throttles the burst of PUTs a
+  // corpus-sized dump makes (429). Without it the dump falls back to the
+  // REST object API (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN).
+  const adminToken = process.env.ADMIN_TOKEN ?? "";
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID ?? "";
   const token = process.env.CLOUDFLARE_API_TOKEN ?? "";
-  if (!accountId || !token) {
+  const bucketName = process.env.CLOUDFLARE_R2_BUCKET || R2_BUCKET;
+  let bodies;
+  if (adminToken) {
+    const base = values.base || "https://api.relaton.org";
+    bodies = workerBodySink({ base, token: adminToken });
+  } else if (accountId && token) {
+    bodies = cloudflareBodySink({ accountId, token, bucket: bucketName });
+  } else {
     console.error(
-      "ingest --dump-sql writes document bodies to R2 and needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN " +
-        "(optional CLOUDFLARE_R2_BUCKET; default relaton-api-data)",
+      "ingest --dump-sql writes document bodies to R2 and needs ADMIN_TOKEN (worker route) " +
+        "or CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (REST object API; optional CLOUDFLARE_R2_BUCKET)",
     );
     process.exit(1);
   }
-  const bucketName = process.env.CLOUDFLARE_R2_BUCKET || R2_BUCKET;
-  const bodies = cloudflareBodySink({ accountId, token, bucket: bucketName });
   fs.mkdirSync(outDir, { recursive: true });
   const before = new Date().toISOString();
 

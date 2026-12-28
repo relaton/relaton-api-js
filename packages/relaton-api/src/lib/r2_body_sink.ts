@@ -82,3 +82,47 @@ export function cloudflareBodySink(opts: R2BodySinkOptions): IngestBodySink {
     },
   };
 }
+
+export interface WorkerBodySinkOptions {
+  base: string;
+  token: string;
+  fetchImpl?: typeof fetch;
+  /** Retry delays for a 429/5xx, in order; the initial attempt is not counted. */
+  retryDelaysMs?: number[];
+}
+
+/**
+ * An IngestBodySink that POSTs each body to the worker's /admin/doc-bodies
+ * route, where the worker stores it through its BUCKET binding (the same
+ * putDocBody write as the ingest-v2 path). The Cloudflare REST object API
+ * throttles the burst of PUTs a corpus-sized dump makes (429), so the dump
+ * prefers this route when an admin token is configured. A digest without a
+ * content address is skipped, matching cloudflareBodySink.
+ */
+export function workerBodySink(opts: WorkerBodySinkOptions): IngestBodySink {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const url = `${opts.base.replace(/\/+$/, "")}/admin/doc-bodies`;
+  const retryDelaysMs = opts.retryDelaysMs ?? [500, 1000, 2000, 4000, 8000];
+  return {
+    async put(digest: string, data: string): Promise<void> {
+      const hex = digestHex(digest);
+      if (!hex) return;
+      const payload = JSON.stringify({ digest, data });
+      for (let attempt = 0;; attempt++) {
+        const res = await fetchImpl(url, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json" },
+          body: payload,
+        });
+        if (res.ok) return;
+        const detail = (await res.text()).slice(0, 200);
+        const retryable = res.status === 429 || res.status >= 500;
+        if (retryable && attempt < retryDelaysMs.length) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]!));
+          continue;
+        }
+        throw new Error(`worker body put failed (${res.status}): ${detail}`);
+      }
+    },
+  };
+}

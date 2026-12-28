@@ -58,8 +58,10 @@ jobs:
         id: dump
         env:
           # The dump puts each document body in the worker's R2 bucket and
-          # writes data = '' (relaton-api-js#335) - it needs the account and
-          # the token's R2 Storage: Edit permission.
+          # writes data = '' (relaton-api-js#335). It posts the bodies to the
+          # worker's /admin/doc-bodies route (BUCKET binding) when ADMIN_TOKEN
+          # is set; the CLOUDFLARE_* pair is the REST object API fallback.
+          ADMIN_TOKEN: ${{ secrets.CLOUDFLARE_ADMIN_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |

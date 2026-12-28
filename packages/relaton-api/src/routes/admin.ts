@@ -92,6 +92,23 @@ adminRoutes.post("/admin/ingest-v2/:flavor", async (c) => {
   return c.json({ ok: true, rows: chunk.rows.length, blobs: Object.keys(chunk.blobs).length });
 });
 
+// One document body into the content-addressed bucket, for the CLI's
+// --dump-sql path: the Cloudflare REST object API throttles the burst of
+// PUTs a corpus-sized dump makes, so the CLI posts each body here and the
+// worker writes it through its BUCKET binding (the same write putDocBody
+// performs on the ingest-v2 path).
+adminRoutes.post("/admin/doc-bodies", async (c) => {
+  if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
+    return c.text("Forbidden.", 403);
+  }
+  const item = await c.req.json<{ digest?: unknown; data?: unknown }>();
+  if (typeof item?.digest !== "string" || typeof item?.data !== "string") {
+    return c.text("A body needs a digest and data.", 400);
+  }
+  const stored = await putDocBody(c.env.BUCKET, item.digest, item.data);
+  return c.json({ ok: stored, stored: stored ? 1 : 0 });
+});
+
 function parseRecord(json: string): Record<string, unknown> | null {
   try {
     const data: unknown = JSON.parse(json);

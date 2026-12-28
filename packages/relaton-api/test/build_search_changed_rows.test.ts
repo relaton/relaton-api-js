@@ -49,7 +49,6 @@ async function ingest(flavor: string, rows: ReturnType<typeof record>[]) {
 interface BuildSearchPage {
   scanned: number;
   written: number;
-  datesWritten: number;
 }
 
 async function buildSearch(): Promise<BuildSearchPage> {
@@ -65,12 +64,6 @@ CREATE TRIGGER log_search_insert AFTER INSERT ON documents_search BEGIN
 END;
 CREATE TRIGGER log_search_update AFTER UPDATE ON documents_search BEGIN
   INSERT INTO write_log VALUES ('documents_search', 'update', new.key);
-END;
-CREATE TRIGGER log_dates_insert AFTER INSERT ON dates BEGIN
-  INSERT INTO write_log VALUES ('dates', 'insert', new.document);
-END;
-CREATE TRIGGER log_dates_delete AFTER DELETE ON dates BEGIN
-  INSERT INTO write_log VALUES ('dates', 'delete', old.document);
 END;
 `;
 
@@ -93,12 +86,6 @@ async function trigramHits(term: string): Promise<string[]> {
   return (results ?? []).map((r) => r.key);
 }
 
-async function storedDates(key: string): Promise<string[]> {
-  const { results } = await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = ?1 ORDER BY type, on_date")
-    .bind(key).all<{ type: string; on_date: string }>();
-  return (results ?? []).map((d) => `${d.type} ${d.on_date}`);
-}
-
 async function searchProblems(): Promise<string[]> {
   return searchHealthProblems(await searchHealth(async (sql) => {
     const { results } = await env.DB.prepare(sql).all<Record<string, unknown>>();
@@ -107,7 +94,7 @@ async function searchProblems(): Promise<string[]> {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql]) await applySchema(sql);
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql, "DROP TABLE dates;"]) await applySchema(sql);
   await ingest("iso", [
     record("ISO 19115:2003", [{ type: "published", on: "2003-05-01" }]),
     record("ISO 9001:2015", [{ type: "published", on: "2015-09-15" }, { type: "updated", on: "2016-01-01" }]),
@@ -121,10 +108,10 @@ beforeEach(async () => {
 });
 
 describe("POST /admin/build-search writes only the rows that change", { timeout: 60_000 }, () => {
-  it("writes no search row and no date on a second walk over unchanged rows", async () => {
+  it("writes no search row on a second walk over unchanged rows", async () => {
     const page = await buildSearch();
     expect(await writeLog()).toEqual([]);
-    expect(page).toMatchObject({ scanned: 2, written: 0, datesWritten: 0 });
+    expect(page).toMatchObject({ scanned: 2, written: 0 });
     expect(await trigramHits("19115")).toEqual(["ISO 19115:2003"]);
   });
 
@@ -135,34 +122,22 @@ describe("POST /admin/build-search writes only the rows that change", { timeout:
 
     const page = await buildSearch();
     expect(await writeLog()).toEqual([{ target: "documents_search", op: "update", key: "ISO 19115:2003" }]);
-    expect(page).toMatchObject({ written: 1, datesWritten: 0 });
+    expect(page).toMatchObject({ written: 1 });
     expect(await trigramHits("STALE")).toEqual([]);
     expect(await trigramHits("ISO19115:2003")).toEqual(["ISO 19115:2003"]);
   });
 
-  it("rewrites only the dates of a record whose dates changed", async () => {
-    const data = recordData("ISO 9001:2015", [{ type: "published", on: "2015-09-15" }, { type: "updated", on: "2017-02-02" }]);
-    await env.DB.prepare("UPDATE documents_v2 SET data = ?2 WHERE key = ?1").bind("ISO 9001:2015", JSON.stringify(data)).run();
-
-    const page = await buildSearch();
-    expect(page).toMatchObject({ written: 0, datesWritten: 1 });
-    expect((await writeLog()).every((w) => w.target === "dates" && w.key === "ISO 9001:2015")).toBe(true);
-    expect(await storedDates("ISO 9001:2015")).toEqual(["published 2015-09-15", "updated 2017-02-02"]);
-  });
-
-  it("inserts a new row with its dates", async () => {
+  it("inserts a new row", async () => {
     const docid = "ISO 14001:2015";
     await env.DB.prepare("INSERT INTO documents_v2 (key, flavor, file, data, indexed_at) VALUES (?1, 'iso', ?2, ?3, ?4)")
       .bind(docid, "data/iso-14001-2015.yaml", JSON.stringify(recordData(docid, [{ type: "published", on: "2015-09-01" }])),
         "2026-12-18T00:00:00Z").run();
 
     const page = await buildSearch();
-    expect(page).toMatchObject({ scanned: 3, written: 1, datesWritten: 1 });
+    expect(page).toMatchObject({ scanned: 3, written: 1 });
     expect(await writeLog()).toEqual([
       { target: "documents_search", op: "insert", key: docid },
-      { target: "dates", op: "insert", key: docid },
     ]);
-    expect(await storedDates(docid)).toEqual(["published 2015-09-01"]);
     expect(await trigramHits("14001")).toEqual([docid]);
   });
 

@@ -172,20 +172,20 @@ test("the walk logs and totals the rows each page wrote", async () => {
   const respond = (url) => ({
     status: 200,
     body: JSON.stringify(url.searchParams.get("cursor")
-      ? { scanned: 4, nextCursor: null, written: 0, datesWritten: 1 }
-      : { scanned: 300, nextCursor: "ISO 9001", written: 2, datesWritten: 3 }),
+      ? { scanned: 4, nextCursor: null, written: 0 }
+      : { scanned: 300, nextCursor: "ISO 9001", written: 2 }),
   });
   await withStubApi(respond, async (baseUrl) => {
     const { code, output } = await runScript(baseUrl);
     assert.equal(code, 0, output);
-    assert.match(output, /scanned=300 written=2 dates_written=3 total=300/);
-    assert.match(output, /build-search complete: 304 rows, 2 written, 4 dates written/);
+    assert.match(output, /scanned=300 written=2 total=300/);
+    assert.match(output, /build-search complete: 304 rows, 2 written/);
   });
 });
 
 const keyedPage = (lastKey, nextCursor, scanned = 2) => ({
   status: 200,
-  body: JSON.stringify({ scanned, lastKey, nextCursor, written: 0, datesWritten: 0 }),
+  body: JSON.stringify({ scanned, lastKey, nextCursor, written: 0 }),
 });
 
 test("the walk stops after the page that reaches END_KEY", async () => {

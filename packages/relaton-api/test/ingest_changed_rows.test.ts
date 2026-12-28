@@ -10,7 +10,6 @@ import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import {
-  buildDatesStatements,
   buildIngestStatements,
   buildReconcileStatements,
   type IngestChunkLike,
@@ -92,12 +91,6 @@ END;
 CREATE TRIGGER log_search_delete AFTER DELETE ON documents_search BEGIN
   INSERT INTO write_log VALUES ('documents_search', 'delete', old.key);
 END;
-CREATE TRIGGER log_dates_insert AFTER INSERT ON dates BEGIN
-  INSERT INTO write_log VALUES ('dates', 'insert', new.document);
-END;
-CREATE TRIGGER log_dates_delete AFTER DELETE ON dates BEGIN
-  INSERT INTO write_log VALUES ('dates', 'delete', old.document);
-END;
 `;
 
 interface WriteLogRow {
@@ -136,12 +129,6 @@ async function indexRowCounts(): Promise<{ fts: number; trigram: number }> {
   return { fts: row?.fts ?? 0, trigram: row?.trigram ?? 0 };
 }
 
-async function storedDates(key: string): Promise<string[]> {
-  const { results } = await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = ?1 ORDER BY type, on_date")
-    .bind(key).all<{ type: string; on_date: string }>();
-  return (results ?? []).map((d) => `${d.type} ${d.on_date}`);
-}
-
 async function searchProblems(): Promise<string[]> {
   return searchHealthProblems(await searchHealth(async (sql) => {
     const { results } = await env.DB.prepare(sql).all<Record<string, unknown>>();
@@ -150,7 +137,7 @@ async function searchProblems(): Promise<string[]> {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql]) await applySchema(sql);
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql, "DROP TABLE dates;"]) await applySchema(sql);
   await wave("iso", BASE_RECORDS);
   await applySchema(WRITE_LOG_SQL);
 });
@@ -160,11 +147,10 @@ beforeEach(async () => {
 });
 
 describe("a corpus wave with the search triggers on", { timeout: 60_000 }, () => {
-  it("writes no search row and no date when no record changed", async () => {
+  it("writes no search row when no record changed", async () => {
     const countsBefore = await indexRowCounts();
     await wave("iso", BASE_RECORDS);
     expect(await writeLog("documents_search")).toEqual([]);
-    expect(await writeLog("dates")).toEqual([]);
     expect(await indexRowCounts()).toEqual(countsBefore);
     expect(await ftsHits("geographic")).toEqual(["ISO 19115:2003"]);
     expect(await trigramHits("19115")).toEqual(["ISO 19115:2003"]);
@@ -174,7 +160,6 @@ describe("a corpus wave with the search triggers on", { timeout: 60_000 }, () =>
     const records = BASE_RECORDS.map((r) => r.docid === "ISO 9001:2015" ? { ...r, title: "Quality assurance requirements" } : r);
     await wave("iso", records);
     expect(await writeLog("documents_search")).toEqual([{ target: "documents_search", op: "update", key: "ISO 9001:2015" }]);
-    expect(await writeLog("dates")).toEqual([]);
     expect(await ftsHits("management")).toEqual(["ISO 14001:2015"]);
     expect(await ftsHits("assurance")).toEqual(["ISO 9001:2015"]);
     expect(await searchProblems()).toEqual([]);
@@ -191,29 +176,6 @@ describe("a corpus wave with the search triggers on", { timeout: 60_000 }, () =>
     expect(await trigramHits("19115:2003")).toEqual([]);
     expect(await searchProblems()).toEqual([]);
     await wave("iso", BASE_RECORDS);
-  });
-
-  it("rewrites only the changed date of a record", async () => {
-    const records = BASE_RECORDS.map((r) => r.docid === "ISO 9001:2015"
-      ? { ...r, dates: [{ type: "published", on: "2015-09-15" }, { type: "updated", on: "2017-02-02" }] }
-      : r);
-    await wave("iso", records);
-    expect(await writeLog("dates")).toEqual([
-      { target: "dates", op: "delete", key: "ISO 9001:2015" },
-      { target: "dates", op: "insert", key: "ISO 9001:2015" },
-    ]);
-    expect(await storedDates("ISO 9001:2015")).toEqual(["published 2015-09-15", "updated 2017-02-02"]);
-    await wave("iso", BASE_RECORDS);
-    expect(await storedDates("ISO 9001:2015")).toEqual(["published 2015-09-15", "updated 2016-01-01"]);
-  });
-
-  it("removes every date of a record that lost its dates", async () => {
-    const records = BASE_RECORDS.map((r) => r.docid === "ISO 14001:2015" ? { ...r, dates: [] } : r);
-    await wave("iso", records);
-    expect(await storedDates("ISO 14001:2015")).toEqual([]);
-    expect(await storedDates("ISO 19115:2003")).toEqual(["published 2003-05-01"]);
-    await wave("iso", BASE_RECORDS);
-    expect(await storedDates("ISO 14001:2015")).toEqual(["published 2015-09-01"]);
   });
 
   it("keeps the primary row when a secondary realization of the same work arrives", async () => {
@@ -241,19 +203,5 @@ describe("a corpus wave with the search triggers on", { timeout: 60_000 }, () =>
 
   it("keeps the search indexes complete with no repair step", async () => {
     expect(await searchProblems()).toEqual([]);
-  });
-});
-
-describe("buildDatesStatements", { timeout: 60_000 }, () => {
-  it("writes no date for unchanged records", async () => {
-    await runStatements(buildDatesStatements(BASE_RECORDS.map(ingestRow)));
-    expect(await writeLog("dates")).toEqual([]);
-  });
-
-  it("stores each distinct date once", async () => {
-    const doubled = { ...BASE_RECORDS[2]!, dates: [{ type: "published", on: "2015-09-01" }, { type: "published", on: "2015-09-01" }] };
-    await runStatements(buildDatesStatements([ingestRow(doubled)]));
-    expect(await storedDates("ISO 14001:2015")).toEqual(["published 2015-09-01"]);
-    expect(await writeLog("dates")).toEqual([]);
   });
 });

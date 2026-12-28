@@ -54,6 +54,7 @@ beforeAll(async () => {
   await applySchema(dropV1Sql);
   await applySchema(realizationsSql);
   await applySchema(storeProtocolSql);
+  await applySchema("DROP TABLE dates;");
 });
 
 async function postChunk(rows: unknown[], extra: Record<string, unknown> = {}) {
@@ -110,10 +111,6 @@ describe("POST /admin/ingest-v2/:flavor", () => {
       { raw: "10.2600/19115-1", type: "DOI", is_primary: 0 },
       { raw: "ISO 19115-1:2014", type: "ISO", is_primary: 1 },
     ]);
-
-    const dates = await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = ?1")
-      .bind("ISO 19115-1:2014").all();
-    expect(dates.results).toEqual([{ type: "published", on_date: "2014-04-01" }]);
 
     const contributors = await env.DB.prepare("SELECT role, name, org_abbrev FROM contributors WHERE document = ?1")
       .bind("ISO 19115-1:2014").all();
@@ -179,8 +176,6 @@ describe("POST /admin/ingest-v2/:flavor", () => {
       .toEqual([{ text: "Nested title" }]);
     expect((await env.DB.prepare("SELECT raw, type FROM identifiers WHERE document = 'IANA x/y'").all()).results)
       .toEqual([{ raw: "IANA x/y", type: "IANA" }]);
-    expect((await env.DB.prepare("SELECT on_date FROM dates WHERE document = 'IANA x/y'").all()).results)
-      .toEqual([{ on_date: "2024-01-01" }]);
     expect((await env.DB.prepare("SELECT role, name FROM contributors WHERE document = 'IANA x/y'").all()).results)
       .toEqual([{ role: "publisher", name: "IANA" }]);
     expect((await env.DB.prepare("SELECT type, target FROM relations WHERE document = 'IANA x/y'").all()).results)
@@ -219,10 +214,6 @@ describe("POST /admin/ingest-v2/:flavor", () => {
       .bind("IANA channel-binding-types").all();
     expect(ids.results).toEqual([{ raw: "IANA channel-binding-types", type: "IANA", is_primary: 1 }]);
 
-    const dates = await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = ?1")
-      .bind("IANA channel-binding-types").all();
-    expect(dates.results).toEqual([{ type: "updated", on_date: "2022-07-28" }]);
-
     const contributors = await env.DB.prepare("SELECT role, name, org_abbrev FROM contributors WHERE document = ?1")
       .bind("IANA channel-binding-types").all();
     expect(contributors.results).toEqual([
@@ -239,8 +230,6 @@ describe("POST /admin/ingest-v2/:flavor", () => {
     }]);
     expect(res.status).toBe(200);
 
-    expect((await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = 'ISO 9001:2015'").all()).results)
-      .toEqual([{ type: "published", on_date: "2015-09-22" }]);
     expect(await env.DB.prepare("SELECT year FROM documents_search WHERE key = 'ISO 9001:2015'").first("year"))
       .toBe(2015);
   });
@@ -295,25 +284,14 @@ describe("searchDocumentPages", () => {
 });
 
 describe("POST /admin/build-search", () => {
-  it("repairs the year and the dates projection from the stored JSON", async () => {
+  it("repairs the year from the stored JSON", async () => {
     await env.DB.prepare("UPDATE documents_search SET year = NULL WHERE key = 'ISO 9001:2015'").run();
-    await env.DB.prepare("DELETE FROM dates WHERE document = 'ISO 9001:2015'").run();
 
     const res = await SELF.fetch("http://localhost/admin/build-search?limit=500", auth({ method: "POST" }));
     expect(res.status).toBe(200);
 
     expect(await env.DB.prepare("SELECT year FROM documents_search WHERE key = 'ISO 9001:2015'").first("year"))
       .toBe(2015);
-    expect((await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = 'ISO 9001:2015'").all()).results)
-      .toEqual([{ type: "published", on_date: "2015-09-22" }]);
-  });
-
-  it("does not duplicate dates rows on a second run", async () => {
-    const res = await SELF.fetch("http://localhost/admin/build-search?limit=500", auth({ method: "POST" }));
-    expect(res.status).toBe(200);
-
-    expect((await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = 'ISO 9001:2015'").all()).results)
-      .toEqual([{ type: "published", on_date: "2015-09-22" }]);
   });
 
   it("keeps the projections of a row whose stored JSON does not parse", async () => {
@@ -324,7 +302,5 @@ describe("POST /admin/build-search", () => {
 
     expect(await env.DB.prepare("SELECT year FROM documents_search WHERE key = 'ISO 9001:2015'").first("year"))
       .toBe(2015);
-    expect((await env.DB.prepare("SELECT type, on_date FROM dates WHERE document = 'ISO 9001:2015'").all()).results)
-      .toEqual([{ type: "published", on_date: "2015-09-22" }]);
   });
 });

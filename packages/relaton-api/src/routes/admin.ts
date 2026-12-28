@@ -1,11 +1,9 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../env";
-import { buildDatesStatements, buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, losingRealizationStatements, type SqlStatement } from "../lib/ingest_sql";
+import { buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, losingRealizationStatements, type SqlStatement } from "../lib/ingest_sql";
 import {
-  isDatesChanged,
   isSearchRowChanged,
   STORED_SEARCH_SELECT,
-  storedDatesSignatures,
   storedSearchRowOf,
   UPDATED_SEARCH_COLUMNS,
 } from "../lib/build_search_changes";
@@ -19,7 +17,6 @@ import { WARM_MAX_IDENTIFIERS, remoteCacheStatus, warmRemoteEntries } from "../r
 import {
   projectClassifications,
   projectContributors,
-  projectDates,
   projectIdentifiers,
   projectRelations,
   projectTitles,
@@ -125,17 +122,10 @@ interface BuildSearchSource {
   data: string;
 }
 
-interface BuildSearchRecord {
-  key: string;
-  flavor: string;
-  file: string;
-  data: Record<string, unknown>;
-}
-
-function parsedRecords<T extends BuildSearchSource>(scanned: T[]): (T & { record: BuildSearchRecord })[] {
+function parsedRecords<T extends BuildSearchSource>(scanned: T[]): (T & { record: Record<string, unknown> })[] {
   return scanned.flatMap((r) => {
     const data = parseRecord(r.data);
-    return data ? [{ ...r, record: { key: r.key, flavor: r.flavor, file: r.file, data } }] : [];
+    return data ? [{ ...r, record: data }] : [];
   });
 }
 
@@ -145,7 +135,7 @@ function pageOf(scanned: BuildSearchSource[], cursor: string, limit: number) {
 }
 
 // Query-projection backfill (migration 0009): walks documents_v2 in key
-// order and rebuilds documents_search and dates rows from the stored JSON — the
+// order and rebuilds documents_search rows from the stored JSON — the
 // same derivation the ingest uses, so existing production data needs no
 // re-crawl. Paged: pass ?cursor= (last key) to continue.
 adminRoutes.post("/admin/build-search", async (c) => {
@@ -175,7 +165,7 @@ adminRoutes.post("/admin/build-search", async (c) => {
     const scanned = await hydrate(results ?? []);
     const tally = emptyTally();
     for (const r of parsedRecords(scanned)) {
-      const row = await searchRowOf(r.key, r.flavor, r.file, r.record.data, laneKeysFor);
+      const row = await searchRowOf(r.key, r.flavor, r.file, r.record, laneKeysFor);
       const stored = r.stored_key === null ? null : { norm: r.norm, undated_norm: r.undated_norm, allparts_norm: r.allparts_norm };
       tallyRow(tally, r.key, r.flavor, stored,
         { dated: row.norm, undated: row.undated_norm, all_parts: row.allparts_norm });
@@ -190,11 +180,6 @@ adminRoutes.post("/admin/build-search", async (c) => {
   ).bind(cursor, limit).all<BuildSearchSource & Record<string, unknown> & { digest?: string | null }>();
 
   const scanned = await hydrate(results ?? []);
-  const { lastKey } = pageOf(scanned, cursor, limit);
-  const { results: storedDates } = await c.env.DB.prepare(
-    `SELECT document, type, on_date FROM dates WHERE document > ?1 AND document <= ?2`,
-  ).bind(cursor, lastKey).all<{ document: string; type: string | null; on_date: string | null }>();
-  const datesByDocument = storedDatesSignatures(storedDates ?? []);
 
   const BIND_CAP = 90;
   const columns: readonly string[] = SEARCH_ROW_COLUMNS;
@@ -206,11 +191,9 @@ adminRoutes.post("/admin/build-search", async (c) => {
   ].join(", ");
   const stmts: D1PreparedStatement[] = [];
   const tuples: (string | number | null)[][] = [];
-  const datedRecords: BuildSearchRecord[] = [];
   for (const r of parsedRecords(scanned)) {
-    const row = await searchRowOf(r.key, r.flavor, r.file, r.record.data, laneKeysFor);
+    const row = await searchRowOf(r.key, r.flavor, r.file, r.record, laneKeysFor);
     if (isSearchRowChanged(storedSearchRowOf(r), row)) tuples.push(searchRowValues(row));
-    if (isDatesChanged(datesByDocument.get(r.key), r.record.data)) datedRecords.push(r.record);
   }
   for (let i = 0; i < tuples.length; i += perStmt) {
     stmts.push(
@@ -220,18 +203,16 @@ adminRoutes.post("/admin/build-search", async (c) => {
       ).bind(...tuples.slice(i, i + perStmt).flat()),
     );
   }
-  const datesStmts = buildDatesStatements(datedRecords).map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));
   try {
     for (let i = 0; i < stmts.length; i += 90) {
       await c.env.DB.batch(stmts.slice(i, i + 90));
     }
-    if (datesStmts.length) await c.env.DB.batch(datesStmts);
   } catch (e) {
     console.error(`build-search batch failed at cursor ${cursor}: ${String(e)}`);
     return c.text(`build-search failed: ${String(e)}`, 500);
   }
 
-  return c.json({ ...pageOf(scanned, cursor, limit), written: tuples.length, datesWritten: datedRecords.length });
+  return c.json({ ...pageOf(scanned, cursor, limit), written: tuples.length });
 });
 
 // Embedding coverage (issue #179): how much of the census the semantic

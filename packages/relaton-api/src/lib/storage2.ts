@@ -182,12 +182,18 @@ export async function docOf(bucket: R2Bucket | undefined, row: DocRow | null | u
 
 const DOC_COLUMNS = "key, flavor, file, data, digest, indexed_at";
 
-export async function getDocument(db: D1Database, key: string, bucket: R2Bucket): Promise<StorageV2Doc | null> {
-  const row = await db
+export async function getDocument(
+  db: D1Database,
+  key: string,
+  bucket: R2Bucket,
+  timings?: PhaseTimings,
+): Promise<StorageV2Doc | null> {
+  const stored = await db
     .prepare(`SELECT ${DOC_COLUMNS} FROM documents_v2 WHERE key = ?1`)
     .bind(key)
-    .first<DocRow>();
-  return docOf(bucket, row);
+    .all<DocRow>();
+  timings?.d1(stored);
+  return docOf(bucket, stored.results?.[0]);
 }
 
 export async function getDocumentByLookupKey(db: D1Database, key: string, bucket: R2Bucket): Promise<StorageV2Doc | null> {
@@ -244,9 +250,10 @@ export async function resolveDocumentByKey(
   norm: string,
   slugRender: string | null,
   bucket: R2Bucket,
+  timings?: PhaseTimings,
 ): Promise<StorageV2Doc | null> {
   // Fast PK lookup first (95%+ hit rate on canonical keys).
-  const direct = await getDocument(db, keyText, bucket);
+  const direct = await getDocument(db, keyText, bucket, timings);
   if (direct) return direct;
 
   // On miss, run all fallback lookups in a single D1 batch instead of 4-8
@@ -305,6 +312,7 @@ export async function resolveDocumentByKey(
   }
 
   const results = await db.batch<DocRow>(stmts);
+  timings?.d1(results);
   for (const res of results) {
     const doc = await docOf(bucket, res.results?.[0]);
     if (doc) return doc;

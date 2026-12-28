@@ -51,7 +51,7 @@ jobs:
                       quantileWeighted(0.95, double2, _sample_interval) AS p95,
                       SUM(_sample_interval) AS requests
                FROM relaton_api_requests
-               WHERE index1 IN ('/v3/documents', '/v3/resolve', '/v3/search')
+               WHERE index1 IN ('/v3/documents', '/v3/documents/:key/timeline', '/v3/resolve', '/v3/search')
                  AND double1 = 200
                  AND timestamp > NOW() - INTERVAL '${HOURS}' HOUR
                GROUP BY route
@@ -83,7 +83,7 @@ jobs:
             exit 0
           fi
           body=$(printf '%s\n\n%s\n\n%s\n' \
-            "The p95 latency of the 200 answers over the last ${HOURS} h is over budget on at least one route (target: < 200 ms on search and resolve, #175)." \
+            "The p95 latency of the 200 answers over the last ${HOURS} h is over budget on at least one route (target: < 200 ms on search, resolve and the timeline, #175)." \
             "$(cat table.md)" \
             "Run: $RUN_URL - maintained by the latency-budget workflow. It closes itself when every route is within budget.")
           if [ -n "$existing" ]; then

@@ -27,7 +27,7 @@ import {
   isExportFormat,
   renderExport,
 } from "../lib/export_formats";
-import { timingsFor } from "../lib/timing";
+import { timingsFor, type PhaseTimings } from "../lib/timing";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { diffRecords, previousEdition, relationBetween, type DiffSide } from "../lib/edition_diff";
 import { renderAtomFeed } from "../lib/atom";
@@ -1204,18 +1204,22 @@ function lookupForms(reference: string): string[] {
   return [...new Set([norm, norm.replace(/-/g, "")])].filter((form) => form.length > 0);
 }
 
-async function resolveByLookupKeys(db: D1Database, references: string[]): Promise<Map<string, GraphNode>> {
+async function resolveByLookupKeys(
+  db: D1Database,
+  references: string[],
+  timings?: PhaseTimings,
+): Promise<Map<string, GraphNode>> {
   const out = new Map<string, GraphNode>();
   const forms = [...new Set(references.flatMap(lookupForms))];
   if (!forms.length) return out;
   const byLookup = new Map<string, GraphNode>();
-  for (let i = 0; i < forms.length; i += LOOKUP_BIND_CHUNK) {
-    const chunk = forms.slice(i, i + LOOKUP_BIND_CHUNK);
+  for (const chunk of bindChunks(forms)) {
     const res = await db.prepare(
       `SELECT k.key AS lookup, s.key, s.flavor, s.docid, s.title, s.year
        FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
-       WHERE k.key IN (${chunk.map(() => "?").join(",")}) ORDER BY s.key`,
+       WHERE k.key IN (${placeholders(chunk)}) ORDER BY s.key`,
     ).bind(...chunk).all<SearchRow & { lookup: string }>();
+    timings?.d1(res);
     for (const row of res.results ?? []) {
       if (!byLookup.has(row.lookup)) byLookup.set(row.lookup, graphNode(row));
     }
@@ -1227,28 +1231,52 @@ async function resolveByLookupKeys(db: D1Database, references: string[]): Promis
   return out;
 }
 
-async function resolveDocids(db: D1Database, keys: string[], docids: string[]): Promise<Map<string, GraphNode>> {
+function bindChunks(values: string[]): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < values.length; i += LOOKUP_BIND_CHUNK) chunks.push(values.slice(i, i + LOOKUP_BIND_CHUNK));
+  return chunks;
+}
+
+function placeholders(values: string[]): string {
+  return values.map(() => "?").join(",");
+}
+
+function recordsByKey(db: D1Database, keys: string[]): D1PreparedStatement {
+  return db.prepare(
+    `SELECT key, flavor, docid, title, year FROM documents_search WHERE key IN (${placeholders(keys)}) ORDER BY key`,
+  ).bind(...keys);
+}
+
+function recordsByPrimaryDocid(db: D1Database, docids: string[]): D1PreparedStatement {
+  return db.prepare(
+    `SELECT s.key, s.flavor, s.docid, s.title, s.year
+     FROM identifiers AS i JOIN documents_search AS s ON s.key = i.document
+     WHERE i.raw IN (${placeholders(docids)}) AND s.docid = i.raw ORDER BY s.key`,
+  ).bind(...docids);
+}
+
+async function resolveDocids(
+  db: D1Database,
+  keys: string[],
+  docids: string[],
+  timings?: PhaseTimings,
+): Promise<Map<string, GraphNode>> {
   const out = new Map<string, GraphNode>();
   const keyList = [...new Set(keys.filter((k) => k.length > 0))];
   const docidList = [...new Set(docids.filter((d) => d.length > 0))];
   if (!keyList.length && !docidList.length) return out;
-  const conditions = [
-    ...keyList.map((key) => ({ clause: "key = ?", bind: key })),
-    ...docidList.map((docid) => ({ clause: "docid = ?", bind: docid })),
-  ];
-  for (let i = 0; i < conditions.length; i += LOOKUP_BIND_CHUNK) {
-    const chunk = conditions.slice(i, i + LOOKUP_BIND_CHUNK);
-    const res = await db.prepare(
-      `SELECT key, flavor, docid, title, year FROM documents_search WHERE ${chunk.map((c) => c.clause).join(" OR ")}`,
-    ).bind(...chunk.map((c) => c.bind)).all<SearchRow>();
-    for (const row of res.results ?? []) {
-      const node = graphNode(row);
-      out.set(row.key, node);
-      if (row.docid) out.set(row.docid, node);
-    }
+  const matches = await db.batch<SearchRow>([
+    ...bindChunks(keyList).map((chunk) => recordsByKey(db, chunk)),
+    ...bindChunks(docidList).map((chunk) => recordsByPrimaryDocid(db, chunk)),
+  ]);
+  timings?.d1(matches);
+  const nodes = matches.flatMap((match) => match.results ?? []).map(graphNode);
+  for (const node of nodes) out.set(node.key, node);
+  for (const node of nodes) {
+    if (node.docid && !out.has(node.docid)) out.set(node.docid, node);
   }
   const unresolved = [...new Set([...keyList, ...docidList])].filter((reference) => !out.has(reference));
-  for (const [reference, node] of await resolveByLookupKeys(db, unresolved)) out.set(reference, node);
+  for (const [reference, node] of await resolveByLookupKeys(db, unresolved, timings)) out.set(reference, node);
   return out;
 }
 
@@ -1515,26 +1543,42 @@ const timelineRoute = createRoute({
 v3Routes.openapi(timelineRoute, async (c) => {
   const { key } = c.req.valid("param");
   const keyText = decodeURIComponent(key);
-  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null, c.env.BUCKET);
+  const edge = (caches as unknown as { default: Cache }).default;
+  const cacheKey = edgeCacheKey(c.req.url);
+  try {
+    const hit = await edge.match(cacheKey);
+    if (hit) {
+      const served = new Response(hit.body, hit);
+      served.headers.set("X-Relaton-Cache", "hit");
+      served.headers.set("Server-Timing", EDGE_HIT_TIMING);
+      return served;
+    }
+  } catch { /* cache unavailable in this runtime — answer from D1 */ }
+
+  const timings = timingsFor(c.req.raw);
+  const doc = await timings.measure("document", () =>
+    resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null, c.env.BUCKET, timings));
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
-  const row = await c.env.DB.prepare(
-    "SELECT docid, year, title FROM documents_search WHERE key = ?",
-  ).bind(doc.key).first<{ docid: string; year: number | null; title: string | null }>();
-  const docid = row?.docid ?? "";
-
-  const [out, inc] = await c.env.DB.batch([
-    c.env.DB.prepare("SELECT type, target FROM relations WHERE document = ?").bind(doc.key),
-    incomingRelations(c.env.DB, doc.key, docid),
-  ]);
+  const { row, docid, out, inc } = await timings.measure("relations", async () => {
+    const root = await c.env.DB.prepare(
+      "SELECT docid, year, title FROM documents_search WHERE key = ?",
+    ).bind(doc.key).all<{ docid: string | null; year: number | null; title: string | null }>();
+    timings.d1(root);
+    const rootRow = root.results?.[0];
+    const rootDocid = rootRow?.docid ?? "";
+    const edges = await c.env.DB.batch([
+      c.env.DB.prepare("SELECT type, target FROM relations WHERE document = ?").bind(doc.key),
+      incomingRelations(c.env.DB, doc.key, rootDocid),
+    ]);
+    timings.d1(edges);
+    return { row: rootRow, docid: rootDocid, out: edges[0], inc: edges[1] };
+  });
   const outRel = (out?.results ?? []) as { type: string; target: string }[];
   const incRel = (inc?.results ?? []) as { document: string; type: string }[];
 
-  const nodes = await resolveDocids(
-    c.env.DB,
-    [...outRel.map((r) => r.target), ...incRel.map((r) => r.document)],
-    [...outRel.map((r) => r.target), ...incRel.map((r) => r.document)],
-  );
+  const references = [...outRel.map((r) => r.target), ...incRel.map((r) => r.document)];
+  const nodes = await timings.measure("nodes", () => resolveDocids(c.env.DB, references, references, timings));
   const rootNode: TimelineNode = {
     key: doc.key,
     docid,
@@ -1542,7 +1586,15 @@ v3Routes.openapi(timelineRoute, async (c) => {
     title: row?.title ?? null,
   };
   const events = buildTimeline(rootNode, outRel, incRel, nodes);
-  return c.json({ root: { key: doc.key }, count: events.length, events });
+  const res = c.json({ root: { key: doc.key }, count: events.length, events }, 200, {
+    "Cache-Control": LIST_CACHE,
+    "X-Relaton-Cache": "miss",
+    "Server-Timing": timings.serverTiming(),
+  });
+  try {
+    c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
+  } catch { /* no execution context — skip caching */ }
+  return res;
 });
 
 // --- edition diff (#318) ----------------------------------------------------

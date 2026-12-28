@@ -274,6 +274,11 @@ jobs:
           LIMIT: ${{ inputs.limit }}
           FROM_CHUNK: ${{ inputs.v2_from_chunk }}
           FTS_BYPASS: ${{ inputs.fts_bypass }}
+          # The dump puts each document body in the worker's R2 bucket and
+          # writes data = '' (relaton-api-js#335) - it needs the account and
+          # the token's R2 Storage: Edit permission.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           echo "before=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           args=""
@@ -584,6 +589,11 @@ jobs:
         id: dump
         env:
           FLAVOR: ${{ github.event.client_payload.flavor }}
+          # The dump puts each document body in the worker's R2 bucket and
+          # writes data = '' (relaton-api-js#335) - it needs the account and
+          # the token's R2 Storage: Edit permission.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           echo "before=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           node packages/relaton-api/bin/relaton-api.mjs ingest "$FLAVOR" \

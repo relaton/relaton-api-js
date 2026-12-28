@@ -294,6 +294,29 @@ export interface IngestBodySink {
   put(digest: string, data: string): void | Promise<void>;
 }
 
+// The sink is a network call on the CLI path (relaton-api-js#335: the
+// --dump-sql writer PUTs each body to R2 over the Cloudflare API), so the
+// puts run like the dataset fetch — a bounded pool, not one await per row.
+const BODY_SINK_CONCURRENCY = 32;
+
+async function eachLimited<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failed = false;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (!failed) {
+      const i = next++;
+      if (i >= items.length) return;
+      try {
+        await fn(items[i]!);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  });
+  await Promise.all(workers);
+}
+
 /**
  * Realization rows of another flavor whose documents_v2 row this ingest's
  * primary rows take over. restoreLosingRealizationData copies d.data into
@@ -360,15 +383,16 @@ export async function buildIngestStatements(
   }));
 
   // Offloaded rows: the body goes to the sink under its digest, the
-  // documents_v2 row keeps the digest and the empty data marker.
+  // documents_v2 row keeps the digest and the empty data marker. A row
+  // without a content-addressable digest keeps its inline body.
   const offloaded = new Set<string>();
   if (bodies) {
-    for (const r of chunk.rows) {
+    await eachLimited(chunk.rows, BODY_SINK_CONCURRENCY, async (r) => {
       const digest = digests.get(r.key)!;
-      if (!digestHex(digest)) continue;
+      if (!digestHex(digest)) return;
       await bodies.put(digest, JSON.stringify(r.data));
       offloaded.add(r.key);
-    }
+    });
   }
   const bodyText = (r: IngestRow): string => (offloaded.has(r.key) ? "" : JSON.stringify(r.data));
 

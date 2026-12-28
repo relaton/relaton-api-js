@@ -56,6 +56,12 @@ jobs:
         run: git clone --depth 1 --single-branch "https://github.com/relaton/relaton-data-${{ inputs.flavor }}" data-clone
       - name: Dump the flavor's machine index to SQL
         id: dump
+        env:
+          # The dump puts each document body in the worker's R2 bucket and
+          # writes data = '' (relaton-api-js#335) - it needs the account and
+          # the token's R2 Storage: Edit permission.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           echo "before=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           node packages/relaton-api/bin/relaton-api.mjs ingest "${{ inputs.flavor }}" \

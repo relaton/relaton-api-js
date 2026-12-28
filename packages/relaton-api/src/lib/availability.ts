@@ -44,7 +44,9 @@ export type Availability = "open" | "preview" | "commercial" | "unknown";
 export const AVAILABILITY_VALUES = ["open", "preview", "commercial", "unknown"] as const;
 
 // The flavours whose own recorded source link evidences the level.
-const OPEN_FLAVORS = ["ietf", "rfcs", "rfcsubseries", "ids"] as const;
+// `open`: the IETF family (RFC Editor/Datatracker) plus the free public
+// publishers the owner confirmed on 2026-12-28: ETSI, 3GPP, W3C, EU, IANA.
+const OPEN_FLAVORS = ["ietf", "rfcs", "rfcsubseries", "ids", "etsi", "3gpp", "w3c", "eu", "iana"] as const;
 const PREVIEW_FLAVORS = ["iso"] as const;
 const COMMERCIAL_FLAVORS = [
   "aami", "asme", "astm", "bsi", "cen", "cie", "evs", "iec", "ieee", "jis", "nema", "sae",

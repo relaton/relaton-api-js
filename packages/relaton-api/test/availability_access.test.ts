@@ -162,6 +162,9 @@ async function document(key: string): Promise<DocBody> {
 describe("availability classification (#322)", () => {
   it("classifies the sets the records evidence, and leaves the rest unknown", () => {
     expect(availabilityOf("ietf")).toBe("open");
+    for (const free of ["etsi", "3gpp", "w3c", "eu", "iana"]) {
+      expect(availabilityOf(free), free).toBe("open");
+    }
     expect(availabilityOf("iso")).toBe("preview");
     expect(availabilityOf("astm")).toBe("commercial");
     expect(availabilityOf("gost")).toBe("unknown");

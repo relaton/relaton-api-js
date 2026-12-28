@@ -372,8 +372,8 @@ WHERE timestamp > NOW() - INTERVAL '1' DAY AND index1 != 'grammar_miss'
 GROUP BY route ORDER BY requests DESC;
 ```
 
-Latency budget: search (`/v3/documents`, `/v3/search`) and `/v3/resolve`
-must answer within 200 ms at p95 (#175). The daily
+Latency budget: search (`/v3/documents`, `/v3/search`), `/v3/resolve` and
+`/v3/documents/{key}/timeline` must answer within 200 ms at p95 (#175). The daily
 `.github/workflows/latency-budget.yml` reads the p95 of the 200 answers of
 the last 24 hours per budgeted route. `tools/latency_budget.mjs` holds the
 budgets and judges the result. An over-budget route opens or updates the
@@ -395,7 +395,7 @@ budgeted GET routes run reports its totals, including the `/v3/documents`
 listing without `q` and the `/v3/search` lanes. The
 `trigram` phase of `/v3/documents?q=` is present only when the text search
 does not fill the page: a full page has no `fuzzy_hits`. The answers of
-`/v3/resolve`, `/v3/documents` and `/v3/search` from D1 also have a
+`/v3/resolve`, `/v3/documents`, `/v3/search` and the timeline from D1 also have a
 `Server-Timing` header with the wall time of each phase, the D1 totals, and
 the counters. An edge cache hit has `Server-Timing: edge;desc="hit"`. The
 Workers clock moves only on I/O, so a phase of CPU work only (the parse)

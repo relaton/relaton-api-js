@@ -89,6 +89,7 @@ export function createApp(configInput: unknown = {}) {
     origin: "*",
     allowMethods: ["GET", "POST", "OPTIONS"],
     allowHeaders: ["Content-Type"],
+    exposeHeaders: ["Retry-After"],
   }));
 
   // D1 read replication is enabled on both databases
@@ -230,9 +231,12 @@ export function createApp(configInput: unknown = {}) {
   return app;
 }
 
+const TIMELINE_PATH = /^\/v3\/documents\/.+\/timeline$/;
+
 // Collapse key-shaped segments so the analytics index stays
 // low-cardinality.
 function routeLabel(path: string): string {
+  if (TIMELINE_PATH.test(path)) return "/v3/documents/:key/timeline";
   return path
     .replace(/\/v3\/documents\/.+/, "/v3/documents/:key")
     .replace(/\/v3\/store\/objects\/.+/, "/v3/store/objects/:key")

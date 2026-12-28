@@ -2,7 +2,9 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-export const LATENCY_BUDGETS_MS = { "/v3/documents": 200, "/v3/resolve": 200, "/v3/search": 200 };
+export const LATENCY_BUDGETS_MS = {
+  "/v3/documents": 200, "/v3/documents/:key/timeline": 200, "/v3/resolve": 200, "/v3/search": 200,
+};
 export const MIN_REQUESTS = 50;
 
 export function rowsOf(answer) {

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { LATENCY_BUDGETS_MS, budgetOutcome, latencyVerdicts, overBudgetRoutes, rowsOf, verdictTable } from "./latency_budget.mjs";
 
 const budgets = { "/v3/documents": 200, "/v3/resolve": 200 };
@@ -34,8 +35,15 @@ test("routes without a budget are ignored", () => {
   assert.deepEqual(verdicts.map((verdict) => verdict.route), ["/v3/documents", "/v3/resolve"]);
 });
 
-test("the default budgets hold search and resolve to 200 ms", () => {
-  assert.deepEqual(LATENCY_BUDGETS_MS, { "/v3/documents": 200, "/v3/resolve": 200, "/v3/search": 200 });
+test("the default budgets hold search, resolve and the timeline to 200 ms", () => {
+  assert.deepEqual(LATENCY_BUDGETS_MS, {
+    "/v3/documents": 200, "/v3/documents/:key/timeline": 200, "/v3/resolve": 200, "/v3/search": 200,
+  });
+});
+
+test("the workflow reads every budgeted route", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/latency-budget.yml", import.meta.url), "utf8");
+  for (const route of Object.keys(LATENCY_BUDGETS_MS)) assert.ok(workflow.includes(`'${route}'`), route);
 });
 
 test("an unreadable p95 is an error, not a pass", () => {

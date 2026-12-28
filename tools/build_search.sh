@@ -55,7 +55,7 @@ page_field() {
   python3 -c "
 import json, sys
 page = json.loads(sys.argv[1])
-if sys.argv[2] in ('scanned', 'written', 'datesWritten'):
+if sys.argv[2] in ('scanned', 'written'):
     print(int(page.get(sys.argv[2]) or 0))
 else:
     print(page.get(sys.argv[2]) or '', end='')
@@ -85,7 +85,6 @@ with open(tally_path, 'w') as f:
 cursor="${START_CURSOR:-}"
 total=0
 total_written=0
-total_dates_written=0
 while :; do
   url="$BASE_URL/admin/build-search?limit=$LIMIT"
   if [ "$DRY_RUN" = "1" ]; then url="$url&dry_run=1"; fi
@@ -101,10 +100,8 @@ while :; do
     echo "cursor=${cursor:0:30} scanned=$scanned total=$total"
   else
     written=$(page_field written)
-    dates_written=$(page_field datesWritten)
     total_written=$((total_written + written))
-    total_dates_written=$((total_dates_written + dates_written))
-    echo "cursor=${cursor:0:30} scanned=$scanned written=$written dates_written=$dates_written total=$total"
+    echo "cursor=${cursor:0:30} scanned=$scanned written=$written total=$total"
   fi
   [ -n "$next" ] || break
   if [ -n "$END_KEY" ] && python3 -c "import sys; sys.exit(0 if sys.argv[1] >= sys.argv[2] else 1)" "$last_key" "$END_KEY"; then
@@ -119,5 +116,5 @@ if [ "$DRY_RUN" = "1" ]; then
   if [ -n "${DRY_RUN_REPORT:-}" ]; then cp "$tally_file" "$DRY_RUN_REPORT"; fi
   echo "build-search dry run complete: $total rows"
 else
-  echo "build-search complete: $total rows, $total_written written, $total_dates_written dates written"
+  echo "build-search complete: $total rows, $total_written written"
 fi

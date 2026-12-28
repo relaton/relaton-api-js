@@ -86,7 +86,7 @@ describe("measureDatabase", { timeout: 60_000 }, () => {
     expect(report.source).toBe("dbstat");
     expect(report.errors).toEqual([]);
     expect(report.objects[0]).toMatchObject({ name: "documents_v2", bytes: 8192 });
-    expect(report.objects.find((o) => o.name === "idx_ds_norm")).toMatchObject({ kind: "index", bytes: 4096 });
+    expect(report.objects.find((o) => o.name === "idx_ds_norm_order")).toMatchObject({ kind: "index", bytes: 4096 });
   });
 
   it("counts UTF-8 bytes, not characters, of non-ASCII text", async () => {
@@ -107,7 +107,7 @@ describe("measureDatabase", { timeout: 60_000 }, () => {
     expect(report.source).toBe("mixed");
     expect(report.errors.map((e) => e.name)).toEqual(["dbstat documents_v2"]);
     expect(report.objects.find((o) => o.name === "documents_v2")).toMatchObject({ source: "estimate", rows: 30 });
-    expect(report.objects.find((o) => o.name === "idx_ds_norm")).toMatchObject({ source: "dbstat", bytes: 4096 });
+    expect(report.objects.find((o) => o.name === "idx_ds_norm_order")).toMatchObject({ source: "dbstat", bytes: 4096 });
   });
 
   it("walks a table in rowid chunks so that no single query reads the whole table", async () => {
@@ -128,14 +128,13 @@ describe("measureDatabase", { timeout: 60_000 }, () => {
 });
 
 describe("backfillHeadroom", () => {
-  it("adds the four lane-key indexes and the trigram FTS that the #188 rewrite changes", () => {
+  it("adds the three lane-key indexes and the trigram FTS that the #188 rewrite changes", () => {
     const report = sizeReport({
       source: "dbstat",
       page_size: 4096,
       page_count: 1000,
       freelist_count: 0,
       objects: [
-        { name: "idx_ds_norm", kind: "index", table: "documents_search", bytes: 100 },
         { name: "idx_ds_norm_order", kind: "index", table: "documents_search", bytes: 200 },
         { name: "idx_ds_undated", kind: "index", table: "documents_search", bytes: 300 },
         { name: "idx_ds_allparts", kind: "index", table: "documents_search", bytes: 400 },
@@ -145,11 +144,11 @@ describe("backfillHeadroom", () => {
       ],
     });
     const headroom = backfillHeadroom(report);
-    expect(headroom.indexes_bytes).toBe(1000);
+    expect(headroom.indexes_bytes).toBe(900);
     expect(headroom.trigram_bytes).toBe(1050);
-    expect(headroom.worst_case_bytes).toBe(2050);
+    expect(headroom.worst_case_bytes).toBe(1950);
     expect(headroom.limit_bytes).toBe(10_000_000_000);
-    expect(headroom.free_after_bytes).toBe(10_000_000_000 - 4096 * 1000 - 2050);
+    expect(headroom.free_after_bytes).toBe(10_000_000_000 - 4096 * 1000 - 1950);
     expect(headroom.unmeasured).toEqual([]);
   });
 
@@ -157,7 +156,7 @@ describe("backfillHeadroom", () => {
     const report = sizeReport({ source: "estimate", page_size: null, page_count: null, freelist_count: null, objects: [] });
     const headroom = backfillHeadroom(report);
     expect(headroom.free_after_bytes).toBeNull();
-    expect(headroom.unmeasured).toContain("idx_ds_norm");
+    expect(headroom.unmeasured).toContain("idx_ds_norm_order");
     expect(headroom.unmeasured).toContain("documents_search_trigram_data");
   });
 });

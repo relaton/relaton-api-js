@@ -44,7 +44,7 @@ export interface BackfillHeadroom {
 
 export const D1_MAX_DATABASE_BYTES = 10_000_000_000;
 
-const LANE_KEY_INDEXES = ["idx_ds_norm", "idx_ds_norm_order", "idx_ds_undated", "idx_ds_allparts"];
+const LANE_KEY_INDEXES = ["idx_ds_norm_order", "idx_ds_undated", "idx_ds_allparts"];
 const TRIGRAM_TABLE = "documents_search_trigram";
 const FTS_SHADOW_SUFFIX = /^(.+)_(data|idx|docsize|config|content)$/;
 const ROW_OVERHEAD_BYTES = 8;

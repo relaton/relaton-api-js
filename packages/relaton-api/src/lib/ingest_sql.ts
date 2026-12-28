@@ -14,7 +14,6 @@ import {
   primaryDocidOf,
   projectClassifications,
   projectContributors,
-  projectDates,
   projectIdentifiers,
   projectRelations,
   projectTitles,
@@ -138,7 +137,6 @@ function deleteByDocuments(table: string, keys: string[]): SqlStatement[] {
   return out;
 }
 
-const DATES_COLUMNS = ["document", "type", "on_date"];
 const TITLES_COLUMNS = ["document", "lang", "type", "text"];
 const IDENTIFIERS_COLUMNS = ["document", "raw", "type", "is_primary"];
 const DOC_KEYS_COLUMNS = ["document", "key"];
@@ -222,15 +220,6 @@ function projectionDiffStatements(table: string, columns: string[], documents: D
 
 function buildProjectionStatements(table: string, columns: string[], documents: DocumentRows[]): SqlStatement[] {
   return groupDocumentRows(documents, columns.length).flatMap((group) => projectionDiffStatements(table, columns, group));
-}
-
-function datesTuples(rows: Pick<IngestRow, "key" | "data">[]): unknown[][] {
-  return rows.flatMap((r) => projectDates(r.data).map((d) => [r.key, d.type, d.onDate]));
-}
-
-/** Statements that make the stored dates of each row equal to its projected dates, and write only the dates that differ. */
-export function buildDatesStatements(rows: Pick<IngestRow, "key" | "data">[]): SqlStatement[] {
-  return buildProjectionStatements("dates", DATES_COLUMNS, rows.map((r) => distinctRowsOf(r.key, datesTuples([r]))));
 }
 
 function decrementLosingFlavorCounts(flavor: string, keys: string[]): SqlStatement[] {
@@ -510,7 +499,6 @@ export async function buildIngestStatements(
       stmts.push(...deleteByDocuments(table, primaryKeys));
       stmts.push(...multiRowInsert(table, columns, tuples));
     }
-    stmts.push(...buildDatesStatements(primaryRows));
   }
 
   // 6. For secondary realizations: if this flavor created the initial Work row
@@ -525,7 +513,6 @@ export async function buildIngestStatements(
         secondaryRows.flatMap((r) => projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
       ["identifiers", IDENTIFIERS_COLUMNS,
         secondaryRows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
-      ["dates", DATES_COLUMNS, datesTuples(secondaryRows)],
       ["contributors", ["document", "role", "name", "org_abbrev"],
         secondaryRows.flatMap((r) => projectContributors(r.data).map((p) => [r.key, p.role, p.name, p.orgAbbrev]))],
       ["relations", ["document", "type", "target"],

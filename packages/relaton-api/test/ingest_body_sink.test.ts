@@ -187,4 +187,22 @@ describe("the worker-route body sink (relaton-api-js#335)", () => {
     await sink.put("not-a-digest", "{}");
     expect(calls).toBe(0);
   });
+
+  it("retries a network-level fetch failure on the same budget", async () => {
+    let calls = 0;
+    const flaky = (async (): Promise<Response> => {
+      calls++;
+      if (calls < 3) throw new TypeError("fetch failed");
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+    const sink = workerBodySink({ base: "https://api.relaton.org", token: "adm", fetchImpl: flaky, retryDelaysMs: [0, 0] });
+    await sink.put(await digestOf({ a: 1 }), '{"a":1}');
+    expect(calls).toBe(3);
+
+    const always = (async (): Promise<Response> => {
+      throw new TypeError("fetch failed");
+    }) as typeof fetch;
+    const bad = workerBodySink({ base: "https://api.relaton.org", token: "adm", fetchImpl: always, retryDelaysMs: [0] });
+    await expect(bad.put(await digestOf({ a: 1 }), '{"a":1}')).rejects.toThrow(/worker body put failed: fetch failed/);
+  });
 });

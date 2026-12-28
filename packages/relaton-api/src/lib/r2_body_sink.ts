@@ -48,11 +48,22 @@ export async function putR2Object(
   retryDelaysMs: number[] = [500, 1000, 2000, 4000, 8000],
 ): Promise<void> {
   for (let attempt = 0;; attempt++) {
-    const res = await fetchImpl(url, {
-      method: "PUT",
-      headers: { Authorization: `Bearer ${token}` },
-      body,
-    });
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${token}` },
+        body,
+      });
+    } catch (error) {
+      // A network-level failure throws instead of answering; retry it on the
+      // same budget as a 5xx.
+      if (attempt < retryDelaysMs.length) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]!));
+        continue;
+      }
+      throw new Error(`R2 put ${url} failed: ${(error as Error).message}`);
+    }
     if (res.ok) return;
     const detail = (await res.text()).slice(0, 200);
     const retryable = res.status === 429 || res.status >= 500;
@@ -109,11 +120,22 @@ export function workerBodySink(opts: WorkerBodySinkOptions): IngestBodySink {
       if (!hex) return;
       const payload = JSON.stringify({ digest, data });
       for (let attempt = 0;; attempt++) {
-        const res = await fetchImpl(url, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json" },
-          body: payload,
-        });
+        let res: Response;
+        try {
+          res = await fetchImpl(url, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json" },
+            body: payload,
+          });
+        } catch (error) {
+          // A network-level failure (connection reset, DNS) throws instead of
+          // answering; retry it on the same budget as a 5xx.
+          if (attempt < retryDelaysMs.length) {
+            await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]!));
+            continue;
+          }
+          throw new Error(`worker body put failed: ${(error as Error).message}`);
+        }
         if (res.ok) return;
         const detail = (await res.text()).slice(0, 200);
         const retryable = res.status === 429 || res.status >= 500;

@@ -332,6 +332,10 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     ]);
     const { body } = await resolve("q=ISO%207779");
     expect(body.candidates.map((c) => c.key).slice(0, 3)).toEqual(["ISO 7779:2015", "ISO 7779:2008", "ISO 7779:1987"]);
+    // The shared undated identifier is on every edition: the editions must
+    // keep their engine "undated" tier instead of collapsing into "docid"
+    // (the identifiers lane reads one row, relaton-api-js#342).
+    expect(body.candidates.map((c) => c.match)).toContain("undated");
   });
 
   it("lists supplements of a matched edition below the edition", async () => {

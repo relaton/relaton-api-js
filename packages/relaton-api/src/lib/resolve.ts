@@ -71,9 +71,12 @@ const TIER_BASE: Record<MatchTier, number> = {
 const STEP = 0.01;
 const FUZZY_STEP = 0.02;
 const LANE_LIMIT = 25;
-// Rows a normalized lookup key or a docid index match may yield: one
-// document in the ordinary case, the publisher's row plus a reseller's
-// realization for a resold designation (relaton-api-js#333).
+// Rows a normalized lookup key may yield: one document in the ordinary
+// case, the publisher's row plus a reseller's realization for a resold
+// designation (relaton-api-js#333). The identifiers index lane stays at
+// one row: ISO records carry the generated "iso-undated" identifier on
+// every edition, so a raw-id match can list all of them, and dedupe would
+// keep those rows as "docid" over the engine's "undated" tier.
 const LOOKUP_ROWS = 10;
 const MIN_FUZZY = 4;
 // Rows parsed per request: about 6 ms of CPU each for the iso grammar.
@@ -231,7 +234,7 @@ export async function identifierCandidateRows(
     db.prepare(
       `SELECT s.key, s.flavor, s.docid, s.title, s.year
        FROM identifiers AS i JOIN documents_search AS s ON s.key = i.document
-       WHERE i.raw = ?1 ORDER BY i.is_primary DESC, s.key DESC LIMIT ${LOOKUP_ROWS}`,
+       WHERE i.raw = ?1 ORDER BY i.is_primary DESC, s.key DESC LIMIT 1`,
     ).bind(q),
   );
 

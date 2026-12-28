@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { laneKeysFrom } from "@pubid/pubid/dist/lane-keys.js";
 import { digestHex, docBodyKey, docBodyOf, parseDocBody } from "../src/lib/doc_bodies";
 import { buildIngestStatements, type IngestChunkLike } from "../src/lib/ingest_sql";
-import { cloudflareBodySink, r2ObjectUrl, R2_BUCKET } from "../src/lib/r2_body_sink";
+import { cloudflareBodySink, r2ObjectUrl, R2_BUCKET, workerBodySink } from "../src/lib/r2_body_sink";
 import { digestOf } from "../src/lib/store_protocol";
 
 // The CLI's --dump-sql path (relaton-api-js#335) stores each body in R2
@@ -121,5 +121,70 @@ describe("the CLI's R2 body sink (relaton-api-js#335)", () => {
     const fetchImpl = (async (): Promise<Response> => new Response("nope", { status: 500 })) as typeof fetch;
     const sink = cloudflareBodySink({ accountId: "acct", token: "tok", fetchImpl, retryDelaysMs: [0] });
     await expect(sink.put(await digestOf({ a: 1 }), '{"a":1}')).rejects.toThrow(/R2 put/);
+  });
+});
+
+describe("the worker-route body sink (relaton-api-js#335)", () => {
+  /** A stand-in worker: POST /admin/doc-bodies stores the body in the bucket map. */
+  function fakeWorker(): { fetchImpl: typeof fetch; calls: ApiCall[]; objects: Map<string, string> } {
+    const calls: ApiCall[] = [];
+    const objects = new Map<string, string>();
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = String(init?.body ?? "");
+      calls.push({ url, method: init?.method ?? "GET", auth: headers.Authorization ?? null, body });
+      if (!url.endsWith("/admin/doc-bodies")) return new Response("not found", { status: 404 });
+      const item = JSON.parse(body) as { digest: string; data: string };
+      const hex = digestHex(item.digest)!;
+      objects.set(docBodyKey(hex), item.data);
+      return new Response(JSON.stringify({ ok: true, stored: 1 }), { status: 200 });
+    }) as typeof fetch;
+    return { fetchImpl, calls, objects };
+  }
+
+  it("POSTs the body to the worker, which stores the digest-addressed object", async () => {
+    const { fetchImpl, calls, objects } = fakeWorker();
+    const sink = workerBodySink({ base: "https://api.relaton.org/", token: "adm", fetchImpl, retryDelaysMs: [] });
+    const stmts = await buildIngestStatements(chunk(), "2026-12-28T00:00:00Z", typedLaneKeys, sink);
+
+    const digest = await digestOf(DOC);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.url).toBe("https://api.relaton.org/admin/doc-bodies");
+    expect(calls[0]!.auth).toBe("Bearer adm");
+    expect(JSON.parse(calls[0]!.body)).toEqual({ digest, data: JSON.stringify(DOC) });
+
+    const text = await docBodyOf(bucketOf(objects), { data: "", digest });
+    expect(parseDocBody(text)).toEqual(DOC);
+    const upsert = stmts.find((s) => s.sql.includes("INSERT INTO documents_v2"))!;
+    expect(upsert.binds[3]).toBe("");
+    expect(upsert.binds[4]).toBe(digest);
+  });
+
+  it("retries a throttled POST (429) and fails after the retry budget", async () => {
+    let calls = 0;
+    const throttled = (async (): Promise<Response> => {
+      calls++;
+      return new Response("slow down", { status: calls < 3 ? 429 : 200 });
+    }) as typeof fetch;
+    const sink = workerBodySink({ base: "https://api.relaton.org", token: "adm", fetchImpl: throttled, retryDelaysMs: [0, 0] });
+    await sink.put(await digestOf({ a: 1 }), '{"a":1}');
+    expect(calls).toBe(3);
+
+    const failing = (async (): Promise<Response> => new Response("nope", { status: 500 })) as typeof fetch;
+    const bad = workerBodySink({ base: "https://api.relaton.org", token: "adm", fetchImpl: failing, retryDelaysMs: [0] });
+    await expect(bad.put(await digestOf({ a: 1 }), '{"a":1}')).rejects.toThrow(/worker body put/);
+  });
+
+  it("skips a digest it cannot address without a request", async () => {
+    let calls = 0;
+    const fetchImpl = (async (): Promise<Response> => {
+      calls++;
+      return new Response(null, { status: 200 });
+    }) as typeof fetch;
+    const sink = workerBodySink({ base: "https://api.relaton.org", token: "adm", fetchImpl, retryDelaysMs: [] });
+    await sink.put("not-a-digest", "{}");
+    expect(calls).toBe(0);
   });
 });

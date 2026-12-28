@@ -35,7 +35,7 @@ import {
 } from "../pubid/engine";
 import { PARSE_COUNTERS, PhaseTimings } from "./timing";
 import { getDocument, getDocumentByDocid, getDocumentByLookupKey, type StorageV2Doc } from "./storage2";
-import { multiRealizationFlavorsByKey } from "./realizations";
+import { multiRealizationFlavorsByKey, isResellerRealization } from "./realizations";
 // The pubid-scheme slug resolver: the flavor-type registrations (worker-safe
 // set) and the fs-free pubid-urn module. Deep import: the package root drags
 // the corpus loader, which statically imports node:fs.
@@ -71,6 +71,10 @@ const TIER_BASE: Record<MatchTier, number> = {
 const STEP = 0.01;
 const FUZZY_STEP = 0.02;
 const LANE_LIMIT = 25;
+// Rows a normalized lookup key or a docid index match may yield: one
+// document in the ordinary case, the publisher's row plus a reseller's
+// realization for a resold designation (relaton-api-js#333).
+const LOOKUP_ROWS = 10;
 const MIN_FUZZY = 4;
 // Rows parsed per request: about 6 ms of CPU each for the iso grammar.
 function confirmMax(limit: number): number {
@@ -168,12 +172,17 @@ export async function identifierCandidateRows(
   };
 
   push("exact", db.prepare(`SELECT ${COLS} FROM documents_search WHERE key = ?1`).bind(q));
+  // A normalized lookup key can name more than one record: a reseller
+  // (BSI) prints the publisher's designation in its own spacing, so
+  // "ASTM D4175 - 20a" and "ASTM D4175-20A" share the lookup key. Every
+  // record under the key is a candidate; rank() puts the primary
+  // publisher's row ahead of a resold realization (relaton-api-js#333).
   push(
     "lookup",
     db.prepare(
       `SELECT s.key, s.flavor, s.docid, s.title, s.year
        FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
-       WHERE k.key = ?1 ORDER BY s.key LIMIT 1`,
+       WHERE k.key = ?1 ORDER BY s.key LIMIT ${LOOKUP_ROWS}`,
     ).bind(norm),
   );
   if (noHyphen !== norm) {
@@ -182,7 +191,7 @@ export async function identifierCandidateRows(
       db.prepare(
         `SELECT s.key, s.flavor, s.docid, s.title, s.year
          FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
-         WHERE k.key = ?1 ORDER BY s.key LIMIT 1`,
+         WHERE k.key = ?1 ORDER BY s.key LIMIT ${LOOKUP_ROWS}`,
       ).bind(noHyphen),
     );
   }
@@ -222,7 +231,7 @@ export async function identifierCandidateRows(
     db.prepare(
       `SELECT s.key, s.flavor, s.docid, s.title, s.year
        FROM identifiers AS i JOIN documents_search AS s ON s.key = i.document
-       WHERE i.raw = ?1 ORDER BY i.is_primary DESC, s.key DESC LIMIT 1`,
+       WHERE i.raw = ?1 ORDER BY i.is_primary DESC, s.key DESC LIMIT ${LOOKUP_ROWS}`,
     ).bind(q),
   );
 
@@ -232,12 +241,16 @@ export async function identifierCandidateRows(
   let slugAdded = false;
   for (let i = 0; i < results.length; i++) {
     const tier = tiers[i]!;
-    if (tier === "slug" && slugAdded) continue;
-    const row = results[i]?.results?.[0];
-    if (row) {
-      out.push({ row, tier });
-      if (tier === "slug") slugAdded = true;
+    const rows = results[i]?.results ?? [];
+    if (!rows.length) continue;
+    if (tier === "slug") {
+      // The slug chain stops at its first hit (a slug names one document).
+      if (slugAdded) continue;
+      out.push({ row: rows[0]!, tier });
+      slugAdded = true;
+      continue;
     }
+    for (const row of rows) out.push({ row, tier });
   }
   return out;
 }
@@ -439,6 +452,14 @@ async function textLanes(
 // first page up to what the lanes returned.
 const TEXT_LANE_POOL = 50;
 
+// A resold designation (e.g. BSI printing an ASTM standard, #334) is a
+// secondary realization: the primary publisher's own row is the
+// authoritative data of the Work and ranks ahead of the resale inside the
+// same tier (relaton-api-js#333). Both stay in the candidate list.
+function resellerRank(row: Row): number {
+  return safe(() => isResellerRealization(row.docid ?? row.key, row.flavor)) ? 1 : 0;
+}
+
 function rank(hits: { row: Row; match: MatchTier }[]): ResolveCandidate[] {
   const best = dedupeCandidates(hits.map((h) => ({ key: h.row.key, match: h.match, row: h.row })));
   const byTier = new Map<MatchTier, Row[]>(TIER_ORDER.map((t) => [t, []]));
@@ -446,9 +467,11 @@ function rank(hits: { row: Row; match: MatchTier }[]): ResolveCandidate[] {
   const out: ResolveCandidate[] = [];
   for (const tier of TIER_ORDER) {
     const list = byTier.get(tier)!;
-    // Text lanes keep their lane order (trigram rank); the others go newest first.
+    // Text lanes keep their lane order (trigram rank); the others go primary
+    // publisher first, then newest first.
     if (tier !== "substring" && tier !== "fuzzy") {
-      list.sort((a, b) => (b.year ?? 0) - (a.year ?? 0) || a.key.localeCompare(b.key));
+      list.sort((a, b) => resellerRank(a) - resellerRank(b)
+        || (b.year ?? 0) - (a.year ?? 0) || a.key.localeCompare(b.key));
     }
     const step = tier === "fuzzy" ? FUZZY_STEP : STEP;
     list.forEach((row, i) => out.push({

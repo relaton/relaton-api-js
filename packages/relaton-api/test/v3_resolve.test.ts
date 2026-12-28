@@ -81,6 +81,12 @@ beforeAll(async () => {
   ]);
   await ingest("bsi", [
     { key: "BS EN ISO 9001:2015", type: "BSI", year: "2015", title: "Quality management systems. Requirements" },
+    // The resold ASTM row: its printed designation shares the normalized
+    // lookup key with the publisher's own "ASTM D4175-20A" (#333).
+    { key: "ASTM D4175 - 20a", type: "BSI", year: "2020", title: "Terminology Relating to Petroleum Products, Liquid Fuels, and Lubricants" },
+  ]);
+  await ingest("astm", [
+    { key: "ASTM D4175-20A", type: "ASTM", year: "2020", title: "Terminology Relating to Petroleum Products, Liquid Fuels, and Lubricants" },
   ]);
   await ingest("nist", [
     { key: "NIST SP 800-53r5", type: "NIST", year: "2020", title: "Security and Privacy Controls" },
@@ -579,6 +585,19 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
       const timed = await resolveId(env.DB, input, { limit: 10, timings: new PhaseTimings() });
       expect(timed, input).toEqual(plain);
     }
+  });
+
+  it("returns the publisher's row and the resold row, the publisher first (#333)", async () => {
+    const { status, body } = await resolve("q=ASTM%20D4175-20a");
+    expect(status).toBe(200);
+    expect(body.parse_ok).toBe(true);
+    const order = body.candidates.map((c) => `${c.flavor} ${c.key}`);
+    const publisher = order.indexOf("astm ASTM D4175-20A");
+    const reseller = order.indexOf("bsi ASTM D4175 - 20a");
+    expect(order).toContain("bsi ASTM D4175 - 20a");
+    expect(publisher).toBeGreaterThanOrEqual(0);
+    expect(publisher).toBeLessThan(reseller);
+    expect(body.candidates[publisher]!.score).toBeGreaterThan(body.candidates[reseller]!.score);
   });
 
   it("rejects a missing q and an unknown flavor with problem+json", async () => {

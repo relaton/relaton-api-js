@@ -79,6 +79,9 @@ const PINS = [
   ["sae", "SAE JA1000/1_199903", { undated: "SAEJA1000/1", all_parts: "SAEJA1000" }],
   ["nema", "ANSI NEMA C119.5-2024", { dated: "ANSI/NEMAC119.5-2024", undated: "ANSI/NEMAC119.5" }],
   ["calconnect", "CC 18011:2018", { dated: "CC18011:2018", undated: "CC18011" }],
+  ["astm", "ASTM D4175 - 20a", { dated: "ASTMD4175-20A", undated: "ASTMD4175" }],
+  ["aami", "AAMI TIR30:2011", { dated: "AAMITIR30:2011", undated: "AAMITIR30" }],
+  ["ul", "UL 62368-1:2020", { dated: "UL62368-1:2020", undated: "UL62368-1" }],
 ];
 
 for (const [collection, docid, pins] of PINS) {

@@ -45,4 +45,23 @@ describe("lanesFor (#188 dual read)", { timeout: 60_000 }, () => {
   it("gives no keys for a blank input", async () => {
     expect(await lanesFor("   ")).toEqual({ dated: [], undated: [], allParts: [] });
   });
+
+  it.each([
+    ["EN 60052:2003", "ENIEC60052:2003", "ENIEC60052"],
+    ["EN IEC 60052:2003", "EN60052:2003", "EN60052"],
+    ["BS EN 60052:2003", "BSENIEC60052:2003", "BSENIEC60052"],
+    ["BS EN IEC 60052:2003", "BSEN60052:2003", "BSEN60052"],
+    ["EVS-EN 60052:2003", "EVS-ENIEC60052:2003", "EVS-ENIEC60052"],
+    ["EVS-EN IEC 60052:2003", "EVS-EN60052:2003", "EVS-EN60052"],
+  ])("reads both spellings of the IEC adoption %s", async (input, dated, undated) => {
+    const lanes = await lanesFor(input);
+    expect(lanes.dated).toContain(dated);
+    expect(lanes.undated).toContain(undated);
+    expect(lanes.allParts).toContain(undated);
+  });
+
+  it("adds no IEC spelling to a European norm that adopts no IEC standard", async () => {
+    expect((await lanesFor("EN 13250:2000")).dated).toEqual(["EN13250:2000"]);
+    expect((await lanesFor("EN ISO 9001:2015")).undated).toEqual(["ENISO9001"]);
+  });
 });

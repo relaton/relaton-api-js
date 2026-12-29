@@ -8,8 +8,7 @@
 //     lookups that answer for any flavor, the PARG ones included;
 //   - engine lanes: the input is parsed by a worker @pubid/pubid grammar
 //     (pubid/engine.ts), D1 prefilters over narrow index lanes, and each
-//     row is parsed by the same grammar and kept only when exactMatch /
-//     subsetMatch accepts it. Nothing here compares identifiers by hand.
+//     row is parsed by the same grammar.
 // Only when both come up empty do the text lanes run: the docid substring
 // and the trigram phrase.
 //
@@ -329,8 +328,14 @@ function sameIdentity(a: PubidId, b: PubidId): boolean {
   return x.publisher === y.publisher && x.part === y.part;
 }
 
+function differsOnlyInLetterCase(a: PubidId, b: PubidId): boolean {
+  const x = JSON.stringify(a.toHash());
+  const y = JSON.stringify(b.toHash());
+  return x !== y && x.toLowerCase() === y.toLowerCase();
+}
+
 function tierOf(ref: PubidId, refDated: boolean, candidate: PubidId): MatchTier | null {
-  if (exactMatch(ref, candidate)) return "exact";
+  if (exactMatch(ref, candidate) || differsOnlyInLetterCase(ref, candidate)) return "exact";
   if (subsetMatch(ref as never, candidate)) {
     // An unset field is a wildcard in the subset match, so `ISO 9001`
     // also accepts `ISO 9001-1` and `ISO/IEC 9001`: those rank below the

@@ -24,7 +24,7 @@ if (!TOKEN) {
 // corpus-gated per flavor, so the first grammar that parses the code
 // decides the components — no hand parsing here.
 const FLAVORS = [
-  "iso", "iec", "ieee", "ietf", "itu", "nist", "bsi", "bipm", "jcgm", "jis",
+  "iso", "iec", "ieee", "ietf", "itu", "nist", "aami", "ul", "bsi", "bipm", "jcgm", "jis",
   "gost", "ogc", "w3c", "oasis", "tgpp", "ecma", "iana", "etsi", "ccsds",
   "cie", "calconnect", "gb", "oiml", "easc", "iala", "iho", "plateau", "un", "xsf",
   "amca", "ansi", "api", "ashrae", "asme", "astm", "csa",

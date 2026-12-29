@@ -91,12 +91,11 @@ function wasmEngine(make: (wasmInput: never) => Promise<unknown>): () => Promise
   return () => make(wasm);
 }
 
-// Deterministic try order, common flavors first - the tools/set_components.mjs
-// order (the node-side walk that fills the component columns), so the
-// worker and the backfill attribute an id to the same grammar.
+// Deterministic try order, common flavors first.
 const ENGINE_FACTORIES: [string, () => Promise<unknown>][] = [
   ["iso", wasmEngine(isoWorkerGrammarImplementation)],
   ["iec", wasmEngine(iecWorkerGrammarImplementation)],
+  ["aami", registryEngine("aami")],
   ["bsi", registryEngine("bsi")],
   ["bipm", wasmEngine(bipmWorkerGrammarImplementation)],
   ["jis", wasmEngine(jisWorkerGrammarImplementation)],
@@ -137,6 +136,7 @@ const ENGINE_FACTORIES: [string, () => Promise<unknown>][] = [
   ["ieee", () => ieeeWorkerGrammarImplementation({ wasm })],
   ["sae", registryEngine("sae")],
   ["nema", registryEngine("nema")],
+  ["ul", registryEngine("ul")],
   ["ansi", registryEngine("ansi")],
 ];
 

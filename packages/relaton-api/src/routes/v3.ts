@@ -34,7 +34,7 @@ import { diffRecords, previousEdition, relationBetween, type DiffSide } from "..
 import { renderAtomFeed } from "../lib/atom";
 import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
-import { collectionFuzzyQuery, ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
+import { canFuzzyLaneAddRecords, collectionFuzzyQuery, ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
 import { recordGrammarMiss } from "../lib/obs";
 import { readRemoteDocument, REMOTE_RETRY_AFTER_SECONDS, REMOTE_UNAVAILABLE_PROBLEM_TYPE } from "../remote/read";
 import { CITE_STYLES, isCiteStyle, renderCitation } from "../lib/cite";
@@ -930,7 +930,7 @@ v3Routes.openapi(collectionRoute, async (c) => {
     year: number | null; doctype: string | null; status: string | null; highlight: string;
   };
   let fuzzy: { key: string; flavor: string; docid: string; title: string | null; highlight: string }[] = [];
-  if (text && text.length >= 3 && items.length < limit) {
+  if (text && items.length < limit && canFuzzyLaneAddRecords(text, cursor)) {
     // The lane is an unordered, unfiltered scan (see collectionFuzzyQuery):
     // the scope is applied here, so a scoped query never answers with hits
     // from another flavor, year, doctype or status.

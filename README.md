@@ -395,7 +395,12 @@ only (`row_parses`, `row_cache_hits`, `row_engines`). Every D1 query the
 budgeted GET routes run reports its totals, including the `/v3/documents`
 listing without `q` and the `/v3/search` lanes. The
 `trigram` phase of `/v3/documents?q=` is present only when the text search
-does not fill the page: a full page has no `fuzzy_hits`. The answers of
+does not fill the page: a full page has no `fuzzy_hits`. The first page of a
+`q` with a space also skips it, because the phase can only repeat the items.
+A long ASCII `q` searches only its 6 rarest trigrams, and the query then tests
+the text of each row. `src/lib/common_trigrams.ts` holds the most common
+trigrams of the corpus. To make it again, send one docid or title per line to
+`node tools/common_trigrams.mjs`. The answers of
 `/v3/resolve`, `/v3/documents`, `/v3/search` and the timeline from D1 also have a
 `Server-Timing` header with the wall time of each phase, the D1 totals, and
 the counters. An edge cache hit has `Server-Timing: edge;desc="hit"`. The

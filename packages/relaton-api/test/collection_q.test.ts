@@ -5,10 +5,21 @@ import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
+import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
-import { collectionFuzzyQuery, collectionLikeScanQuery, collectionTextQuery } from "../src/lib/collection_search";
+import {
+  canFuzzyLaneAddRecords,
+  collectionFuzzyQuery,
+  collectionRowidFetchQuery,
+  collectionScanQuery,
+  collectionTextQuery,
+  ftsPhrase,
+  textMatchOf,
+} from "../src/lib/collection_search";
+import { RARE_TRIGRAM_COUNT, rarestTrigrams } from "../src/lib/rare_trigrams";
+import { COMMON_TRIGRAMS } from "../src/lib/common_trigrams";
 
 const DOC = (docid: string, type: string, year: string, title: string, language = "en") => ({
   doctype: "standard",
@@ -36,7 +47,7 @@ async function ingest(flavor: string, rows: unknown[]) {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, latencySql, realizationsSql, storeProtocolSql]) {
     const statements = splitSqlStatements(sql);
     await env.DB.batch(statements.map((s) => env.DB.prepare(s)));
   }
@@ -139,10 +150,10 @@ describe("GET /v3/documents/facets?q=", () => {
   });
 });
 
-describe("collectionLikeScanQuery", () => {
+describe("collectionScanQuery", () => {
   type ScanRow = { key: string };
   const runScan = async (q: string, opts: { cursor?: string | null; limit?: number } = {}) => {
-    const query = collectionLikeScanQuery({ q, cursor: opts.cursor ?? null, limit: opts.limit ?? 10 }, 4000);
+    const query = collectionScanQuery({ q, cursor: opts.cursor ?? null, limit: opts.limit ?? 10 }, 4000);
     const { results } = await env.DB.prepare(query.sql).bind(...query.binds).all<ScanRow>();
     return (results ?? []).map((r) => r.key);
   };
@@ -170,7 +181,7 @@ describe("collectionLikeScanQuery", () => {
   });
 
   it("reads the key index without a temp B-tree sort", async () => {
-    const query = collectionLikeScanQuery({ q: "Widget", cursor: null, limit: 5 }, 4000);
+    const query = collectionScanQuery({ q: "Widget", cursor: null, limit: 5 }, 4000);
     const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${query.sql}`)
       .bind(...query.binds)
       .all<{ detail: string }>();
@@ -256,5 +267,163 @@ describe("collectionFuzzyQuery", () => {
     const plan = (results ?? []).map((r) => r.detail).join("\n");
     expect(plan).toMatch(/VIRTUAL TABLE INDEX/);
     expect(plan).not.toMatch(/TEMP B-TREE/);
+  });
+});
+
+describe("rarestTrigrams", () => {
+  it("lists each common trigram once, in lower case", () => {
+    const trigrams = COMMON_TRIGRAMS.match(/[\s\S]{3}/g) ?? [];
+    expect(COMMON_TRIGRAMS.length % 3).toBe(0);
+    expect(new Set(trigrams).size).toBe(trigrams.length);
+    expect(COMMON_TRIGRAMS).toBe(COMMON_TRIGRAMS.toLowerCase());
+  });
+
+  it("prefers trigrams that are not common", () => {
+    const trigrams = rarestTrigrams("Information zqxjkw");
+    expect(trigrams).toHaveLength(RARE_TRIGRAM_COUNT);
+    expect(trigrams).toEqual(expect.arrayContaining(["zqx", "xjk"]));
+  });
+
+  it("takes no neighbors, so that one word does not give all the trigrams", () => {
+    const text = "characteristics of circuits";
+    const starts = rarestTrigrams(text).map((trigram) => text.indexOf(trigram)).sort((a, b) => a - b);
+    expect(starts).toHaveLength(RARE_TRIGRAM_COUNT);
+    for (const [index, start] of starts.entries()) {
+      if (index > 0) expect(start - starts[index - 1]!).toBeGreaterThan(1);
+    }
+    expect(starts[0]).toBeLessThan(text.indexOf(" of"));
+  });
+
+  it("gives each trigram once, and fewer of them for a short text", () => {
+    expect(rarestTrigrams("aaaaaaaaaaaa")).toEqual(["aaa"]);
+    expect(rarestTrigrams("ab")).toEqual([]);
+    expect(rarestTrigrams("zqxjkwvyq").length).toBeLessThanOrEqual(4);
+  });
+});
+
+describe("textMatchOf", () => {
+  it("searches a short query as a phrase and needs no text test", () => {
+    expect(textMatchOf("ISO 9001")).toEqual({ expression: '{docid title}: "ISO 9001"', verifiedText: null });
+  });
+
+  it("searches a long ASCII query by its rarest trigrams and tests the text", () => {
+    const match = textMatchOf("Quality Management");
+    expect(match.verifiedText).toBe("quality management");
+    expect(match.expression.split(" AND ")).toHaveLength(RARE_TRIGRAM_COUNT);
+  });
+
+  it("keeps the phrase for a query that is not ASCII", () => {
+    expect(textMatchOf("Стандартизация в Российской").verifiedText).toBeNull();
+  });
+});
+
+describe("GET /v3/documents?q= by the rarest trigrams", () => {
+  const LONG_TITLE = "Information technology - Security techniques - Information security management systems - Overview";
+
+  beforeAll(async () => {
+    const doc = (key: string, title: string) => ({ key, file: `data/${key.toLowerCase().replace(/\s+/g, "-")}.yaml`, data: DOC(key, "XSF", "2021", title), keys: [key] });
+    await ingest("xsf", [
+      doc("XSF R0001", LONG_TITLE),
+      doc("XSF R0002", "Glacier monitoring of volcanic plumes"),
+      doc("XSF R0003", "Volcanic plumes and the monitoring of a glacier"),
+      doc("XSF R0004", 'A "quoted glacier" term with 100% of_all a\\b'),
+    ]);
+  });
+
+  it("does not answer with a record that has only the trigrams in another order", async () => {
+    const body = await collection(`q=${encodeURIComponent("glacier monitoring of volcanic")}`);
+    expect(body.items.map((item) => item.key)).toEqual(["XSF R0002"]);
+  });
+
+  it("finds a substring that starts and ends inside words, in another letter case", async () => {
+    const body = await collection(`q=${encodeURIComponent("LACIER MONITORING OF VOLC")}`);
+    expect(body.items.map((item) => item.key)).toEqual(["XSF R0002"]);
+  });
+
+  it("treats quotes, percent signs, underscores and backslashes as text", async () => {
+    for (const text of ['"quoted glacier" term', "with 100% of_all", "of_all a\\b"]) {
+      expect((await collection(`q=${encodeURIComponent(text)}`)).items.map((item) => item.key)).toEqual(["XSF R0004"]);
+    }
+    expect((await collection(`q=${encodeURIComponent("with 100X of_all")}`)).items).toEqual([]);
+  });
+
+  it("answers a query longer than the D1 limit of a LIKE pattern", async () => {
+    const body = await collection(`q=${encodeURIComponent(LONG_TITLE)}`);
+    expect(body.items.map((item) => item.key)).toEqual(["XSF R0001"]);
+    for (const query of [
+      collectionScanQuery({ q: LONG_TITLE, cursor: null, limit: 5 }, 4000),
+      collectionRowidFetchQuery([1, 2], { q: LONG_TITLE, cursor: null, limit: 5 }),
+      collectionTextQuery({ q: LONG_TITLE, cursor: null, limit: 5 }),
+    ]) expect(query.sql).not.toMatch(/LIKE/);
+  });
+
+  it("gives the same records as the full phrase for every part of the titles", async () => {
+    const { results } = await env.DB.prepare("SELECT key, title FROM documents_search WHERE key LIKE 'XSF R%'").all<{ key: string; title: string }>();
+    const parts = results.flatMap(({ title }) => [[0, 12], [3, 20], [7, 30], [10, 19]].map(([start, end]) => title.slice(start, end)));
+    for (const part of parts) {
+      const phrase = await env.DB.prepare(
+        `SELECT s.key FROM documents_search_trigram t JOIN documents_search s ON s.rowid = t.rowid
+         WHERE documents_search_trigram MATCH ?1 ORDER BY s.key`,
+      ).bind(`{docid title}: ${ftsPhrase(part)}`).all<{ key: string }>();
+      const query = collectionTextQuery({ q: part, cursor: null, limit: 50 });
+      const walk = await env.DB.prepare(query.sql).bind(...query.binds).all<{ key: string }>();
+      expect(walk.results.map((row) => row.key), part).toEqual(phrase.results.map((row) => row.key));
+      const body = await collection(`q=${encodeURIComponent(part)}&limit=50`);
+      expect(body.items.map((item) => item.key), part).toEqual(phrase.results.map((row) => row.key));
+    }
+  });
+
+  it("walks the keys of the flavor only", async () => {
+    const query = collectionTextQuery({ q: "glacier monitoring", cursor: null, limit: 5, flavor: "xsf" });
+    expect(query.sql).toMatch(/INDEXED BY idx_ds_flavor_key/);
+    const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).bind(...query.binds).all<{ detail: string }>();
+    const plan = results.map((row) => row.detail).join("\n");
+    expect(plan).toMatch(/SEARCH s USING INDEX idx_ds_flavor_key \(flavor=\?\)/);
+    expect(plan).not.toMatch(/TEMP B-TREE/);
+  });
+});
+
+describe("GET /v3/documents?q= with more candidates than the fetch limit", () => {
+  const CANDIDATES = 2100;
+
+  beforeAll(async () => {
+    const numbers = `WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ${CANDIDATES})`;
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO documents_v2 (key, flavor, file, data, indexed_at)
+        ${numbers} SELECT printf('XSG %05d', n), 'xsg', 'data/' || n, '{}', '2026-01-01' FROM numbers`),
+      env.DB.prepare(`INSERT INTO documents_search (key, flavor, file, docid, title, norm, undated_norm, allparts_norm)
+        ${numbers} SELECT printf('XSG %05d', n), 'xsg', 'data/' || n, printf('XSG %05d', n),
+          CASE WHEN n % 1000 = 0 THEN 'walrus habitat survey' ELSE 'survey: habitat, walrus habitat; walrus habi, tat survey' END,
+          'N' || n, 'N' || n, 'N' || n FROM numbers`),
+    ]);
+  });
+
+  it("walks the key index and keeps only the true matches", async () => {
+    const q = encodeURIComponent("walrus habitat survey");
+    const expected = ["XSG 01000", "XSG 02000"];
+    for (const query of [`q=${q}`, `q=${q}&flavor=xsg`]) {
+      expect((await collection(query)).items.map((item) => item.key)).toEqual(expected);
+    }
+  });
+});
+
+describe("canFuzzyLaneAddRecords", () => {
+  it("is false on the first page of a query with a space: the norm column has no spaces", () => {
+    expect(canFuzzyLaneAddRecords("quality management", null)).toBe(false);
+  });
+
+  it("is true for a query without a space, and after a cursor", () => {
+    expect(canFuzzyLaneAddRecords("O19115", null)).toBe(true);
+    expect(canFuzzyLaneAddRecords("quality management", "ISO 1")).toBe(true);
+  });
+
+  it("is false for a query shorter than a trigram", () => {
+    expect(canFuzzyLaneAddRecords("O1", null)).toBe(false);
+  });
+
+  it("removes the trigram phase from an answer that it cannot change", async () => {
+    const res = await SELF.fetch(`http://localhost/v3/documents?q=${encodeURIComponent("no such words")}`);
+    expect(res.headers.get("Server-Timing")).not.toMatch(/trigram/);
+    expect(await res.json<Page>()).toEqual({ items: [], fuzzy_hits: [], next_cursor: null });
   });
 });

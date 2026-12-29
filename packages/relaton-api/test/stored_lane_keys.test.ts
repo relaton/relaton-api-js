@@ -25,6 +25,8 @@ describe("pubidFlavorOf", () => {
     expect(pubidFlavorOf("sae")).toBe("sae");
     expect(pubidFlavorOf("nema")).toBe("nema");
     expect(pubidFlavorOf("calconnect")).toBe("calconnect");
+    expect(pubidFlavorOf("aami")).toBe("aami");
+    expect(pubidFlavorOf("ul")).toBe("ul");
   });
 
   it("gives no flavor for a collection with no worker grammar", () => {
@@ -63,7 +65,7 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
     ["etsi", "etsi", "ETSI EN 300 386 V1.5.1 (2010-10)", {
       dated: "ETSIEN300386V1.5.1(2010-10)", undated: "ETSIEN300386V1.5.1", all_parts: "ETSIEN300386",
     }],
-    ["evs", "evs", "EVS-EN 60052:2003", { dated: "EVS-ENIEC60052:2003", undated: "EVS-ENIEC60052" }],
+    ["evs", "evs", "EVS-EN 60052:2003", { dated: "EVS-EN60052:2003", undated: "EVS-EN60052" }],
     ["ieee", "ieee", "IEC/IEEE CDV P60980.344/D1, June 2019", {
       dated: "IEC/IEEECDVP60980.344/D1,JUNE2019", undated: "IEC/IEEECDVP60980.344/D1",
     }],
@@ -103,6 +105,9 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
     ["bsi", "bsi", "BS 7671:2018+A2:2022", {
       undated: "BS7671+A2:2022",
     }],
+    ["bsi", "bsi", "IEC 62841-4-1:2017/AMD1:2024", {
+      dated: "IEC62841-4-1:2017/AMD1:2024", undated: "IEC62841-4-1/AMD1",
+    }],
     ["cen_cenelec", "cen_cenelec", "EN 13250:2000/A1:2005", {
       undated: "EN13250/A1:2005",
     }],
@@ -125,6 +130,9 @@ describe("workerLaneKeys (#188 PR B)", { timeout: 60_000 }, () => {
     ["sae", "sae", "SAE JA1000/1_199903", { undated: "SAEJA1000/1", all_parts: "SAEJA1000" }],
     ["nema", "nema", "ANSI NEMA C119.5-2024", { dated: "ANSI/NEMAC119.5-2024", undated: "ANSI/NEMAC119.5" }],
     ["calconnect", "calconnect", "CC 18011:2018", { dated: "CC18011:2018", undated: "CC18011" }],
+    ["astm", "astm", "ASTM D4175 - 20a", { dated: "ASTMD4175-20A", undated: "ASTMD4175" }],
+    ["aami", "aami", "AAMI TIR30:2011", { dated: "AAMITIR30:2011", undated: "AAMITIR30" }],
+    ["ul", "ul", "UL 62368-1:2020", { dated: "UL62368-1:2020", undated: "UL62368-1" }],
   ];
 
   for (const [collection, pubidFlavor, docid, pins] of cases) {

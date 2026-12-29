@@ -7,10 +7,10 @@ import type { DerivedKeys } from "./keys.ts";
  * and in the node CLI alike, so both write the same keys for a record.
  */
 export const LANE_KEY_FLAVORS: readonly string[] = [
-  "iso", "iec", "bsi", "bipm", "jis", "gost", "un", "amca", "csa", "evs", "isbn", "cen_cenelec", "oiml",
+  "iso", "iec", "aami", "bsi", "bipm", "jis", "gost", "un", "amca", "csa", "evs", "isbn", "cen_cenelec", "oiml",
   "ietf", "itu", "jcgm", "ogc", "w3c", "oasis", "tgpp", "ecma", "iana", "cie", "calconnect", "gb", "easc", "iala",
   "iho", "plateau", "xsf", "api", "ashrae", "asme", "astm", "idf", "omg", "nist", "etsi", "ccsds", "ieee",
-  "sae", "nema", "ansi",
+  "sae", "nema", "ul", "ansi",
 ];
 
 const PUBID_FLAVOR_ALIASES: Readonly<Record<string, string>> = {

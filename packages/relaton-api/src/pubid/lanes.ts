@@ -1,5 +1,5 @@
 import { laneKeysFrom, laneKeysOf, type LaneKeys } from "@pubid/pubid/dist/lane-keys.js";
-import { parseId, type ParseResult } from "./engine.ts";
+import { parseId, type ParseResult, type PubidId } from "./engine.ts";
 import { deriveKeys } from "./keys.ts";
 import { supplementKeyOf } from "../lib/supplement_match.ts";
 import { laneKeysOfDerived, laneKeysWriter, type LaneKeysFor } from "./stored_lane_keys.ts";
@@ -11,11 +11,39 @@ export interface LaneProbe {
   supplement?: string | null;
 }
 
+type HashNode = Record<string, unknown>;
+
+function isHashNode(value: unknown): value is HashNode {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isIecAdoption(node: HashNode): boolean {
+  return node._type === "pubid:cencenelec:adopted-european-norm"
+    && isHashNode(node.adopted) && String(node.adopted._type).startsWith("pubid:iec:");
+}
+
+function withOtherIecSpelling(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withOtherIecSpelling);
+  if (!isHashNode(value)) return value;
+  const node = Object.fromEntries(Object.entries(value).map(([field, inner]) => [field, withOtherIecSpelling(inner)]));
+  if (!isIecAdoption(node)) return node;
+  const { implicit_adoption: isImplicit, ...adoption } = node;
+  return isImplicit ? adoption : { ...adoption, implicit_adoption: true };
+}
+
+function otherIecSpellingLaneKeys(id: PubidId): LaneKeys[] {
+  const hash = id.toHash();
+  const respelled = withOtherIecSpelling(hash) as HashNode;
+  if (JSON.stringify(respelled) === JSON.stringify(hash)) return [];
+  const other = id.constructor.fromHash?.(respelled);
+  return other ? [laneKeysOf(other)] : [];
+}
+
 function pubidLaneKeys(input: string, parsed: ParseResult): LaneKeys[] {
   const typed = laneKeysFrom(input, {});
   if (!parsed.ok) return [typed];
   try {
-    return [laneKeysOf(parsed.id), typed];
+    return [laneKeysOf(parsed.id), typed, ...otherIecSpellingLaneKeys(parsed.id)];
   } catch {
     return [typed];
   }

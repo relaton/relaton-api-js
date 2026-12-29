@@ -226,7 +226,7 @@ describe("parseId (worker entries of @pubid/pubid)", { timeout: 120_000 }, () =>
   });
 });
 
-describe("parseId without a hint for sae, nema, calconnect and ansi ids (#253)", { timeout: 120_000 }, () => {
+describe("parseId without a hint for the ids of the grammar-miss report (#253)", { timeout: 120_000 }, () => {
   it.each([
     ["SAE J3016_202609", "sae"],
     ["SAE J3016", "sae"],
@@ -240,12 +240,27 @@ describe("parseId without a hint for sae, nema, calconnect and ansi ids (#253)",
     ["GB/T 20223-2006", "gb"],
     ["ANSI/AMCA 210-16", "amca"],
     ["ANSI X126.1997", "ieee"],
+    ["ASTM F1025 - 94(2011)", "astm"],
+    ["ASTM E3282 - 21", "astm"],
+    ["ASTM F1159 - 11", "astm"],
+    ["ASTM E736/E736M - 19", "astm"],
+    ["ASTM D5585 - 21", "astm"],
+    ["ASTM D197 - 87(2012)", "astm"],
+    ["ASTM D4175 - 20a", "astm"],
+    ["ASTM D4354 - 12", "astm"],
+    ["ASTM D8162 - 20a(2025)", "astm"],
+    ["ASTM D5585 - 11e1", "astm"],
+    ["ASTM D3988 - 05(2017)", "astm"],
+    ["ASTM F1858 - 98(2014)", "astm"],
+    ["ASTM D4175-20a", "astm"],
+    ["AAMI TIR30:2011", "aami"],
+    ["UL 62368-1", "ul"],
   ])("parses %s with the %s grammar", async (q, flavor) => {
     expect(await parseId(q)).toMatchObject({ ok: true, flavor });
   });
 
-  it("keeps no_grammar for a UL id", async () => {
-    expect(await parseId("UL 62368-1")).toEqual({ ok: false, reason: "no_grammar" });
+  it.each(["nonsense id 123", "zzzznotanidentifier", "ISO 9001:2015:2020", "x"])("keeps no_grammar for %s", async (q) => {
+    expect(await parseId(q)).toEqual({ ok: false, reason: "no_grammar" });
   });
 });
 
@@ -591,10 +606,10 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     }
   });
 
-  it("returns the publisher's row and the resold row, the publisher first (#333)", async () => {
-    const { status, body } = await resolve("q=ASTM%20D4175-20a");
+  it.each(["ASTM D4175-20a", "ASTM D4175 - 20a"])("returns the publisher's row and the resold row of %s, the publisher first (#333, #253)", async (q) => {
+    const { status, body } = await resolve(`q=${encodeURIComponent(q)}`);
     expect(status).toBe(200);
-    expect(body.parse_ok).toBe(true);
+    expect(body).toMatchObject({ parse_ok: true, flavor: "astm" });
     const order = body.candidates.map((c) => `${c.flavor} ${c.key}`);
     const publisher = order.indexOf("astm ASTM D4175-20A");
     const reseller = order.indexOf("bsi ASTM D4175 - 20a");
@@ -602,6 +617,45 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     expect(publisher).toBeGreaterThanOrEqual(0);
     expect(publisher).toBeLessThan(reseller);
     expect(body.candidates[publisher]!.score).toBeGreaterThan(body.candidates[reseller]!.score);
+  });
+
+  describe("candidates of the exact tier (#253)", () => {
+    beforeAll(async () => {
+      const rows = [
+        ["BS 3:1985", "bsi", 1985, "BS3:1985", "BS3"],
+        ["Handbook 3:1985", "bsi", 1985, "HANDBOOK3:1985", "BS3"],
+        ["NIST SP 800-219", "nist", 2022, "NISTSP800-219", "NISTSP800-219"],
+        ["NIST SP 800-219-draft", "nist", 2023, "NISTSP800-219-DRAFT", "NISTSP800-219"],
+        ["BS EN 60052:2002", "bsi", 2002, "BSENIEC60052:2002", "BSENIEC60052"],
+        ["EVS-EN 60052:2003", "evs", 2003, "EVS-EN60052:2003", "EVS-EN60052"],
+      ] as const;
+      for (const [key, flavor, year, norm, undated] of rows) {
+        await insertLaneRow(env.DB, { key, flavor, year, norm, undated, allParts: undated });
+      }
+    });
+
+    const exactKeys = async (query: string) => {
+      const { body } = await resolve(query);
+      return body.candidates.filter((c) => c.match === "exact").map((c) => c.key);
+    };
+
+    it.each([
+      ["q=BS%203%3A1985&flavor=bsi", "BS 3:1985"],
+      ["q=Handbook%203%3A1985&flavor=bsi", "Handbook 3:1985"],
+      ["q=NIST%20SP%20800-219", "NIST SP 800-219"],
+      ["q=NIST%20SP%20800-219-draft", "NIST SP 800-219-draft"],
+    ])("keeps a different document with the same render out of the tier: %s", async (query, key) => {
+      expect(await exactKeys(query)).toEqual([key]);
+    });
+
+    it("finds a row with the IEC spelling from an undated query without it", async () => {
+      const { body } = await resolve("q=BS%20EN%2060052");
+      expect(body.candidates[0]).toMatchObject({ key: "BS EN 60052:2002", match: "undated" });
+    });
+
+    it("finds a row without the IEC spelling from a dated query with it", async () => {
+      expect(await exactKeys("q=EVS-EN%20IEC%2060052%3A2003")).toEqual(["EVS-EN 60052:2003"]);
+    });
   });
 
   it("rejects a missing q and an unknown flavor with problem+json", async () => {

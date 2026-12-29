@@ -376,7 +376,8 @@ Latency budget: search (`/v3/documents`, `/v3/search`), `/v3/resolve` and
 `/v3/documents/{key}/timeline` must answer within 200 ms at p95 (#175). The daily
 `.github/workflows/latency-budget.yml` reads the p95 of the 200 answers of
 the last 24 hours per budgeted route. `tools/latency_budget.mjs` holds the
-budgets and judges the result. An over-budget route opens or updates the
+budgets and judges the result. The table also shows the share of the edge
+cache hits, which does not change the result. An over-budget route opens or updates the
 "fleet latency: over budget" issue. A run with every route in budget closes
 it. A route with fewer than 50 requests or no data in the window makes the
 run inconclusive, and the issue stays as it is. No data for every route

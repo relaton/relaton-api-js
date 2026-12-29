@@ -49,7 +49,8 @@ jobs:
           [[ "$HOURS" =~ ^[0-9]+$ ]] && [ "$HOURS" -ge 1 ] && [ "$HOURS" -le 168 ] || { echo "hours must be 1..168"; exit 1; }
           sql="SELECT index1 AS route,
                       quantileWeighted(0.95, double2, _sample_interval) AS p95,
-                      SUM(_sample_interval) AS requests
+                      SUM(_sample_interval) AS requests,
+                      sumIf(_sample_interval, blob5 = 'hit') AS edge_hits
                FROM relaton_api_requests
                WHERE index1 IN ('/v3/documents', '/v3/documents/:key/timeline', '/v3/resolve', '/v3/search')
                  AND double1 = 200

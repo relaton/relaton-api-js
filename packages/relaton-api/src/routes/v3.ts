@@ -12,6 +12,7 @@ import {
   parseDateBound,
   resolveAllPartsDocument,
   resolveDocumentByDateRange,
+  resolveUndatedDocument,
   type DateRange,
 } from "../lib/document_transforms";
 import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "../lib/import_status";
@@ -705,7 +706,45 @@ v3Routes.openapi(keyRoute, async (c) => {
         }
         if (!doc) {
           const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText), c.env.BUCKET);
-          if (!work) {
+          if (work) {
+            primaryFlavor = work.flavor;
+            if (requestedFlavor) {
+              doc = requestedFlavor === work.flavor ? work : await getRealization(c.env.DB, work.key, requestedFlavor, c.env.BUCKET);
+              if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${work.key}`);
+            } else {
+              doc = work;
+            }
+          } else {
+            // A bare (undated) key whose editions sit in the undated lane —
+            // a flavour whose records carry no undated identifier (GB) —
+            // answers as its newest edition (relaton-api-js#349); the
+            // undated transformation below serves the most-recent-reference
+            // form.
+            const undatedDoc = await resolveUndatedDocument(c.env.DB, keyText, requestedFlavor ?? null, c.env.BUCKET);
+            if (undatedDoc) {
+              primaryFlavor = undatedDoc.flavor;
+              doc = requestedFlavor && requestedFlavor !== undatedDoc.flavor
+                ? await getRealization(c.env.DB, undatedDoc.key, requestedFlavor, c.env.BUCKET)
+                : undatedDoc;
+              if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${undatedDoc.key}`);
+            }
+          }
+          if (!doc) {
+            // A bare code of a multi-part family whose records are all parts
+            // (GB/T 15843) answers as the family's all-parts aggregate
+            // (relaton-api-js#349).
+            const aggregate = await resolveAllPartsDocument(c.env.DB, keyText, c.env.BUCKET, {
+              flavorHint: requestedFlavor ?? null,
+            });
+            if (aggregate) {
+              doc = aggregate;
+              primaryFlavor = aggregate.flavor;
+              prefetchedExact = [];
+              variants.push("allparts");
+              xmlAvailable = false;
+            }
+          }
+          if (!doc) {
             // No dataset document: the remote cache may hold this identity
             // (and may fetch it now), else the key is unknown as before.
             const remote = await remoteDocumentResponse(
@@ -716,13 +755,6 @@ v3Routes.openapi(keyRoute, async (c) => {
             );
             if (remote) return remote;
             return problem(c, 404, "Not Found", `unknown key ${keyText}`);
-          }
-          primaryFlavor = work.flavor;
-          if (requestedFlavor) {
-            doc = requestedFlavor === work.flavor ? work : await getRealization(c.env.DB, work.key, requestedFlavor, c.env.BUCKET);
-            if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${work.key}`);
-          } else {
-            doc = work;
           }
         }
       }

@@ -219,7 +219,16 @@ async function rewriteDocid(
     const rebuilt = parsed.id.constructor.fromHash?.(hash);
     if (!rebuilt) return null;
     if (urn && typeof rebuilt.toUrn === "function") return rebuilt.toUrn();
-    return rebuilt.toHuman();
+    const human = rebuilt.toHuman();
+    if (mode === "allParts" && !/\s*\(all parts\)$/i.test(human)) {
+      // A flavour whose all-parts form is a wrapper class rather than a
+      // flag on the identifier — GB's GbAllPartsIdentifier — rebuilds to
+      // the bare document; take the suffix form through the grammar's
+      // own parse of it (relaton-api-js#349).
+      const allParts = await parseId(`${human} (all parts)`, flavor);
+      if (allParts.ok) return allParts.id.toHuman();
+    }
+    return human;
   } catch {
     return null;
   }
@@ -429,11 +438,42 @@ export async function isUndatedQuery(keyText: string, doc: StorageV2Doc): Promis
 
 // --- all-parts resolution --------------------------------------------------
 
+// The all-parts suffix: the gem's rendering "(all parts)" and the Chinese
+// citation form "（所有部分）" (full-width parentheses) / "(所有部分)"
+// (relaton-api-js#349).
+const ALL_PARTS_SUFFIX = /\s*(?:\(all parts\)|（所有部分）|\(所有部分\))\s*$/i;
+
 export function allPartsBaseOf(keyText: string): string | null {
-  const match = /^(.*?)\s*\(all parts\)\s*$/i.exec(keyText);
+  const match = ALL_PARTS_SUFFIX.exec(keyText);
   if (!match) return null;
-  const base = match[1]!.trim();
+  const base = keyText.slice(0, match.index).trim();
   return base.length ? base : null;
+}
+
+/** The newest edition a bare (undated) key names, from the undated lane, or
+ * null. A flavour whose records carry no undated identifier (GB) has its
+ * undated editions in `documents_search.undated_norm` only; the route then
+ * serves the most-recent-reference form through isUndatedQuery (the same
+ * shape ISO 9001 answers with, relaton-api-js#349). */
+export async function resolveUndatedDocument(
+  db: D1Database,
+  keyText: string,
+  flavorHint: string | null,
+  bucket: R2Bucket,
+): Promise<StorageV2Doc | null> {
+  const query = await parseId(keyText, flavorHint ?? undefined);
+  // Only a key that names no edition of its own: a dated key is an exact
+  // lookup (a 404 there is a real miss).
+  if (!query.ok || editionYearOf(query.id) != null) return null;
+  const lanes = await lanesFor(keyText, flavorHint);
+  if (!lanes.undated.length) return null;
+  const flavorClause = flavorHint ? ` AND flavor = ?${lanes.undated.length + 1}` : "";
+  const binds = flavorHint ? [...lanes.undated, flavorHint] : lanes.undated;
+  const row = await db.prepare(
+    `SELECT key FROM documents_search WHERE undated_norm IN (${placeholders(lanes.undated)})${flavorClause}
+     ORDER BY year DESC, key ASC LIMIT 1`,
+  ).bind(...binds).first<{ key: string }>();
+  return row ? getDocument(db, row.key, bucket) : null;
 }
 
 interface FamilyRow {

@@ -502,3 +502,69 @@ describe("GET /v3/documents/{key} undated keys (relaton-api-js#300)", () => {
     expect(body.docidentifier[0].content).toBe("ISO 19115-1");
   });
 });
+
+// --- GB undated / all-parts lookups (relaton-api-js#349) -------------------
+// GB records carry no undated identifier (ISO publishes "iso-undated"), and
+// the all-parts suffix is also cited in Chinese: GB/T 15843（所有部分）.
+
+const GB_DOC = (docid: string, year: number) => ({
+  id: docid.replace(/\W+/g, ""),
+  type: "standard",
+  schema_version: "v1.5.6",
+  title: [{ language: "zh", content: `标准 ${docid}`, type: "main" }],
+  docidentifier: [{ content: docid, type: "Chinese Standard", primary: true }],
+  date: [{ type: "published", at: `${year}-01-01` }],
+  language: ["zh"],
+});
+
+describe("GET /v3/documents/{key} GB undated and all-parts lookups (relaton-api-js#349)", () => {
+  beforeAll(async () => {
+    const res = await SELF.fetch("http://localhost/admin/ingest-v2/gb", auth({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        flavor: "gb",
+        repo: "relaton/relaton-data-gb",
+        final: true,
+        relatonVersion: "3.0.4",
+        rows: [
+          { key: "GB/T 21053-2007", file: "data/gb-t-21053-2007.yaml", data: GB_DOC("GB/T 21053-2007", 2007), keys: ["GB/T21053-2007"] },
+          { key: "GB/T 21053-2023", file: "data/gb-t-21053-2023.yaml", data: GB_DOC("GB/T 21053-2023", 2023), keys: ["GB/T21053-2023"] },
+          { key: "GB/T 15843.1-2017", file: "data/gb-t-15843-1-2017.yaml", data: GB_DOC("GB/T 15843.1-2017", 2017), keys: ["GB/T15843.1-2017"] },
+          { key: "GB/T 15843.1-2008", file: "data/gb-t-15843-1-2008.yaml", data: GB_DOC("GB/T 15843.1-2008", 2008), keys: ["GB/T15843.1-2008"] },
+          { key: "GB/T 15843.2-2017", file: "data/gb-t-15843-2-2017.yaml", data: GB_DOC("GB/T 15843.2-2017", 2017), keys: ["GB/T15843.2-2017"] },
+        ],
+        blobs: {},
+      }),
+    }));
+    expect(res.status).toBe(200);
+    await res.text();
+  });
+
+  it("answers a bare undated GB key with the most-recent-reference form", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents/GB%2FT%2021053");
+    expect(res.status).toBe(200);
+    const body = await res.json<Record<string, any>>();
+    expect(body.docidentifier[0]).toEqual({ content: "GB/T 21053", type: "Chinese Standard", primary: true });
+    expect(body.date).toBeUndefined();
+  });
+
+  it("answers the Chinese all-parts citation form with the aggregate", async () => {
+    const res = await SELF.fetch(`http://localhost/v3/documents/${encodeURIComponent("GB/T 15843（所有部分）")}`);
+    expect(res.status).toBe(200);
+    const body = await res.json<Record<string, any>>();
+    expect(body.docidentifier.map((d: any) => d.content)).toContain("GB/T 15843 (all parts)");
+  });
+
+  it("answers a bare multi-part family code with its all-parts aggregate", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents/GB%2FT%2015843");
+    expect(res.status).toBe(200);
+    const body = await res.json<Record<string, any>>();
+    expect(body.docidentifier.map((d: any) => d.content)).toContain("GB/T 15843 (all parts)");
+  });
+
+  it("still 404s an unknown GB key", async () => {
+    const res = await SELF.fetch("http://localhost/v3/documents/GB%2FT%2099999");
+    expect(res.status).toBe(404);
+  });
+});

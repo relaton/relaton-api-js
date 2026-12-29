@@ -12,15 +12,20 @@ export function rowsOf(answer) {
   return answer.data;
 }
 
+function edgeHitPercentOf(edgeHits, requests) {
+  const percent = Math.round((100 * Number(edgeHits)) / requests);
+  return Number.isFinite(percent) ? percent : null;
+}
+
 export function latencyVerdicts(rows, budgets = LATENCY_BUDGETS_MS, minRequests = MIN_REQUESTS) {
   return Object.entries(budgets).map(([route, budget]) => {
     const row = rows.find((candidate) => candidate.route === route);
-    if (!row) return { route, budget, p95: null, requests: 0, outcome: "no_data" };
+    if (!row) return { route, budget, p95: null, requests: 0, edgeHitPercent: null, outcome: "no_data" };
     const p95 = Math.round(Number(row.p95));
     const requests = Number(row.requests);
     if (row.p95 === null || !Number.isFinite(p95)) throw new Error(`unreadable p95 for ${route}: ${JSON.stringify(row.p95)}`);
     const outcome = requests < minRequests ? "too_few_requests" : p95 > budget ? "over" : "ok";
-    return { route, budget, p95, requests, outcome };
+    return { route, budget, p95, requests, edgeHitPercent: edgeHitPercentOf(row.edge_hits, requests), outcome };
   });
 }
 
@@ -36,9 +41,9 @@ export function budgetOutcome(verdicts) {
 }
 
 export function verdictTable(verdicts) {
-  const rows = verdicts.map(({ route, p95, budget, requests, outcome }) =>
-    `| \`${route}\` | ${p95 ?? "-"} | ${budget} | ${requests} | ${outcome} |`);
-  return ["| route | p95 (ms) | budget (ms) | requests | outcome |", "|---|---|---|---|---|", ...rows].join("\n");
+  const rows = verdicts.map(({ route, p95, budget, requests, edgeHitPercent, outcome }) =>
+    `| \`${route}\` | ${p95 ?? "-"} | ${budget} | ${requests} | ${edgeHitPercent === null ? "-" : `${edgeHitPercent}%`} | ${outcome} |`);
+  return ["| route | p95 (ms) | budget (ms) | requests | edge hits | outcome |", "|---|---|---|---|---|---|", ...rows].join("\n");
 }
 
 const EXIT_CODES = { in_budget: 0, over: 1, inconclusive: 3, no_data: 4 };

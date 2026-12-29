@@ -1,7 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
-import { getDocument, listFlavorKeys, resolveDocumentByKey, resolveDocumentKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
+import { getDocument, listFlavorKeys, resolveDocumentByKey, resolveDocumentKey, resolveFallbackDocumentKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
 import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
 import { AVAILABILITY_VALUES, accessLinksFor, availabilityFacet, availabilityOf } from "../lib/availability";
 import {
@@ -1236,31 +1236,27 @@ function lookupForms(reference: string): string[] {
   return [...new Set([norm, norm.replace(/-/g, "")])].filter((form) => form.length > 0);
 }
 
-async function resolveByLookupKeys(
-  db: D1Database,
-  references: string[],
-  timings?: PhaseTimings,
-): Promise<Map<string, GraphNode>> {
-  const out = new Map<string, GraphNode>();
-  const forms = [...new Set(references.flatMap(lookupForms))];
-  if (!forms.length) return out;
-  const byLookup = new Map<string, GraphNode>();
-  for (const chunk of bindChunks(forms)) {
-    const res = await db.prepare(
+type LookupRow = SearchRow & { lookup: string };
+
+function recordsByLookupKey(db: D1Database, references: string[]): D1PreparedStatement[] {
+  return bindChunks([...new Set(references.flatMap(lookupForms))]).map((forms) =>
+    db.prepare(
       `SELECT k.key AS lookup, s.key, s.flavor, s.docid, s.title, s.year
        FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
-       WHERE k.key IN (${placeholders(chunk)}) ORDER BY s.key`,
-    ).bind(...chunk).all<SearchRow & { lookup: string }>();
-    timings?.d1(res);
-    for (const row of res.results ?? []) {
-      if (!byLookup.has(row.lookup)) byLookup.set(row.lookup, graphNode(row));
-    }
+       WHERE k.key IN (${placeholders(forms)}) ORDER BY s.key`,
+    ).bind(...forms));
+}
+
+function addLookupMatches(resolved: Map<string, GraphNode>, references: string[], rows: LookupRow[]): void {
+  const byLookup = new Map<string, GraphNode>();
+  for (const row of rows) {
+    if (!byLookup.has(row.lookup)) byLookup.set(row.lookup, graphNode(row));
   }
   for (const reference of references) {
+    if (resolved.has(reference)) continue;
     const node = lookupForms(reference).map((form) => byLookup.get(form)).find(Boolean);
-    if (node) out.set(reference, node);
+    if (node) resolved.set(reference, node);
   }
-  return out;
 }
 
 function bindChunks(values: string[]): string[][] {
@@ -1297,18 +1293,29 @@ async function resolveDocids(
   const keyList = [...new Set(keys.filter((k) => k.length > 0))];
   const docidList = [...new Set(docids.filter((d) => d.length > 0))];
   if (!keyList.length && !docidList.length) return out;
-  const matches = await db.batch<SearchRow>([
+  const exactLookups = [
     ...bindChunks(keyList).map((chunk) => recordsByKey(db, chunk)),
     ...bindChunks(docidList).map((chunk) => recordsByPrimaryDocid(db, chunk)),
-  ]);
-  timings?.d1(matches);
+  ];
+  const results = await db.batch<SearchRow>([...exactLookups, ...recordsByLookupKey(db, docidList)]);
+  timings?.d1(results);
+  const matches = results.slice(0, exactLookups.length);
+  const lookupMatches = results.slice(exactLookups.length) as D1Result<LookupRow>[];
   const nodes = matches.flatMap((match) => match.results ?? []).map(graphNode);
   for (const node of nodes) out.set(node.key, node);
   for (const node of nodes) {
     if (node.docid && !out.has(node.docid)) out.set(node.docid, node);
   }
-  const unresolved = [...new Set([...keyList, ...docidList])].filter((reference) => !out.has(reference));
-  for (const [reference, node] of await resolveByLookupKeys(db, unresolved, timings)) out.set(reference, node);
+  addLookupMatches(out, docidList, lookupMatches.flatMap((match) => match.results ?? []));
+
+  const searched = new Set(docidList);
+  const unresolvedKeys = keyList.filter((key) => !out.has(key) && !searched.has(key));
+  const keyLookups = recordsByLookupKey(db, unresolvedKeys);
+  if (keyLookups.length) {
+    const keyMatches = await db.batch<LookupRow>(keyLookups);
+    timings?.d1(keyMatches);
+    addLookupMatches(out, unresolvedKeys, keyMatches.flatMap((match) => match.results ?? []));
+  }
   return out;
 }
 
@@ -1560,6 +1567,46 @@ v3Routes.openapi(searchRoute, async (c) => {
 // ordering live in lib/timeline; this handler only resolves the documents
 // at both ends of every edge.
 
+type TimelineRoot = { key: string; docid: string | null; year: number | null; title: string | null };
+type OutgoingRelation = { type: string; target: string };
+type IncomingRelation = { document: string; type: string };
+
+interface TimelineSource {
+  root: TimelineRoot;
+  outgoing: OutgoingRelation[];
+  incoming: IncomingRelation[];
+}
+
+async function timelineSourceOf(db: D1Database, key: string, timings: PhaseTimings): Promise<TimelineSource | null> {
+  const results = await db.batch([
+    db.prepare(
+      `SELECT d.key, s.docid, s.year, s.title
+       FROM documents_v2 AS d LEFT JOIN documents_search AS s ON s.key = d.key WHERE d.key = ?1`,
+    ).bind(key),
+    db.prepare("SELECT type, target FROM relations WHERE document = ?1").bind(key),
+    db.prepare(
+      `SELECT document, type FROM relations
+       WHERE target = (SELECT NULLIF(docid, '') FROM documents_search WHERE key = ?1)
+         OR target IN (SELECT key FROM doc_keys WHERE document = ?1)`,
+    ).bind(key),
+  ]);
+  timings.d1(results);
+  const root = results[0]?.results?.[0] as TimelineRoot | undefined;
+  if (!root) return null;
+  return {
+    root,
+    outgoing: (results[1]?.results ?? []) as OutgoingRelation[],
+    incoming: (results[2]?.results ?? []) as IncomingRelation[],
+  };
+}
+
+async function findTimelineSource(db: D1Database, keyText: string, timings: PhaseTimings): Promise<TimelineSource | null> {
+  const direct = await timelineSourceOf(db, keyText, timings);
+  if (direct) return direct;
+  const record = await resolveFallbackDocumentKey(db, keyText, normKey(keyText), timings);
+  return record ? timelineSourceOf(db, record.key, timings) : null;
+}
+
 const timelineRoute = createRoute({
   method: "get",
   path: "/v3/documents/{key}/timeline",
@@ -1588,37 +1635,16 @@ v3Routes.openapi(timelineRoute, async (c) => {
   } catch { /* cache unavailable in this runtime — answer from D1 */ }
 
   const timings = timingsFor(c.req.raw);
-  const doc = await timings.measure("document", () =>
-    resolveDocumentKey(c.env.DB, keyText, normKey(keyText), timings));
-  if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
+  const source = await timings.measure("document", () => findTimelineSource(c.env.DB, keyText, timings));
+  if (!source) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
-  const { row, docid, out, inc } = await timings.measure("relations", async () => {
-    const root = await c.env.DB.prepare(
-      "SELECT docid, year, title FROM documents_search WHERE key = ?",
-    ).bind(doc.key).all<{ docid: string | null; year: number | null; title: string | null }>();
-    timings.d1(root);
-    const rootRow = root.results?.[0];
-    const rootDocid = rootRow?.docid ?? "";
-    const edges = await c.env.DB.batch([
-      c.env.DB.prepare("SELECT type, target FROM relations WHERE document = ?").bind(doc.key),
-      incomingRelations(c.env.DB, doc.key, rootDocid),
-    ]);
-    timings.d1(edges);
-    return { row: rootRow, docid: rootDocid, out: edges[0], inc: edges[1] };
-  });
-  const outRel = (out?.results ?? []) as { type: string; target: string }[];
-  const incRel = (inc?.results ?? []) as { document: string; type: string }[];
-
-  const references = [...outRel.map((r) => r.target), ...incRel.map((r) => r.document)];
-  const nodes = await timings.measure("nodes", () => resolveDocids(c.env.DB, references, references, timings));
-  const rootNode: TimelineNode = {
-    key: doc.key,
-    docid,
-    year: row?.year ?? null,
-    title: row?.title ?? null,
-  };
-  const events = buildTimeline(rootNode, outRel, incRel, nodes);
-  const res = c.json({ root: { key: doc.key }, count: events.length, events }, 200, {
+  const { root, outgoing, incoming } = source;
+  const targets = outgoing.map((relation) => relation.target);
+  const references = [...targets, ...incoming.map((relation) => relation.document)];
+  const nodes = await timings.measure("nodes", () => resolveDocids(c.env.DB, references, targets, timings));
+  const rootNode: TimelineNode = { key: root.key, docid: root.docid ?? "", year: root.year, title: root.title };
+  const events = buildTimeline(rootNode, outgoing, incoming, nodes);
+  const res = c.json({ root: { key: root.key }, count: events.length, events }, 200, {
     "Cache-Control": LIST_CACHE,
     "X-Relaton-Cache": "miss",
     "Server-Timing": timings.serverTiming(),

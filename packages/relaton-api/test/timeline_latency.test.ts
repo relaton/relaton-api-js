@@ -35,6 +35,7 @@ const SEED_RECORDS: SeedRecord[] = [
   {
     key: "ISO 100",
     docid: "ISO 100:2020",
+    lookupKeys: ["ISO100"],
     obsoletes: ["ISO 101", "ISO 102:2019", "ISO 103 (2018)", "ISO 104 SECONDARY", "ISO 105", "NOT STORED 1"],
   },
   { key: "ISO 101", docid: "ISO 101:2019" },
@@ -130,7 +131,7 @@ describe("timeline related records", () => {
 
   it("names the phases of the answer in Server-Timing", async () => {
     const res = await SELF.fetch(timelineUrl("ISO 100", "?case=phases"));
-    expect(res.headers.get("Server-Timing")).toMatch(/document;dur=.*relations;dur=.*nodes;dur=.*d1;dur=/);
+    expect(res.headers.get("Server-Timing")).toMatch(/document;dur=.*nodes;dur=.*d1;dur=/);
   });
 
   it("resolves a target by key, by primary docid and by lookup key", async () => {
@@ -164,9 +165,71 @@ describe("timeline related records", () => {
     expect(keys).toEqual(Array.from({ length: MANY_REFERENCES }, (_, index) => `UNRELATED ${index + 1}`).sort());
   });
 
+  it("does not relate a record without a docid to the relations without a target", async () => {
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO relations (document, type, target) VALUES ('ISO 101', 'obsoletes', '')"),
+      env.DB.prepare(`INSERT INTO documents_v2 (key, flavor, file, data, indexed_at)
+        VALUES ('NO DOCID', 'iso', 'data/no-docid', '{}', '2026-01-01')`),
+    ]);
+    const { events } = await timelineOf("NO DOCID", "?case=no-docid");
+    expect(events.map((event) => event.direction)).toEqual(["self"]);
+  });
+
   it("resolves the in-direction edge", async () => {
     const { events } = await timelineOf("ISO 102", "?case=incoming");
     expect(events.filter((event) => event.direction === "in").map((event) => event.key)).toEqual(["ISO 100"]);
+  });
+});
+
+class RoundTripCounter {
+  roundTrips = 0;
+
+  constructor(private readonly database: D1Database) {}
+
+  prepare(sql: string): D1PreparedStatement {
+    return this.counted(this.database.prepare(sql));
+  }
+
+  batch(statements: D1PreparedStatement[]): Promise<D1Result[]> {
+    this.roundTrips++;
+    return this.database.batch(statements.map((statement) => this.originals.get(statement) ?? statement));
+  }
+
+  private readonly originals = new Map<D1PreparedStatement, D1PreparedStatement>();
+
+  private counted(statement: D1PreparedStatement): D1PreparedStatement {
+    const wrapper = {
+      bind: (...values: unknown[]) => this.counted(statement.bind(...values)),
+      all: () => { this.roundTrips++; return statement.all(); },
+      first: () => { this.roundTrips++; return statement.first(); },
+    } as unknown as D1PreparedStatement;
+    this.originals.set(wrapper, statement);
+    return wrapper;
+  }
+}
+
+describe("timeline round trips to D1", () => {
+  async function roundTripsOf(key: string): Promise<{ status: number; roundTrips: number; root?: string }> {
+    const database = new RoundTripCounter(env.DB);
+    const res = await createApp({}).request(timelineUrl(key, `?case=trips-${encodeURIComponent(key)}`), {}, { ...env, DB: database });
+    const body = await res.json<Partial<TimelineBody>>();
+    return { status: res.status, roundTrips: database.roundTrips, root: body.root?.key };
+  }
+
+  it("needs two for an exact key, also with targets that match no record", async () => {
+    expect(await roundTripsOf("ISO 100")).toEqual({ status: 200, roundTrips: 2, root: "ISO 100" });
+  });
+
+  it("needs one for a record without relations", async () => {
+    expect(await roundTripsOf("ISO 104")).toEqual({ status: 200, roundTrips: 1, root: "ISO 104" });
+  });
+
+  it("needs two more for a lookup key", async () => {
+    expect(await roundTripsOf("iso 100")).toEqual({ status: 200, roundTrips: 4, root: "ISO 100" });
+  });
+
+  it("needs two for an unknown key", async () => {
+    expect(await roundTripsOf("NOPE 998")).toMatchObject({ status: 404, roundTrips: 2 });
   });
 });
 

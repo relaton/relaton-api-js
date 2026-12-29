@@ -8,7 +8,7 @@ const budgets = { "/v3/documents": 200, "/v3/resolve": 200 };
 test("a route under its budget passes", () => {
   const verdicts = latencyVerdicts([{ route: "/v3/resolve", p95: "120", requests: "500" }], budgets, 50);
   assert.deepEqual(verdicts.find((verdict) => verdict.route === "/v3/resolve"), {
-    route: "/v3/resolve", budget: 200, p95: 120, requests: 500, outcome: "ok",
+    route: "/v3/resolve", budget: 200, p95: 120, requests: 500, edgeHitPercent: null, outcome: "ok",
   });
 });
 
@@ -67,9 +67,27 @@ test("rowsOf rejects an answer without a data array", () => {
   assert.throws(() => rowsOf({ errors: ["bad query"] }), /no data array/);
 });
 
+test("the edge hits are a share of the requests", () => {
+  const [verdict] = latencyVerdicts([{ route: "/v3/resolve", p95: 90, requests: "200", edge_hits: "50" }], { "/v3/resolve": 200 }, 50);
+  assert.equal(verdict.edgeHitPercent, 25);
+  assert.match(verdictTable([verdict]), /^\| `\/v3\/resolve` \| 90 \| 200 \| 200 \| 25% \| ok \|$/m);
+});
+
+test("the edge hits do not change the outcome", () => {
+  const row = { route: "/v3/resolve", p95: 250, requests: 200 };
+  const outcomes = ["0", "200", undefined].map((edge_hits) =>
+    latencyVerdicts([{ ...row, edge_hits }], { "/v3/resolve": 200 }, 50)[0].outcome);
+  assert.deepEqual(outcomes, ["over", "over", "over"]);
+});
+
+test("the workflow reads the edge hits", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/latency-budget.yml", import.meta.url), "utf8");
+  assert.match(workflow, /blob5 = 'hit'.* AS edge_hits/);
+});
+
 test("verdictTable renders one markdown row per budgeted route", () => {
   const table = verdictTable(latencyVerdicts([{ route: "/v3/resolve", p95: 250, requests: 60 }], budgets, 50));
-  assert.match(table, /^\| route \| p95 \(ms\) \| budget \(ms\) \| requests \| outcome \|$/m);
-  assert.match(table, /^\| `\/v3\/resolve` \| 250 \| 200 \| 60 \| over \|$/m);
-  assert.match(table, /^\| `\/v3\/documents` \| - \| 200 \| 0 \| no_data \|$/m);
+  assert.match(table, /^\| route \| p95 \(ms\) \| budget \(ms\) \| requests \| edge hits \| outcome \|$/m);
+  assert.match(table, /^\| `\/v3\/resolve` \| 250 \| 200 \| 60 \| - \| over \|$/m);
+  assert.match(table, /^\| `\/v3\/documents` \| - \| 200 \| 0 \| - \| no_data \|$/m);
 });

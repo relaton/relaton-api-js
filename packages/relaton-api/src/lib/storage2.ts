@@ -310,8 +310,16 @@ export async function resolveDocumentKey(
   const direct = await db.prepare("SELECT key, flavor FROM documents_v2 WHERE key = ?1")
     .bind(keyText).all<Pick<DocRow, "key" | "flavor">>();
   timings?.d1(direct);
-  if (direct.results?.[0]) return direct.results[0];
+  return direct.results?.[0] ?? resolveFallbackDocumentKey(db, keyText, norm, timings);
+}
 
+/** The fallback half of `resolveDocumentKey`, for a caller that already knows that `keyText` is not a record key. */
+export async function resolveFallbackDocumentKey(
+  db: D1Database,
+  keyText: string,
+  norm: string,
+  timings?: PhaseTimings,
+): Promise<Pick<DocRow, "key" | "flavor"> | null> {
   const matches = await db.batch<Pick<DocRow, "key" | "flavor">>(
     fallbackLookups(db, ALIASED_KEY_COLUMNS, keyText, norm, null),
   );

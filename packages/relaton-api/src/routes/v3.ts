@@ -1,7 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
-import { getDocument, listFlavorKeys, resolveDocumentByKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
+import { getDocument, listFlavorKeys, resolveDocumentByKey, resolveDocumentKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
 import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
 import { AVAILABILITY_VALUES, accessLinksFor, availabilityFacet, availabilityOf } from "../lib/availability";
 import {
@@ -1351,7 +1351,7 @@ v3Routes.openapi(graphRoute, async (c) => {
   const { key } = c.req.valid("param");
   const { depth, types } = c.req.valid("query");
   const keyText = decodeURIComponent(key);
-  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null, c.env.BUCKET);
+  const doc = await resolveDocumentKey(c.env.DB, keyText, normKey(keyText));
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const docid = (await c.env.DB.prepare(
@@ -1372,7 +1372,7 @@ v3Routes.openapi(graphRoute, async (c) => {
 v3Routes.openapi(chainRoute, async (c) => {
   const { key } = c.req.valid("param");
   const keyText = decodeURIComponent(key);
-  const doc = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null, c.env.BUCKET);
+  const doc = await resolveDocumentKey(c.env.DB, keyText, normKey(keyText));
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const docid = (await c.env.DB.prepare(
@@ -1557,7 +1557,7 @@ v3Routes.openapi(timelineRoute, async (c) => {
 
   const timings = timingsFor(c.req.raw);
   const doc = await timings.measure("document", () =>
-    resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), null, c.env.BUCKET, timings));
+    resolveDocumentKey(c.env.DB, keyText, normKey(keyText), timings));
   if (!doc) return problem(c, 404, "Not Found", `unknown key ${keyText}`);
 
   const { row, docid, out, inc } = await timings.measure("relations", async () => {

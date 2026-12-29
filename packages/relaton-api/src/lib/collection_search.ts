@@ -1,5 +1,6 @@
 import type { SearchRow } from "./storage2";
 import type { PhaseTimings } from "./timing";
+import { RARE_TRIGRAM_COUNT, rarestTrigrams } from "./rare_trigrams.ts";
 
 export const TRIGRAM_LENGTH = 3;
 
@@ -30,6 +31,43 @@ export function trigramPhrase(q: string): string {
   return `{docid title}: ${ftsPhrase(q)}`;
 }
 
+function isAscii(text: string): boolean {
+  return !/[^\x00-\x7F]/.test(text);
+}
+
+export interface TextMatch {
+  expression: string;
+  verifiedText: string | null;
+}
+
+/**
+ * How the trigram index finds the records with `q` in the primary docid or
+ * the main title. FTS5 reads the full posting list of each trigram of a
+ * phrase, and those pages are usually cold. A long ASCII query thus uses only
+ * its rarest trigrams. They can also match other records, so the caller must
+ * test `verifiedText` on each row.
+ */
+export function textMatchOf(rawQuery: string): TextMatch {
+  const q = withoutControlCharacters(rawQuery);
+  const isLong = q.length >= TRIGRAM_LENGTH + RARE_TRIGRAM_COUNT;
+  if (!isLong || !isAscii(q)) return { expression: trigramPhrase(q), verifiedText: null };
+  const trigrams = rarestTrigrams(q).map(ftsPhrase);
+  return { expression: `{docid title}: (${trigrams.join(" AND ")})`, verifiedText: q.toLowerCase() };
+}
+
+function containsText(alias: string, lowerCasedTextBind: string): string {
+  return `(instr(lower(${alias}.docid), ${lowerCasedTextBind}) > 0 OR instr(lower(${alias}.title), ${lowerCasedTextBind}) > 0)`;
+}
+
+/**
+ * False when the fuzzy lane can only repeat the records of a short first
+ * page: a `norm` has no spaces, so a query with a space matches only the
+ * docid and the title, which the text search already covers.
+ */
+export function canFuzzyLaneAddRecords(q: string, cursor: string | null): boolean {
+  return q.length >= TRIGRAM_LENGTH && (cursor !== null || !q.includes(" "));
+}
+
 export function textCondition(rawQuery: string, bind: (value: string | number) => string, alias = "s"): string {
   const q = withoutControlCharacters(rawQuery);
   if ([...q].length >= TRIGRAM_LENGTH) {
@@ -44,14 +82,24 @@ export function textCondition(rawQuery: string, bind: (value: string | number) =
  * more characters goes through the trigram index on the primary docid and the
  * main title. The `+` keeps the plan in key order: SQLite collects the
  * matching rowids once, walks the key index, and stops at the page limit,
- * so neither a rare term nor a common term fetches and sorts every row.
+ * so neither a rare term nor a common term fetches and sorts every row. With
+ * a flavor, the planner can still choose the key index of all flavors, so the
+ * query names the flavor index.
  */
 export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery {
   const conditions: string[] = [];
   const binds: (string | number)[] = [];
   const bind = (value: string | number): string => `?${binds.push(value)}`;
 
-  conditions.push(textCondition(filters.q, bind));
+  if ([...withoutControlCharacters(filters.q)].length < TRIGRAM_LENGTH) {
+    conditions.push(textCondition(filters.q, bind));
+  } else {
+    const match = textMatchOf(filters.q);
+    conditions.push(
+      `+s.rowid IN (SELECT rowid FROM documents_search_trigram WHERE documents_search_trigram MATCH ${bind(match.expression)})`,
+    );
+    if (match.verifiedText !== null) conditions.push(containsText("s", bind(match.verifiedText)));
+  }
   if (filters.cursor) conditions.push(`s.key > ${bind(filters.cursor)}`);
   if (filters.flavor) conditions.push(`s.flavor = ${bind(filters.flavor)}`);
   if (filters.year) conditions.push(`s.year = ${bind(filters.year)}`);
@@ -59,28 +107,20 @@ export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery 
   if (filters.status) conditions.push(`s.status = ${bind(filters.status)}`);
 
   return {
-    sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s
+    sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s${filters.flavor ? " INDEXED BY idx_ds_flavor_key" : ""}
      WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`,
     binds,
   };
 }
 
 // D1 caps a statement at 100 bound parameters; a chunk of 80 rowids
-// leaves room for the cursor and the four filters.
+// leaves room for the cursor, the four filters and the text.
 const ROWID_CHUNK = 80;
-const ADAPTIVE_FETCH_MAX = 1000;
-// The bounded key-order LIKE scan's row window. A dense term fills its
+const ADAPTIVE_FETCH_MAX = 2000;
+// The bounded key-order scan's row window. A dense term fills its
 // page well inside it; a sparse term reads at most this many rows and
 // falls through to the trigram lanes.
 const KEY_SCAN_ROWS = 4000;
-
-function isAscii(text: string): boolean {
-  return !/[^\x00-\x7F]/.test(text);
-}
-
-function likePattern(text: string): string {
-  return `%${text.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
-}
 
 function filterConditions(
   filters: CollectionTextFilters,
@@ -123,14 +163,14 @@ export function collectionFuzzyQuery(q: string, limit: number): BoundQuery {
 
 /**
  * The dense-query fast path (relaton-api-js#295): walk documents_search in
- * key order and test the substring with LIKE. SQLite streams the bounded
+ * key order and test the substring with instr. SQLite streams the bounded
  * subquery, so a common term stops as soon as the page fills; a sparse term
  * reads at most `maxRows` rows and returns a short page, and the caller then
- * runs the trigram lanes. LIKE is ASCII case-insensitive, like the short-q
- * fallback in textCondition; the caller restricts this path to ASCII
+ * runs the trigram lanes. D1 rejects a LIKE pattern longer than 50 bytes, and
+ * instr has no such limit. lower() folds ASCII only; the caller restricts this path to ASCII
  * queries because the trigram tokenizer folds Unicode too.
  */
-export function collectionLikeScanQuery(
+export function collectionScanQuery(
   filters: Pick<CollectionTextFilters, "q" | "cursor" | "limit">,
   maxRows: number,
 ): BoundQuery {
@@ -139,14 +179,14 @@ export function collectionLikeScanQuery(
   const inner: string[] = [];
   if (filters.cursor) inner.push(`key > ${bind(filters.cursor)}`);
   const maxRowsBind = bind(maxRows);
-  const patternBind = bind(likePattern(withoutControlCharacters(filters.q)));
+  const textBind = bind(withoutControlCharacters(filters.q).toLowerCase());
   const limitBind = bind(filters.limit + 1);
   const innerWhere = inner.length ? `WHERE ${inner.join(" AND ")}` : "";
   return {
     sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM (
        SELECT key, flavor, file, docid, title FROM documents_search ${innerWhere} ORDER BY key LIMIT ${maxRowsBind}
      ) s
-     WHERE (s.docid LIKE ${patternBind} ESCAPE '\\' OR s.title LIKE ${patternBind} ESCAPE '\\')
+     WHERE ${containsText("s", textBind)}
      ORDER BY s.key LIMIT ${limitBind}`,
     binds,
   };
@@ -161,6 +201,8 @@ export function collectionRowidFetchQuery(rowids: number[], filters: CollectionT
   const bind = (value: string | number): string => `?${binds.push(value)}`;
   const idPlaceholders = rowids.map((id) => bind(id)).join(", ");
   const conditions = [`s.rowid IN (${idPlaceholders})`, ...filterConditions(filters, bind)];
+  const { verifiedText } = textMatchOf(filters.q);
+  if (verifiedText !== null) conditions.push(containsText("s", bind(verifiedText)));
   return {
     sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s
       WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`,
@@ -171,15 +213,15 @@ export function collectionRowidFetchQuery(rowids: number[], filters: CollectionT
 /**
  * Adaptive collection search (relaton-api-js#246, #295):
  * - Short (<3 chars): LIKE fallback through collectionTextQuery.
- * - ASCII queries without filters batch a bounded key-order LIKE scan with
+ * - ASCII queries without filters batch a bounded key-order scan with
  *   the trigram rowid probe: a dense term fills the page in key order without
  *   walking the trigram index; a short page falls through to the lanes below.
- *   Non-ASCII queries and filtered queries keep the trigram lanes only (LIKE
+ *   Non-ASCII queries and filtered queries keep the trigram lanes only (lower()
  *   folds ASCII only; filters need the projection columns).
- * - Rare/normal terms (<= 1000 trigram hits): fetch the probe's rowids in
+ * - Rare/normal terms (<= 2000 trigram hits): fetch the probe's rowids in
  *   chunks (one D1 batch), key-sorted per chunk and merged; no second trigram
  *   MATCH runs.
- * - Very common terms (>=1001 hits, e.g. "ISO"): fall back to
+ * - Very common terms (>=2001 hits, e.g. "ISO"): fall back to
  *   collectionTextQuery's +s.rowid key-order walk.
  */
 export async function searchCollectionByText(
@@ -198,15 +240,15 @@ export async function searchCollectionByText(
     return rowsOf(db.prepare(query.sql).bind(...query.binds));
   }
 
-  const phrase = trigramPhrase(q);
+  const { expression } = textMatchOf(q);
   const probeSql = `SELECT rowid FROM documents_search_trigram
        WHERE documents_search_trigram MATCH ?1 LIMIT ?2`;
-  const probeOf = (statement: D1PreparedStatement) => statement.bind(phrase, ADAPTIVE_FETCH_MAX + 1);
+  const probeOf = (statement: D1PreparedStatement) => statement.bind(expression, ADAPTIVE_FETCH_MAX + 1);
 
   let probe: D1Result<{ rowid: number }> | undefined;
   const hasFilters = Boolean(filters.flavor || filters.year || filters.doctype || filters.status);
   if (!hasFilters && isAscii(q)) {
-    const scan = collectionLikeScanQuery({ q, cursor: filters.cursor, limit: filters.limit }, KEY_SCAN_ROWS);
+    const scan = collectionScanQuery({ q, cursor: filters.cursor, limit: filters.limit }, KEY_SCAN_ROWS);
     const batchRes = await db.batch([
       db.prepare(scan.sql).bind(...scan.binds),
       probeOf(db.prepare(probeSql)),

@@ -244,6 +244,38 @@ export interface SearchRow {
   title?: string | null;
 }
 
+const ALIASED_DOC_COLUMNS = "d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at";
+const ALIASED_KEY_COLUMNS = "d.key, d.flavor";
+
+// On miss, run all fallback lookups in a single D1 batch instead of 4-8
+// sequential round-trips (relaton-api-js#214).
+function fallbackLookups(
+  db: D1Database,
+  columns: string,
+  keyText: string,
+  norm: string,
+  slugRender: string | null,
+): D1PreparedStatement[] {
+  const byKey = (key: string) =>
+    db.prepare(`SELECT ${columns} FROM documents_v2 AS d WHERE d.key = ?1`).bind(key);
+  const byLookupKey = (lookupKey: string) => [...new Set([lookupKey, lookupKey.replace(/-/g, "")])].map((form) =>
+    db.prepare(
+      `SELECT ${columns}
+       FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
+       WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
+    ).bind(form));
+  const byIdentifier = (identifier: string) =>
+    db.prepare(
+      `SELECT ${columns}
+       FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key
+       WHERE i.raw = ?1 ORDER BY i.is_primary DESC, d.key DESC LIMIT 1`,
+    ).bind(identifier);
+
+  const lookups = [...byLookupKey(norm), byIdentifier(keyText)];
+  if (slugRender) lookups.push(byKey(slugRender), ...byLookupKey(normKeyOf(slugRender)), byIdentifier(slugRender));
+  return lookups;
+}
+
 export async function resolveDocumentByKey(
   db: D1Database,
   keyText: string,
@@ -256,68 +288,35 @@ export async function resolveDocumentByKey(
   const direct = await getDocument(db, keyText, bucket, timings);
   if (direct) return direct;
 
-  // On miss, run all fallback lookups in a single D1 batch instead of 4-8
-  // sequential round-trips (relaton-api-js#214).
-  const noHyphen = norm.replace(/-/g, "");
-  const stmts: D1PreparedStatement[] = [
-    db.prepare(
-      `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
-       FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
-       WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
-    ).bind(norm),
-  ];
-  if (noHyphen !== norm) {
-    stmts.push(
-      db.prepare(
-        `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
-         FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
-         WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
-      ).bind(noHyphen),
-    );
-  }
-  stmts.push(
-    db.prepare(
-      `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
-       FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key
-       WHERE i.raw = ?1 ORDER BY i.is_primary DESC, d.key DESC LIMIT 1`,
-    ).bind(keyText),
-  );
-  if (slugRender) {
-    const slugNorm = normKeyOf(slugRender);
-    const slugNoHyphen = slugNorm.replace(/-/g, "");
-    stmts.push(
-      db.prepare("SELECT key, flavor, file, data, digest, indexed_at FROM documents_v2 WHERE key = ?1").bind(slugRender),
-      db.prepare(
-        `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
-         FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
-         WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
-      ).bind(slugNorm),
-    );
-    if (slugNoHyphen !== slugNorm) {
-      stmts.push(
-        db.prepare(
-          `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
-           FROM documents_v2 AS d JOIN doc_keys AS k ON k.document = d.key
-           WHERE k.key = ?1 ORDER BY d.key LIMIT 1`,
-        ).bind(slugNoHyphen),
-      );
-    }
-    stmts.push(
-      db.prepare(
-        `SELECT d.key, d.flavor, d.file, d.data, d.digest, d.indexed_at
-         FROM documents_v2 AS d JOIN identifiers AS i ON i.document = d.key
-         WHERE i.raw = ?1 ORDER BY i.is_primary DESC, d.key DESC LIMIT 1`,
-      ).bind(slugRender),
-    );
-  }
-
-  const results = await db.batch<DocRow>(stmts);
+  const results = await db.batch<DocRow>(fallbackLookups(db, ALIASED_DOC_COLUMNS, keyText, norm, slugRender));
   timings?.d1(results);
   for (const res of results) {
     const doc = await docOf(bucket, res.results?.[0]);
     if (doc) return doc;
   }
   return null;
+}
+
+/**
+ * The key and flavor of the record that `resolveDocumentByKey` finds, without
+ * the read of its body. A record with a missing body still resolves.
+ */
+export async function resolveDocumentKey(
+  db: D1Database,
+  keyText: string,
+  norm: string,
+  timings?: PhaseTimings,
+): Promise<Pick<DocRow, "key" | "flavor"> | null> {
+  const direct = await db.prepare("SELECT key, flavor FROM documents_v2 WHERE key = ?1")
+    .bind(keyText).all<Pick<DocRow, "key" | "flavor">>();
+  timings?.d1(direct);
+  if (direct.results?.[0]) return direct.results[0];
+
+  const matches = await db.batch<Pick<DocRow, "key" | "flavor">>(
+    fallbackLookups(db, ALIASED_KEY_COLUMNS, keyText, norm, null),
+  );
+  timings?.d1(matches);
+  return matches.find((match) => match.results?.[0])?.results[0] ?? null;
 }
 
 export async function searchCollectionPages(

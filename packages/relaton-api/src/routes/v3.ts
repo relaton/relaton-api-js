@@ -36,6 +36,7 @@ import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
 import { canFuzzyLaneAddRecords, collectionFuzzyQuery, ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
 import { recordGrammarMiss } from "../lib/obs";
+import { datasetHorizon, horizonHeaders } from "../lib/dataset_horizon";
 import { readRemoteDocument, REMOTE_RETRY_AFTER_SECONDS, REMOTE_UNAVAILABLE_PROBLEM_TYPE } from "../remote/read";
 import { CITE_STYLES, isCiteStyle, renderCitation } from "../lib/cite";
 import { MAX_REFERENCES, reportMarkdown, splitReferences, validateReferences } from "../lib/validate";
@@ -241,7 +242,7 @@ const keyRoute = createRoute({
     200: { description: "The document in the negotiated representation: JSON (`application/json`, the default), Relaton XML (`application/relaton+xml`, `application/xml`), YAML (`application/yaml`, `application/x-yaml`), or a citation export — BibTeX (`application/x-bibtex`), RIS (`text/x-research-info-systems`), CSL-JSON (`application/vnd.citationstyles.csl+json`), also selectable with `?format=`. The response carries `Vary: Accept`; BibTeX/RIS/CSL-JSON set `Content-Disposition` as a download. The JSON representation carries `availability` — `open` | `preview` | `commercial` | `unknown`, the same flavour class the `/v3/documents/facets` facet and the `/v3/search` filter count — and `access`, the places the document can be obtained: the record's own normalised link (`role: publisher`, or `reseller` for a resold designation), any recorded preview link (`role: preview`), and the other realizations of the same work (co-publisher editions, and the authorised reseller's page for a resold designation, e.g. BSI's page for an ASTM work). A dataset document answers first; a key of a remote namespace (a DOI, behind the remote cache's allowlist) answers the item this API fetched, validated and stored from the upstream, with its provenance headers", content: { "*/*": { schema: z.any() } } },
     304: { description: "Not modified (ETag match)" },
     400: { description: "Invalid publication_date_before/after (not a valid YYYY-MM-DD date)", content: { "application/problem+json": { schema: z.any() } } },
-    404: { description: "Unknown key, unknown flavor realization, or no edition in the requested publication date range. A remote-cached key answers 404 here too — a source-confirmed miss, or a namespace this deployment does not parse", content: { "application/problem+json": { schema: z.any() } } },
+    404: { description: "Unknown key, unknown flavor realization, or no edition in the requested publication date range. An unknown key's 404 carries the dataset horizon of the key's flavor when it parses to one: `X-Relaton-Flavor`, `X-Relaton-Dataset-Last-Modified` (the flavor's last dataset commit), `X-Relaton-Dataset-Indexed-At`, and `X-Relaton-Negative: authoritative | provisional` — `authoritative` when the key is dated and its edition year predates the dataset horizon (the 404 is then `Cache-Control: public, max-age=300`), `provisional` otherwise; none of these on a remote-cache negative (`X-Relaton-Cache: negative`). A remote-cached key answers 404 here too — a source-confirmed miss, or a namespace this deployment does not parse", content: { "application/problem+json": { schema: z.any() } } },
     406: { description: "XML requested but no bibdata XML is stored (or the answer is a synthesized all-parts/undated/date-range representation), or an Accept header names only types this route cannot serve (anything outside application/relaton+xml, application/xml, application/yaml, application/x-yaml, application/x-bibtex, text/x-research-info-systems, application/vnd.citationstyles.csl+json, application/json)", content: { "application/problem+json": { schema: z.any() } } },
     503: { description: "The remote cache is enabled for this key's namespace, nothing is stored for it, and the upstream could not answer. Retry after Retry-After", content: { "application/problem+json": { schema: z.any() } } },
   },
@@ -754,7 +755,12 @@ v3Routes.openapi(keyRoute, async (c) => {
               requestedFlavor ?? null,
             );
             if (remote) return remote;
-            return problem(c, 404, "Not Found", `unknown key ${keyText}`);
+            // The miss is an answer about the dataset generation that
+            // answered, not a bare world-negative (relaton-api-js#354): the
+            // horizon headers say which generation and whether the dataset's
+            // holdings for the key's edition year are complete.
+            const horizon = await datasetHorizon(c.env.DB, keyText, requestedFlavor ?? null);
+            return problem(c, 404, "Not Found", `unknown key ${keyText}`, horizonHeaders(horizon));
           }
         }
       }

@@ -211,6 +211,17 @@ gh variable set RELATON_GEM --repo <org>/<repo> --body "git:https://github.com/r
 
 - Error semantics match the Ruby API: 400 missing `code`, 404 not found;
   any non-200 is a miss for gem clients.
+- Dataset horizon on an unknown key's 404 (relaton-api-js#354): a key no
+  dataset document answers carries `X-Relaton-Flavor`,
+  `X-Relaton-Dataset-Last-Modified` (the flavor's last dataset commit,
+  `flavors_v2.last_modified`), `X-Relaton-Dataset-Indexed-At`, and
+  `X-Relaton-Negative: authoritative | provisional`. `authoritative` means
+  the key is dated and its edition year is strictly before the horizon year
+  — the dataset's holdings for that year are complete — and only that 404
+  gets `Cache-Control: public, max-age=300`. Undated keys, keys in the
+  horizon year, keys that do not parse, and flavors with no `flavors_v2`
+  row are `provisional` (or carry no horizon headers). The remote-cache
+  negative keeps `X-Relaton-Cache: negative` and carries no horizon.
 - Identifier matching follows pubid semantics: query codes are
   canonicalized (update_codes rewrites, stages/supplements/directives
   grammar) before lookup, with copublisher and scope-wrapper fallbacks.

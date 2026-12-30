@@ -21,7 +21,10 @@
 // readers atomically.
 //
 // State machine (script settings var BLUEGREEN):
-//   off      single-database mode; promote refuses
+//   off      single-database mode: waves land in the live member, whichever
+//            database the binding names, and promote --require-armed refuses.
+//            `off` is also the state after a reclaim promotion: the fresh
+//            database serves while the old one stays dark for rollback.
 //   arming   the shadow database is being populated by full sweeps;
 //            promote refuses
 //   armed    the shadow covers live's corpus (arm verifies, for each
@@ -42,6 +45,9 @@
 //                              dark side was converged by hand)
 //   degrade                    set degraded (the workflow calls this when
 //                              a catch-up replay exhausts its retries)
+//   off                        set off: single-database mode on the database
+//                              the binding already names (after a reclaim
+//                              promotion, the fresh live database)
 //   deploy <src> <dst>         deploy this checkout's code with the lane
 //                              that the settings name, under the lane lock
 //   config <src> <dst> [--shadow]
@@ -65,7 +71,7 @@ export const STATE_VARS = { live: "LIVE_DB_ID", state: "BLUEGREEN" } as const;
 /** The Worker var that names the commit whose code is deployed. */
 export const DEPLOYED_SHA_VAR = "DEPLOYED_SHA";
 
-/** The database that holds the lane lock: a fixed name, whichever side is live. */
+/** The lane lock database: api-relaton-org while it exists, else the surviving member of the pair. */
 const LANE_LOCK_DATABASE = "api-relaton-org";
 
 export type CfEnv = { CLOUDFLARE_ACCOUNT_ID?: string; CLOUDFLARE_API_TOKEN?: string };
@@ -406,7 +412,10 @@ async function mutateViaDeploy(
     }
   };
   if (!opts.lockOwner) return mutate();
-  const lockDatabase = pair.find((db) => db.name === LANE_LOCK_DATABASE)!;
+  // The lock lives in api-relaton-org while that database exists; once the
+  // old database is deleted after a reclaim, the surviving member (the
+  // former shadow) carries it.
+  const lockDatabase = pair.find((db) => db.name === LANE_LOCK_DATABASE) ?? pair[0]!;
   const query: LockQuery = (sql, params) => queryDb(fetchApi, accountId, lockDatabase.uuid, sql, params, []);
   return withLaneLock(
     query,

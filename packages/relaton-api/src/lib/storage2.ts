@@ -115,17 +115,22 @@ export function projectTitles(data: Record<string, unknown>): { lang: string | n
     .filter((t): t is { lang: string | null; type: string; text: string } => t.text !== "");
 }
 
-// The `titles` projection rows, with relaton's duplicate main-title spelling
-// collapsed (relaton-api-js#355): serialized records carry both a `title-main`
-// and a `main` title with the same text and language, and the projection table
-// needs one row (the `main` one; a `title-main` without a matching `main` row
-// is kept). `titles` is read by the collection `q`/`title` filters and the
-// `type = 'main'` lookup only, both unaffected by the collapse.
-export function projectTitleRows(data: Record<string, unknown>): { lang: string | null; type: string | null; text: string }[] {
-  const titles = projectTitles(data);
-  const mainKey = (t: { lang: string | null; text: string }) => `${t.lang ?? ""}\u0000${t.text}`;
-  const mains = new Set(titles.filter((t) => t.type === "main").map(mainKey));
-  return titles.filter((t) => t.type !== "title-main" || !mains.has(mainKey(t)));
+const OTHER_TITLES_SEPARATOR = "\n";
+
+/**
+ * The titles of a document that its shown title does not hold, one on each
+ * line, or an empty text. A title that is a part of a kept title is left out, because
+ * a substring search finds it there. The order of the input has no effect.
+ */
+export function otherTitlesOf(titles: { text: string }[], shownTitle: string | null): string {
+  const texts = titles
+    .map((title) => title.text.replace(/\s+/g, " ").trim())
+    .sort((a, b) => b.length - a.length || (a < b ? -1 : Number(a > b)));
+  const searchable = [(shownTitle ?? "").replace(/\s+/g, " ").trim()];
+  for (const text of texts) {
+    if (!searchable.some((kept) => kept.includes(text))) searchable.push(text);
+  }
+  return searchable.slice(1).join(OTHER_TITLES_SEPARATOR);
 }
 
 // v1.5 names the field `docidentifier` with `content`; v1.2-era datasets
@@ -242,7 +247,6 @@ export interface SearchFilters {
   year?: number | null;
   doctype?: string | null;
   status?: string | null;
-  q?: string | null;
   title?: string | null;
   contributor?: string | null;
   relationType?: string | null;
@@ -392,11 +396,6 @@ export async function listFlavorKeys(
   return { keys: ((pageRes!.results ?? []) as { key: string }[]).map((r) => r.key), total: row.doc_count };
 }
 
-// One key-ordered page over documents_v2, filters hitting the projection
-// tables — the single SQL the v3 REST collection and the GraphQL
-// connection share. `cursor` is the last key served (inclusive-exclusive
-// against the ORDER BY); the caller asks for limit+1 rows to detect
-// hasNextPage.
 export async function searchDocumentPages(
   db: D1Database,
   opts: SearchFilters & { limit: number },
@@ -405,22 +404,23 @@ export async function searchDocumentPages(
   const binds: (string | number)[] = [];
   const bind = (value: string | number): string => `?${binds.push(value)}`;
 
-  if (opts.cursor) conditions.push(`d.key > ${bind(opts.cursor)}`);
-  if (opts.flavor) conditions.push(`d.flavor = ${bind(opts.flavor)}`);
-  if (opts.year) conditions.push(`EXISTS (SELECT 1 FROM documents_search s WHERE s.key = d.key AND s.year = ${bind(opts.year)})`);
-  if (opts.doctype) conditions.push(`JSON_EXTRACT(d.data, '$.doctype') = ${bind(opts.doctype)}`);
-  if (opts.status) conditions.push(`JSON_EXTRACT(d.data, '$.status.stage') = ${bind(opts.status)}`);
-  if (opts.q) conditions.push(`(EXISTS (SELECT 1 FROM titles t WHERE t.document = d.key AND t.text LIKE ${bind(`%${opts.q}%`)})
-      OR EXISTS (SELECT 1 FROM identifiers i WHERE i.document = d.key AND i.raw LIKE ${bind(`%${opts.q}%`)}))`);
-  if (opts.title) conditions.push(`EXISTS (SELECT 1 FROM titles t WHERE t.document = d.key AND t.text LIKE ${bind(`%${opts.title}%`)})`);
+  if (opts.cursor) conditions.push(`s.key > ${bind(opts.cursor)}`);
+  if (opts.flavor) conditions.push(`s.flavor = ${bind(opts.flavor)}`);
+  if (opts.year) conditions.push(`s.year = ${bind(opts.year)}`);
+  if (opts.doctype) conditions.push(`s.doctype = ${bind(opts.doctype)}`);
+  if (opts.status) conditions.push(`s.status = ${bind(opts.status)}`);
+  if (opts.title) {
+    const pattern = bind(`%${opts.title}%`);
+    conditions.push(`(s.title LIKE ${pattern} OR s.other_titles LIKE ${pattern})`);
+  }
   if (opts.contributor) {
     conditions.push(
-      `EXISTS (SELECT 1 FROM contributors c WHERE c.document = d.key AND (c.name LIKE ${bind(`%${opts.contributor}%`)} OR c.org_abbrev = ${bind(opts.contributor)}))`,
+      `EXISTS (SELECT 1 FROM contributors c WHERE c.document = s.key AND (c.name LIKE ${bind(`%${opts.contributor}%`)} OR c.org_abbrev = ${bind(opts.contributor)}))`,
     );
   }
   if (opts.relationType || opts.relationTarget) {
     conditions.push(
-      `EXISTS (SELECT 1 FROM relations r WHERE r.document = d.key
+      `EXISTS (SELECT 1 FROM relations r WHERE r.document = s.key
          AND (${opts.relationType ? `r.type = ${bind(opts.relationType)}` : "1"}
          AND ${opts.relationTarget ? `r.target LIKE ${bind(`%${opts.relationTarget}%`)}` : "1"}))`,
     );
@@ -428,32 +428,10 @@ export async function searchDocumentPages(
 
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
   const { results } = await db
-    .prepare(`SELECT d.key, d.flavor, d.file FROM documents_v2 d ${where} ORDER BY d.key LIMIT ${bind(opts.limit + 1)}`)
+    .prepare(`SELECT s.key, s.flavor, s.file FROM documents_search s ${where} ORDER BY s.key LIMIT ${bind(opts.limit + 1)}`)
     .bind(...binds)
     .all<SearchRow>();
   return results ?? [];
-}
-
-// Title (main, first) and primary docidentifier lookups for a page of keys.
-export async function pageSummaries(
-  db: D1Database,
-  keys: string[],
-): Promise<{ titleOf: Map<string, string>; primaryOf: Map<string, string> }> {
-  if (!keys.length) return { titleOf: new Map(), primaryOf: new Map() };
-  const placeholders = keys.map((_, i) => `?${i + 1}`).join(",");
-
-  const [titles, primaries] = await db.batch([
-    db.prepare(`SELECT document, text FROM titles WHERE document IN (${placeholders}) AND type = 'main' LIMIT 200`)
-      .bind(...keys),
-    db.prepare(`SELECT document, raw FROM identifiers WHERE document IN (${placeholders}) AND is_primary = 1 LIMIT 200`)
-      .bind(...keys),
-  ]);
-  const titleOf = new Map<string, string>();
-  for (const t of (titles?.results ?? []) as { document: string; text: string }[]) {
-    if (!titleOf.has(t.document)) titleOf.set(t.document, t.text);
-  }
-  const primaryRows = (primaries?.results ?? []) as { document: string; raw: string }[];
-  return { titleOf, primaryOf: new Map(primaryRows.map((r) => [r.document, r.raw])) };
 }
 
 // The documents_search row for one document (migration 0009): the
@@ -466,6 +444,7 @@ export interface SearchRowV2 {
   file: string;
   docid: string | null;
   title: string | null;
+  other_titles: string;
   year: number | null;
   doctype: string | null;
   status: string | null;
@@ -480,7 +459,7 @@ export interface SearchRowV2 {
 }
 
 export const SEARCH_ROW_COLUMNS = [
-  "key", "flavor", "file", "docid", "title", "year", "doctype", "status", "abstract",
+  "key", "flavor", "file", "docid", "title", "other_titles", "year", "doctype", "status", "abstract",
   "norm", "undated_norm", "allparts_norm", "publisher", "number", "part", "edition",
 ] as const satisfies readonly (keyof SearchRowV2)[];
 
@@ -521,6 +500,7 @@ export function deriveSearchRow(
     file,
     docid,
     title: main?.text ?? null,
+    other_titles: otherTitlesOf(titles, main?.text ?? null),
     year: year ? Number(year) : null,
     doctype: scalarText(data.doctype),
     status: status ?? null,

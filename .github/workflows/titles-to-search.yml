@@ -1,0 +1,95 @@
+name: titles-to-search
+
+# Moves the titles in other languages from the titles table to
+# documents_search.other_titles, then drops the projection tables that no
+# code reads (relaton-api-js#362). `count` writes nothing. The other modes
+# record the Time Travel bookmark first. Run them in this order:
+# drop-dates, count, fill, drop-titles.
+
+on:
+  workflow_dispatch:
+    inputs:
+      database:
+        description: "The database to change"
+        type: choice
+        required: true
+        options:
+          - api-relaton-org
+          - api-relaton-org-shadow
+      mode:
+        description: "count is read-only"
+        type: choice
+        required: true
+        default: count
+        options:
+          - count
+          - drop-dates
+          - fill
+          - drop-titles
+      after_key:
+        description: "count and fill: start after this document key (from an interrupted run)"
+        type: string
+        required: false
+        default: ""
+      page_wait_ms:
+        description: "Wait between two pages, in milliseconds"
+        type: string
+        required: false
+        default: "200"
+
+permissions:
+  contents: read
+
+concurrency:
+  # The ingest lane: no import may run during the move or a drop.
+  group: ingest-d1
+  cancel-in-progress: false
+
+jobs:
+  titles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DATABASE: ${{ inputs.database }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Record the Time Travel bookmark to restore to
+        if: ${{ inputs.mode != 'count' }}
+        run: |
+          set -eo pipefail
+          npx wrangler d1 time-travel info "$DATABASE" | tee time-travel.txt
+          {
+            echo "## Time Travel bookmark of $DATABASE before $MODE"
+            echo '```'
+            cat time-travel.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run the mode
+        env:
+          AFTER_KEY: ${{ inputs.after_key }}
+          PAGE_WAIT_MS: ${{ inputs.page_wait_ms }}
+        run: |
+          set -eo pipefail
+          node --experimental-strip-types scripts/d1_titles_to_search.ts | tee titles.json
+          {
+            echo "## $MODE"
+            echo '```json'
+            cat titles.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report the database size
+        if: ${{ !cancelled() }}
+        run: |
+          set -eo pipefail
+          curl -sf -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?per_page=50" \
+            | jq -r '.result[] | select(.name | test("api-relaton-org")) | "\(.name): \(.file_size) bytes"' \
+            | tee -a "$GITHUB_STEP_SUMMARY"

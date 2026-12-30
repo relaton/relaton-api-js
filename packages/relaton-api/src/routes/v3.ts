@@ -274,7 +274,9 @@ const collectionRoute = createRoute({
       year: z.coerce.number().int().optional(),
       doctype: z.string().optional(),
       status: z.string().optional(),
-      q: z.string().optional(),
+      q: z.string().optional().openapi({
+        description: "A substring of the primary identifier or of the title that the result shows: the English main title, or the first available title. It does not search the titles in other languages",
+      }),
     }),
   },
   responses: {

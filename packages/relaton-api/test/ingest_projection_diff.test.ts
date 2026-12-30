@@ -4,6 +4,7 @@ import { laneKeysFrom } from "@pubid/pubid/dist/lane-keys.js";
 import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
+import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
@@ -82,7 +83,6 @@ async function wave(flavor: string, records: RecordSpec[], aliasKeys: AliasKey[]
 }
 
 const LOGGED_TABLES = [
-  { table: "titles", document: "document" },
   { table: "identifiers", document: "document" },
   { table: "doc_keys", document: "document" },
 ];
@@ -116,8 +116,6 @@ async function storedRows(sql: string, key: string): Promise<string[]> {
   return (results ?? []).map((r) => Object.values(r).map(String).join(" | "));
 }
 
-const storedTitles = (key: string) =>
-  storedRows("SELECT lang, type, text FROM titles WHERE document = ?1 ORDER BY type, text", key);
 const storedIdentifiers = (key: string) =>
   storedRows("SELECT raw, type, is_primary FROM identifiers WHERE document = ?1 ORDER BY raw", key);
 const storedKeys = (key: string) => storedRows("SELECT key FROM doc_keys WHERE document = ?1 ORDER BY key", key);
@@ -131,7 +129,7 @@ function withRecord(docid: string, change: (r: RecordSpec) => RecordSpec): Recor
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql]) await applySchema(sql);
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql]) await applySchema(sql);
   await wave("iso", BASE_RECORDS);
   await applySchema(WRITE_LOG_SQL);
 });
@@ -142,9 +140,8 @@ beforeEach(async () => {
 });
 
 describe("a wave writes only the projection rows that changed", { timeout: 60_000 }, () => {
-  it("writes no title, identifier or key when no record changed", async () => {
+  it("writes no identifier or key when no record changed", async () => {
     await wave("iso", BASE_RECORDS);
-    expect(await writeLog("titles")).toEqual([]);
     expect(await writeLog("identifiers")).toEqual([]);
     expect(await writeLog("doc_keys")).toEqual([
       { target: "doc_keys", op: "delete", key: "ISO 9001:2015" },
@@ -153,20 +150,16 @@ describe("a wave writes only the projection rows that changed", { timeout: 60_00
     expect(await storedKeys("ISO 9001:2015")).toEqual(["ISO9001", "ISO9001:2015", "ISO9001:2015(E)"]);
   });
 
-  it("replaces only the title that changed", async () => {
-    await wave("iso", withRecord("ISO 9001:2015", (r) => ({
-      ...r,
-      titles: r.titles.map((t) => t.type === "title-main" ? { ...t, content: "Requirements with guidance" } : t),
-    })));
-    expect(await writeLog("titles")).toEqual([
-      { target: "titles", op: "delete", key: "ISO 9001:2015" },
-      { target: "titles", op: "insert", key: "ISO 9001:2015" },
-    ]);
-    expect(await storedTitles("ISO 9001:2015")).toEqual([
-      "en | main | Quality management systems - Requirements",
-      "en | title-intro | Quality management systems",
-      "en | title-main | Requirements with guidance",
-    ]);
+  it("replaces and clears the other titles of a record", async () => {
+    const otherTitles = () => env.DB.prepare("SELECT other_titles FROM documents_search WHERE key = 'ISO 14001:2015'").first("other_titles");
+    const withTitle = (content: string) =>
+      withRecord("ISO 14001:2015", (r) => ({ ...r, titles: [...r.titles, { content, type: "main" }] }));
+    await wave("iso", withTitle("Management environnemental"));
+    expect(await otherTitles()).toBe("Management environnemental");
+    await wave("iso", withTitle("Systèmes environnementaux"));
+    expect(await otherTitles()).toBe("Systèmes environnementaux");
+    await wave("iso", BASE_RECORDS);
+    expect(await otherTitles()).toBe("");
   });
 
   it("replaces only the identifier that changed, and its primary flag", async () => {
@@ -185,10 +178,9 @@ describe("a wave writes only the projection rows that changed", { timeout: 60_00
   });
 
   it("removes the projection rows of a record that lost them", async () => {
-    await wave("iso", withRecord("ISO 14001:2015", (r) => ({ ...r, titles: [], keys: [] })));
-    expect(await storedTitles("ISO 14001:2015")).toEqual([]);
+    await wave("iso", withRecord("ISO 14001:2015", (r) => ({ ...r, identifiers: [], keys: [] })));
+    expect(await storedIdentifiers("ISO 14001:2015")).toEqual([]);
     expect(await storedKeys("ISO 14001:2015")).toEqual([]);
-    expect(await storedTitles("ISO 9001:2015")).toHaveLength(3);
   });
 
   it("adds a new key and removes a dropped key", async () => {
@@ -207,20 +199,16 @@ describe("a wave writes only the projection rows that changed", { timeout: 60_00
     const secondary: RecordSpec = { ...BASE_RECORDS[1]!, keys: ["ISO14001:2015", "ISO/IEC14001"] };
     await wave("iec", [secondary], []);
     expect(await storedKeys("ISO 14001:2015")).toEqual(["ISO/IEC14001", "ISO14001:2015"]);
-    expect(await storedTitles("ISO 14001:2015")).toEqual(["en | main | Environmental management systems"]);
     await wave("iso", BASE_RECORDS);
     expect(await storedKeys("ISO 14001:2015")).toEqual(["ISO14001:2015"]);
   });
 
-  it("stores each distinct title and identifier once", async () => {
+  it("stores each distinct identifier once", async () => {
     await wave("iso", withRecord("ISO 14001:2015", (r) => ({
       ...r,
-      titles: [...r.titles, ...r.titles],
       identifiers: [...r.identifiers, ...r.identifiers],
     })));
-    expect(await storedTitles("ISO 14001:2015")).toEqual(["en | main | Environmental management systems"]);
     expect(await storedIdentifiers("ISO 14001:2015")).toEqual(["ISO 14001:2015 | ISO | 1"]);
-    expect(await writeLog("titles")).toEqual([]);
     expect(await writeLog("identifiers")).toEqual([]);
   });
 });

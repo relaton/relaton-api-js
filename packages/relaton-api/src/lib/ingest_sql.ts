@@ -16,7 +16,6 @@ import {
   projectContributors,
   projectIdentifiers,
   projectRelations,
-  projectTitleRows,
   SEARCH_ROW_COLUMNS,
   searchRowOf,
   searchRowValues,
@@ -137,7 +136,6 @@ function deleteByDocuments(table: string, keys: string[]): SqlStatement[] {
   return out;
 }
 
-const TITLES_COLUMNS = ["document", "lang", "type", "text"];
 const IDENTIFIERS_COLUMNS = ["document", "raw", "type", "is_primary"];
 const DOC_KEYS_COLUMNS = ["document", "key"];
 
@@ -483,8 +481,6 @@ export async function buildIngestStatements(
 
   // 5. Projections for primary rows.
   if (primaryRows.length) {
-    stmts.push(...buildProjectionStatements("titles", TITLES_COLUMNS, primaryRows.map((r) =>
-      distinctRowsOf(r.key, projectTitleRows(r.data).map((t) => [r.key, t.lang, t.type, t.text])))));
     stmts.push(...buildProjectionStatements("identifiers", IDENTIFIERS_COLUMNS, primaryRows.map((r) =>
       distinctRowsOf(r.key, projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary])))));
     const projected: [string, string[], unknown[][]][] = [
@@ -509,8 +505,6 @@ export async function buildIngestStatements(
   if (secondaryRows.length) {
     const secondaryKeys = secondaryRows.map((r) => r.key);
     const secondaryProjected: [string, string[], unknown[][]][] = [
-      ["titles", TITLES_COLUMNS,
-        secondaryRows.flatMap((r) => projectTitleRows(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
       ["identifiers", IDENTIFIERS_COLUMNS,
         secondaryRows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
       ["contributors", ["document", "role", "name", "org_abbrev"],

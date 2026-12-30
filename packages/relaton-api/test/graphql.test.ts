@@ -3,6 +3,7 @@ import { SELF, env } from "cloudflare:test";
 import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
+import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
@@ -60,7 +61,7 @@ async function gql(query: string, variables?: Record<string, unknown>) {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, realizationsSql, storeProtocolSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, realizationsSql, storeProtocolSql]) {
     const statements = splitSqlStatements(sql);
     await env.DB.batch(statements.map((s) => env.DB.prepare(s)));
   }
@@ -167,6 +168,22 @@ describe("model-faithful GraphQL", () => {
     const updated = await gql(`{ documents(relation: { type: "updates" }) { edges { node { key } } } }`);
     expect((updated.data!.documents as { edges: { node: { key: string } }[] }).edges.map((e) => e.node.key))
       .toEqual(["ISO 19115-1:2018"]);
+  });
+
+  it("finds a document by its title in another language", async () => {
+    const { data } = await gql(`{ documents(title: "Information géographique") { edges { node { key } } } }`);
+    expect((data!.documents as { edges: { node: { key: string } }[] }).edges.map((e) => e.node.key))
+      .toEqual(["ISO 19115-1:2018"]);
+  });
+
+  it("filters by doctype and status when the body is in R2", async () => {
+    expect(await env.DB.prepare("SELECT data FROM documents_v2 WHERE key = 'ISO 19115-1:2018'").first("data")).toBe("");
+    for (const filter of [`doctype: "standard", flavor: "iso"`, `status: "60"`]) {
+      const { data, errors } = await gql(`{ documents(${filter}) { edges { node { key } } } }`);
+      expect(errors).toBeUndefined();
+      expect((data!.documents as { edges: { node: { key: string } }[] }).edges.map((e) => e.node.key))
+        .toEqual(["ISO 19115-1:2018"]);
+    }
   });
 
   it("traverses a relation target to its BibliographicItem", async () => {

@@ -115,6 +115,19 @@ export function projectTitles(data: Record<string, unknown>): { lang: string | n
     .filter((t): t is { lang: string | null; type: string; text: string } => t.text !== "");
 }
 
+// The `titles` projection rows, with relaton's duplicate main-title spelling
+// collapsed (relaton-api-js#355): serialized records carry both a `title-main`
+// and a `main` title with the same text and language, and the projection table
+// needs one row (the `main` one; a `title-main` without a matching `main` row
+// is kept). `titles` is read by the collection `q`/`title` filters and the
+// `type = 'main'` lookup only, both unaffected by the collapse.
+export function projectTitleRows(data: Record<string, unknown>): { lang: string | null; type: string | null; text: string }[] {
+  const titles = projectTitles(data);
+  const mainKey = (t: { lang: string | null; text: string }) => `${t.lang ?? ""}\u0000${t.text}`;
+  const mains = new Set(titles.filter((t) => t.type === "main").map(mainKey));
+  return titles.filter((t) => t.type !== "title-main" || !mains.has(mainKey(t)));
+}
+
 // v1.5 names the field `docidentifier` with `content`; v1.2-era datasets
 // name it `docid` with `id` — both are the same projection.
 export function projectIdentifiers(data: Record<string, unknown>): { raw: string; type: string | null; isPrimary: number }[] {

@@ -5,7 +5,7 @@ import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
-import { backfillHeadroom, measureDatabase, sizeReport, type RunQuery } from "../src/lib/db_sizes";
+import { backfillHeadroom, D1_SIZE_GATE_BYTES, measureDatabase, sizeGate, sizeReport, type RunQuery } from "../src/lib/db_sizes";
 import { splitSqlStatements } from "./split-sql";
 
 const runQuery: RunQuery = async (sql, params = []) => {
@@ -158,5 +158,18 @@ describe("backfillHeadroom", () => {
     expect(headroom.free_after_bytes).toBeNull();
     expect(headroom.unmeasured).toContain("idx_ds_norm_order");
     expect(headroom.unmeasured).toContain("documents_search_trigram_data");
+  });
+});
+
+describe("sizeGate (relaton-api-js#356)", () => {
+  it("fails at or over the 9 GB gate and passes below it", () => {
+    expect(sizeGate({ file_bytes: D1_SIZE_GATE_BYTES - 1 }).over).toBe(false);
+    expect(sizeGate({ file_bytes: D1_SIZE_GATE_BYTES }).over).toBe(true);
+    expect(sizeGate({ file_bytes: 9_500_000_000 }).over).toBe(true);
+    expect(sizeGate({ file_bytes: null }).over).toBe(false);
+  });
+
+  it("takes a custom gate", () => {
+    expect(sizeGate({ file_bytes: 500 }, 1000)).toEqual({ limit_bytes: 1000, file_bytes: 500, over: false });
   });
 });

@@ -289,6 +289,15 @@ jobs:
           [ "$FTS_BYPASS" = "true" ] && args="$args --fts-bypass"
           node packages/relaton-api/bin/relaton-api.mjs ingest ${{ matrix.flavor }} \
             --v2 --dump-sql bulk-sql/ --data-clone data-clone $args
+      - name: Size gate
+        if: steps.generation.outputs.skip != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ steps.lane.outputs.target }}
+        # relaton-api-js#356: fail the chunk at 9.0 GB instead of mid-import
+        # against the 10 GB wall (code 7500).
+        run: node --experimental-strip-types scripts/d1_size_gate.ts "$TARGET"
       # Imports, not chunked POSTs: d1 execute uploads the file and runs it
       # server-side with statement batching - per-chunk POST transactions
       # saturate D1's CPU window and the live read path 500s under the
@@ -602,6 +611,15 @@ jobs:
           echo "before=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           node packages/relaton-api/bin/relaton-api.mjs ingest "$FLAVOR" \
             --v2 --dump-sql bulk-sql/ --data-clone data-clone
+      - name: Size gate
+        if: steps.generation.outputs.skip != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET: ${{ steps.lane.outputs.target }}
+        # relaton-api-js#356: fail the chunk at 9.0 GB instead of mid-import
+        # against the 10 GB wall (code 7500).
+        run: node --experimental-strip-types scripts/d1_size_gate.ts "$TARGET"
       - name: Import the data files
         if: steps.generation.outputs.skip != 'true'
         env:
@@ -766,7 +784,8 @@ jobs:
 
   # The blue-green pair grows with every sweep (re-keyed flavors churn
   # rows). D1 refuses writes above 10,000,000,000 bytes per database, so the
-  # sizes print in bytes and decimal GB, with a warning from 9.5 GB.
+  # sizes print in bytes and decimal GB, with a warning from the 9.0 GB size
+  # gate (D1_SIZE_GATE_BYTES, relaton-api-js#356).
   sizes:
     needs: [matrix, ingest-v2]
     if: always()
@@ -783,4 +802,4 @@ jobs:
             | jq -r '.result[] | select(.name | test("api-relaton-org"))
                 | .file_size as $size
                 | "\(.name): \(.file_size) bytes (\((.file_size / 10000000 | round) / 100) GB of the 10 GB D1 limit)"
-                | if $size >= 9500000000 then "::warning::\(.)" else . end'
+                | if $size >= 9000000000 then "::warning::\(.)" else . end'

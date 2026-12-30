@@ -14,6 +14,7 @@ import { digestOf } from "../lib/store_protocol";
 import { docBodyOf, putDocBody } from "../lib/doc_bodies";
 import { isSecondaryRealization } from "../lib/realizations";
 import { WARM_MAX_IDENTIFIERS, remoteCacheStatus, warmRemoteEntries } from "../remote/warm";
+import { FRESHNESS_SLA, freshnessProblems } from "../lib/freshness";
 import {
   projectClassifications,
   projectContributors,
@@ -567,6 +568,33 @@ adminRoutes.post("/admin/remote-fetch", async (c) => {
   }
   const warmed = await warmRemoteEntries(c.env, identifiers);
   return c.json({ warmed, cache: await remoteCacheStatus(c.env) });
+});
+
+// The freshness SLA check (relaton-api-js#358): the ingest-enabled flavors
+// whose `indexed_at` is older than the age SLA or lags the dataset's
+// `last_modified` by more than the lag SLA. The ops watcher (and any
+// monitoring) reads `ok` and `problems` here; a retired dataset
+// (`ingest:<flavor> = 'false'`) is out of the SLA.
+adminRoutes.get("/admin/freshness", async (c) => {
+  if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
+    return c.text("Forbidden.", 403);
+  }
+  const { results } = await c.env.DB.prepare(
+    "SELECT flavor, last_modified, indexed_at FROM flavors_v2 ORDER BY flavor",
+  ).all<{ flavor: string; last_modified: string | null; indexed_at: string }>();
+  const { results: retired } = await c.env.DB.prepare(
+    "SELECT key FROM meta WHERE key LIKE 'ingest:%' AND value = 'false'",
+  ).all<{ key: string }>();
+  const off = new Set((retired ?? []).map((r) => r.key.slice("ingest:".length)));
+  const flavors = (results ?? []).map((row) => ({ ...row, ingest: !off.has(row.flavor) }));
+  const problems = freshnessProblems(flavors);
+  return c.json({
+    ok: problems.length === 0,
+    checked_at: new Date().toISOString(),
+    sla: FRESHNESS_SLA,
+    flavors: flavors.length,
+    problems,
+  });
 });
 
 async function putBlobs(bucket: R2Bucket, blobs: Record<string, string>, concurrency = 25): Promise<void> {

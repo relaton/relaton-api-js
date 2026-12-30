@@ -125,6 +125,14 @@ async function main(argv: string[]): Promise<void> {
       console.log("bluegreen=degraded");
       break;
     }
+    case "off": {
+      // Single-database mode on the database the binding already names. After
+      // a reclaim promotion this keeps full waves landing in the fresh live
+      // database instead of the old one, which stays dark for rollback.
+      await setState("off", writeOpts(), env);
+      console.log("bluegreen=off");
+      break;
+    }
     case "deploy": {
       const [src, dst] = rest;
       if (!src || !dst) throw new Error("usage: deploy <src> <dst>");

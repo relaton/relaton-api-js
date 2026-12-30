@@ -19,6 +19,16 @@
       "database_name": "api-relaton-org",
       "database_id": "c7c620c7-b102-4f85-9a8c-66c0fd3db246",
       "migrations_dir": "packages/relaton-api/migrations"
+    },
+    {
+      // The blue-green partner database (relaton-api-js#190), named here so
+      // wrangler can target either lane database by name for imports and
+      // migrations. `scripts/d1_flip.ts promote` swaps which one the DB
+      // binding serves; the worker never reads this binding.
+      "binding": "SHADOW",
+      "database_name": "api-relaton-org-shadow",
+      "database_id": "ea4ef775-2e97-4f1d-8d86-05c5731af711",
+      "migrations_dir": "packages/relaton-api/migrations"
     }
   ],
   "analytics_engine_datasets": [

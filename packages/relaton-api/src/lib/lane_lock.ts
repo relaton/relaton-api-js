@@ -15,7 +15,7 @@ interface LockHolder {
   expires_at: number;
 }
 
-/** The `meta` row that holds the blue-green lane lock, in the database named `api-relaton-org`. */
+/** The `meta` row that holds the blue-green lane lock (in api-relaton-org while it exists, else in the surviving database). */
 export const LANE_LOCK_KEY = "lane_lock";
 
 const ACQUIRE_SQL = `INSERT INTO meta (key, value) VALUES (?1, ?2)

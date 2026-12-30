@@ -166,7 +166,20 @@ jobs:
             exit 0
           fi
           node tools/ingest_membership.mjs ingest-markers < ingest-configs.yml > ingest-markers.sql
-          for db in api-relaton-org; do
+          # Both lanes, by the names the lane reports: after a reclaim
+          # promotion the live member is the former shadow, and the old
+          # api-relaton-org is the dark side.
+          live=""
+          dark=""
+          if node --experimental-strip-types scripts/d1_flip.ts status > lane.json 2>/dev/null; then
+            live=$(jq -r '.live_name // empty' lane.json)
+            dark=$(jq -r '.dark_name // empty' lane.json)
+          fi
+          if [ -z "$live$dark" ]; then
+            echo "::warning::could not resolve the blue-green lane - keeping the stored ingest markers"
+            exit 0
+          fi
+          for db in $live $dark; do
             npx wrangler d1 execute "$db" --remote --file=ingest-markers.sql --yes \
               || echo "::warning::could not stamp the ingest markers into ${db}"
           done
@@ -215,6 +228,8 @@ jobs:
             *)            echo "target=$(jq -r .live_name lane.json)" >> "$GITHUB_OUTPUT" ;;
           esac
           echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "live_name=$(jq -r .live_name lane.json)" >> "$GITHUB_OUTPUT"
+          echo "dark_name=$(jq -r '.dark_name // empty' lane.json)" >> "$GITHUB_OUTPUT"
           if [ "$state" = "armed" ]; then echo "promote=true"; else echo "promote=false"; fi >> "$GITHUB_OUTPUT"
       - name: Skip if the index generation is unchanged
         id: generation
@@ -256,7 +271,7 @@ jobs:
             # Both lanes: the skip writes nothing else, so the reader lane
             # (whichever database currently serves) must see the stamp
             # without waiting for the next promotion.
-            for db in api-relaton-org; do
+            for db in ${{ steps.lane.outputs.live_name }} ${{ steps.lane.outputs.dark_name }}; do
               npx wrangler d1 execute "$db" --remote \
                 --command "UPDATE flavors_v2 SET indexed_at = '$now' WHERE flavor = '${FLAVOR}'" \
                 --yes 2>/dev/null || true
@@ -541,6 +556,8 @@ jobs:
             *)            echo "target=$(jq -r .live_name lane.json)" >> "$GITHUB_OUTPUT" ;;
           esac
           echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "live_name=$(jq -r .live_name lane.json)" >> "$GITHUB_OUTPUT"
+          echo "dark_name=$(jq -r '.dark_name // empty' lane.json)" >> "$GITHUB_OUTPUT"
           if [ "$state" = "armed" ]; then echo "promote=true"; else echo "promote=false"; fi >> "$GITHUB_OUTPUT"
       - name: Skip if the index generation is unchanged
         id: generation
@@ -582,7 +599,7 @@ jobs:
             # Both lanes: the skip writes nothing else, so the reader lane
             # (whichever database currently serves) must see the stamp
             # without waiting for the next promotion.
-            for db in api-relaton-org; do
+            for db in ${{ steps.lane.outputs.live_name }} ${{ steps.lane.outputs.dark_name }}; do
               npx wrangler d1 execute "$db" --remote \
                 --command "UPDATE flavors_v2 SET indexed_at = '$now' WHERE flavor = '${FLAVOR}'" \
                 --yes 2>/dev/null || true

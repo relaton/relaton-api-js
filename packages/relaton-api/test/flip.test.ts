@@ -878,6 +878,48 @@ describe("lane lock around the settings writers", () => {
 
     expect(result).toEqual({ promoted: "api-relaton-org", previous_live: "api-relaton-org-shadow", bluegreen: "armed" });
   });
+
+  it("takes the lane lock on the surviving database once api-relaton-org is deleted", async () => {
+    // After a reclaim promotion retires the old database, only the former
+    // shadow remains; the lane lock row lives in it.
+    const cell: { current: CfSettings } = { current: settingsWith(SHADOW.uuid, "off") };
+    const lock: { value: { owner: string; expires_at: number } | null } = { value: null };
+    const queried: string[] = [];
+    const api = vi.fn(async (path: string, opts: { method?: string; body?: unknown } = {}) => {
+      if (path === "/accounts/acct/d1/database") {
+        return [SHADOW, { uuid: "cccc-3333", name: "events-relaton-org" }];
+      }
+      if (path === "/accounts/acct/workers/scripts/api-relaton-org/settings") return cell.current;
+      const q = path.match(/^\/accounts\/acct\/d1\/database\/([^/]+)\/query$/);
+      if (q) {
+        queried.push(q[1]!);
+        const body = opts.body as { sql?: string; params?: string[] } | undefined;
+        const sql = body?.sql ?? "";
+        const params = body?.params ?? [];
+        if (sql.startsWith("INSERT INTO meta")) {
+          const next = JSON.parse(params[1]!);
+          if (!lock.value || lock.value.expires_at < Number(params[2]) || lock.value.owner === params[3]) lock.value = next;
+          return [{ results: [] }];
+        }
+        if (sql.startsWith("SELECT value FROM meta")) {
+          return [{ results: lock.value ? [{ value: JSON.stringify(lock.value) }] : [] }];
+        }
+        if (sql.startsWith("DELETE FROM meta")) {
+          if (lock.value?.owner === params[1]) lock.value = null;
+          return [{ results: [] }];
+        }
+      }
+      throw new Error(`unexpected path: ${path}`);
+    });
+    const { writeOpts } = fakeDeploy(cell);
+
+    await setState("off", { fetchApi: api, ...writeOpts, lockOwner: "local:mac" }, env);
+
+    expect(queried.length).toBeGreaterThan(0);
+    expect(new Set(queried)).toEqual(new Set([SHADOW.uuid]));
+    expect(lock.value).toBeNull();
+    expect(cell.current.bindings.find((b) => b.name === "BLUEGREEN")!.text).toBe("off");
+  });
 });
 
 describe("deployed commit guard", () => {

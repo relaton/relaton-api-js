@@ -82,9 +82,7 @@ export function textCondition(rawQuery: string, bind: (value: string | number) =
  * more characters goes through the trigram index on the primary docid and the
  * main title. The `+` keeps the plan in key order: SQLite collects the
  * matching rowids once, walks the key index, and stops at the page limit,
- * so neither a rare term nor a common term fetches and sorts every row. With
- * a flavor, the planner can still choose the key index of all flavors, so the
- * query names the flavor index.
+ * so neither a rare term nor a common term fetches and sorts every row.
  */
 export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery {
   const conditions: string[] = [];
@@ -107,7 +105,7 @@ export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery 
   if (filters.status) conditions.push(`s.status = ${bind(filters.status)}`);
 
   return {
-    sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s${filters.flavor ? " INDEXED BY idx_ds_flavor_key" : ""}
+    sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s
      WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`,
     binds,
   };
@@ -122,17 +120,16 @@ const ADAPTIVE_FETCH_MAX = 2000;
 // falls through to the trigram lanes.
 const KEY_SCAN_ROWS = 4000;
 
-function filterConditions(
+function unindexedFilterConditions(
   filters: CollectionTextFilters,
   bind: (value: string | number) => string,
-  alias = "s",
 ): string[] {
   const conditions: string[] = [];
-  if (filters.cursor) conditions.push(`${alias}.key > ${bind(filters.cursor)}`);
-  if (filters.flavor) conditions.push(`${alias}.flavor = ${bind(filters.flavor)}`);
-  if (filters.year) conditions.push(`${alias}.year = ${bind(filters.year)}`);
-  if (filters.doctype) conditions.push(`${alias}.doctype = ${bind(filters.doctype)}`);
-  if (filters.status) conditions.push(`${alias}.status = ${bind(filters.status)}`);
+  if (filters.cursor) conditions.push(`+s.key > ${bind(filters.cursor)}`);
+  if (filters.flavor) conditions.push(`+s.flavor = ${bind(filters.flavor)}`);
+  if (filters.year) conditions.push(`+s.year = ${bind(filters.year)}`);
+  if (filters.doctype) conditions.push(`+s.doctype = ${bind(filters.doctype)}`);
+  if (filters.status) conditions.push(`+s.status = ${bind(filters.status)}`);
   return conditions;
 }
 
@@ -195,17 +192,21 @@ export function collectionScanQuery(
 /**
  * Fetch one chunk of the rowids the trigram probe found, in key order. The
  * probe already enumerated the matches, so no trigram MATCH runs again.
+ *
+ * The `+` keeps the filters and the sort off the indexes. Without it, SQLite
+ * ignores the rowids and walks all the keys of the flavor for each chunk:
+ * 736k rows read for "quality management" in iso (relaton-api-js#295).
  */
 export function collectionRowidFetchQuery(rowids: number[], filters: CollectionTextFilters): BoundQuery {
   const binds: (string | number)[] = [];
   const bind = (value: string | number): string => `?${binds.push(value)}`;
   const idPlaceholders = rowids.map((id) => bind(id)).join(", ");
-  const conditions = [`s.rowid IN (${idPlaceholders})`, ...filterConditions(filters, bind)];
+  const conditions = [`s.rowid IN (${idPlaceholders})`, ...unindexedFilterConditions(filters, bind)];
   const { verifiedText } = textMatchOf(filters.q);
   if (verifiedText !== null) conditions.push(containsText("s", bind(verifiedText)));
   return {
     sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s
-      WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`,
+      WHERE ${conditions.join(" AND ")} ORDER BY +s.key LIMIT ${bind(filters.limit + 1)}`,
     binds,
   };
 }

@@ -375,7 +375,7 @@ describe("GET /v3/documents?q= by the rarest trigrams", () => {
 
   it("walks the keys of the flavor only", async () => {
     const query = collectionTextQuery({ q: "glacier monitoring", cursor: null, limit: 5, flavor: "xsf" });
-    expect(query.sql).toMatch(/INDEXED BY idx_ds_flavor_key/);
+    expect(query.sql).not.toMatch(/INDEXED BY/);
     const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).bind(...query.binds).all<{ detail: string }>();
     const plan = results.map((row) => row.detail).join("\n");
     expect(plan).toMatch(/SEARCH s USING INDEX idx_ds_flavor_key \(flavor=\?\)/);
@@ -403,6 +403,34 @@ describe("GET /v3/documents?q= with more candidates than the fetch limit", () =>
     const expected = ["XSG 01000", "XSG 02000"];
     for (const query of [`q=${q}`, `q=${q}&flavor=xsg`]) {
       expect((await collection(query)).items.map((item) => item.key)).toEqual(expected);
+    }
+  });
+
+  it("does not read the other records of the flavor", async () => {
+    const res = await SELF.fetch(`http://localhost/v3/documents?q=${encodeURIComponent("XSG 0100")}&flavor=xsg&limit=5`);
+    const rowsRead = Number(/rows_read=(\d+)/.exec(res.headers.get("Server-Timing") ?? "")?.[1]);
+    expect((await res.json<Page>()).items.map((item) => item.key)).toEqual(
+      ["XSG 01000", "XSG 01001", "XSG 01002", "XSG 01003", "XSG 01004"],
+    );
+    expect(rowsRead).toBeGreaterThan(0);
+    expect(rowsRead).toBeLessThan(200);
+  });
+});
+
+describe("collectionRowidFetchQuery", () => {
+  const ROWIDS = Array.from({ length: 80 }, (_, index) => index + 1);
+  const FILTERS = { cursor: "A", flavor: "xsg", year: 2021, doctype: "standard", status: "published" };
+
+  async function planOf(filters: Partial<typeof FILTERS>): Promise<string> {
+    const query = collectionRowidFetchQuery(ROWIDS, { q: "walrus habitat survey", cursor: null, limit: 5, ...filters });
+    const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).bind(...query.binds).all<{ detail: string }>();
+    return results.map((row) => row.detail).join("\n");
+  }
+
+  it("finds the rows by rowid, with each filter and with all of them", async () => {
+    const singleFilters = Object.entries(FILTERS).map(([name, value]) => ({ [name]: value }));
+    for (const filters of [{}, ...singleFilters, FILTERS]) {
+      expect(await planOf(filters), JSON.stringify(filters)).toMatch(/SEARCH s USING INTEGER PRIMARY KEY \(rowid=\?\)/);
     }
   });
 });

@@ -93,6 +93,17 @@ describe("the documents_search upsert", () => {
     expect(stmts.filter((s) => /\b(FROM|INTO) dates\b/.test(s.sql))).toEqual([]);
   });
 
+  it("holds the other titles, and no statement names the titles table", async () => {
+    const titled = row("ISO 1");
+    titled.data.title = [
+      { content: "Quality", type: "main", language: ["en"] },
+      { content: "Qualité", type: "main", language: ["fr"] },
+    ];
+    const stmts = await build([titled]);
+    expect(stmts.find((s) => s.sql.includes("INSERT INTO documents_search"))?.binds).toContain("Qualité");
+    expect(stmts.filter((s) => /\b(FROM|INTO) titles\b/.test(s.sql))).toEqual([]);
+  });
+
   it("holds no trigger statement", async () => {
     const stmts = await build([row("ISO 1")]);
     expect(stmts.some((s) => /TRIGGER/i.test(s.sql))).toBe(false);

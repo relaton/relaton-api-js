@@ -4,6 +4,7 @@ import { laneKeysFrom } from "@pubid/pubid/dist/lane-keys.js";
 import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
+import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
@@ -137,7 +138,7 @@ async function searchProblems(): Promise<string[]> {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql, "DROP TABLE dates;"]) await applySchema(sql);
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql, "DROP TABLE dates;"]) await applySchema(sql);
   await wave("iso", BASE_RECORDS);
   await applySchema(WRITE_LOG_SQL);
 });

@@ -4,7 +4,6 @@ import type { AppEnv, Env } from "../env";
 import {
   getDocument,
   getDocumentByLookupKey,
-  pageSummaries,
   scalarText,
   searchDocumentPages,
   type StorageV2Doc,
@@ -14,8 +13,7 @@ import { normKey } from "../pubid/keys.ts";
 // The model-faithful GraphQL schema (TODO.api/04): it mirrors the Relaton
 // bibliographic model, reading the lossless `data` JSON from storage v2 —
 // all titles/languages, dates, contributors, relations, classifications —
-// not a flattened convenience shape. Filters hit the projection tables
-// through the same SQL the v3 REST collection uses.
+// not a flattened convenience shape.
 const typeDefs = /* GraphQL */ `
   type Query {
     document(key: ID!): BibliographicItem
@@ -303,12 +301,11 @@ const resolvers = {
       });
       const hasNextPage = rows.length > first;
       const page = rows.slice(0, first);
-      const { titleOf, primaryOf } = await pageSummaries(ctx.env.DB, page.map((r) => r.key));
       const docs = await Promise.all(page.map((r) => getDocument(ctx.env.DB, r.key, ctx.env.BUCKET)));
       const edges = docs
         .filter((d): d is StorageV2Doc => d !== null)
         .map((doc) => ({
-          node: { ...doc, _title: titleOf.get(doc.key), _primary: primaryOf.get(doc.key) },
+          node: doc,
           cursor: encodeCursor(doc.key),
         }));
       return {

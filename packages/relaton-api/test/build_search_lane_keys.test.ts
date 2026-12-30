@@ -3,6 +3,7 @@ import { SELF, env } from "cloudflare:test";
 import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
+import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
@@ -66,6 +67,7 @@ beforeAll(async () => {
   await applySchema(schemaSql);
   await applySchema(storageV2Sql);
   await applySchema(searchV2Sql);
+  await applySchema(otherTitlesSql);
   await applySchema(dropV1Sql);
   await applySchema(realizationsSql);
   await applySchema(storeProtocolSql);

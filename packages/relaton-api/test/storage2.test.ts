@@ -3,6 +3,7 @@ import { SELF, env } from "cloudflare:test";
 import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
+import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
@@ -51,10 +52,11 @@ beforeAll(async () => {
   await applySchema(schemaSql);
   await applySchema(storageV2Sql);
   await applySchema(searchV2Sql);
+  await applySchema(otherTitlesSql);
   await applySchema(dropV1Sql);
   await applySchema(realizationsSql);
   await applySchema(storeProtocolSql);
-  await applySchema("DROP TABLE dates;");
+  await applySchema("DROP TABLE dates; DROP TABLE titles;");
 });
 
 async function postChunk(rows: unknown[], extra: Record<string, unknown> = {}) {
@@ -98,12 +100,12 @@ describe("POST /admin/ingest-v2/:flavor", () => {
     const byKey = await getDocumentByLookupKey(env.DB, "ISO19115-1:2014", env.BUCKET);
     expect(byKey?.key).toBe("ISO 19115-1:2014");
 
-    const titles = await env.DB.prepare("SELECT lang, text FROM titles WHERE document = ?1 ORDER BY lang")
-      .bind("ISO 19115-1:2014").all();
-    expect(titles.results).toEqual([
-      { lang: "en", text: "Geographic information - Metadata" },
-      { lang: "fr", text: "Information géographique - Métadonnées" },
-    ]);
+    const titles = await env.DB.prepare("SELECT title, other_titles FROM documents_search WHERE key = ?1")
+      .bind("ISO 19115-1:2014").first();
+    expect(titles).toEqual({
+      title: "Geographic information - Metadata",
+      other_titles: "Information géographique - Métadonnées",
+    });
 
     const identifiers = await env.DB.prepare("SELECT raw, type, is_primary FROM identifiers WHERE document = ?1 ORDER BY raw")
       .bind("ISO 19115-1:2014").all();
@@ -172,8 +174,8 @@ describe("POST /admin/ingest-v2/:flavor", () => {
     ]);
     expect(res.status).toBe(200);
 
-    expect((await env.DB.prepare("SELECT text FROM titles WHERE document = 'IANA x/y'").all()).results)
-      .toEqual([{ text: "Nested title" }]);
+    expect((await env.DB.prepare("SELECT title FROM documents_search WHERE key = 'IANA x/y'").all()).results)
+      .toEqual([{ title: "Nested title" }]);
     expect((await env.DB.prepare("SELECT raw, type FROM identifiers WHERE document = 'IANA x/y'").all()).results)
       .toEqual([{ raw: "IANA x/y", type: "IANA" }]);
     expect((await env.DB.prepare("SELECT role, name FROM contributors WHERE document = 'IANA x/y'").all()).results)
@@ -206,9 +208,9 @@ describe("POST /admin/ingest-v2/:flavor", () => {
     ]);
     expect(res.status).toBe(200);
 
-    const titles = await env.DB.prepare("SELECT type, text FROM titles WHERE document = ?1")
-      .bind("IANA channel-binding-types").all();
-    expect(titles.results).toEqual([{ type: "main", text: "Channel-Binding Types" }]);
+    const titles = await env.DB.prepare("SELECT title, other_titles FROM documents_search WHERE key = ?1")
+      .bind("IANA channel-binding-types").first();
+    expect(titles).toEqual({ title: "Channel-Binding Types", other_titles: "" });
 
     const ids = await env.DB.prepare("SELECT raw, type, is_primary FROM identifiers WHERE document = ?1")
       .bind("IANA channel-binding-types").all();

@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
+import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
 import dv2FlavorKeySql from "../migrations/0015_documents_v2_flavor_idx.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
@@ -10,7 +11,7 @@ import { collectionFuzzyQuery, collectionScanQuery, collectionTextQuery } from "
 import { splitSqlStatements } from "./split-sql";
 
 beforeAll(async () => {
-  for (const sql of [storageV2Sql, searchV2Sql, trigramSql, dv2FlavorKeySql, latencySql, realizationsSql]) {
+  for (const sql of [storageV2Sql, searchV2Sql, otherTitlesSql, trigramSql, dv2FlavorKeySql, latencySql, realizationsSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
   }
 });

@@ -44,6 +44,23 @@ export interface BackfillHeadroom {
 
 export const D1_MAX_DATABASE_BYTES = 10_000_000_000;
 
+// The ingest size gate (relaton-api-js#356): a database at or above this size
+// fails the `sizes` job / `scripts/d1_sizes.ts` run before D1's hard 10 GB
+// wall (relaton-api-js#359) turns every write into code 7500. Leaves 1 GB
+// for the ingests, indexes and search rebuilds in flight.
+export const D1_SIZE_GATE_BYTES = 9_000_000_000;
+
+export interface SizeGate {
+  limit_bytes: number;
+  file_bytes: number | null;
+  over: boolean;
+}
+
+export function sizeGate(report: Pick<SizeReport, "file_bytes">, limitBytes = D1_SIZE_GATE_BYTES): SizeGate {
+  const fileBytes = report.file_bytes;
+  return { limit_bytes: limitBytes, file_bytes: fileBytes, over: fileBytes !== null && fileBytes >= limitBytes };
+}
+
 const LANE_KEY_INDEXES = ["idx_ds_norm_order", "idx_ds_undated", "idx_ds_allparts"];
 const TRIGRAM_TABLE = "documents_search_trigram";
 const FTS_SHADOW_SUFFIX = /^(.+)_(data|idx|docsize|config|content)$/;

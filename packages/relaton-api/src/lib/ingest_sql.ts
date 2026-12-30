@@ -16,7 +16,7 @@ import {
   projectContributors,
   projectIdentifiers,
   projectRelations,
-  projectTitles,
+  projectTitleRows,
   SEARCH_ROW_COLUMNS,
   searchRowOf,
   searchRowValues,
@@ -484,7 +484,7 @@ export async function buildIngestStatements(
   // 5. Projections for primary rows.
   if (primaryRows.length) {
     stmts.push(...buildProjectionStatements("titles", TITLES_COLUMNS, primaryRows.map((r) =>
-      distinctRowsOf(r.key, projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text])))));
+      distinctRowsOf(r.key, projectTitleRows(r.data).map((t) => [r.key, t.lang, t.type, t.text])))));
     stmts.push(...buildProjectionStatements("identifiers", IDENTIFIERS_COLUMNS, primaryRows.map((r) =>
       distinctRowsOf(r.key, projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary])))));
     const projected: [string, string[], unknown[][]][] = [
@@ -510,7 +510,7 @@ export async function buildIngestStatements(
     const secondaryKeys = secondaryRows.map((r) => r.key);
     const secondaryProjected: [string, string[], unknown[][]][] = [
       ["titles", TITLES_COLUMNS,
-        secondaryRows.flatMap((r) => projectTitles(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
+        secondaryRows.flatMap((r) => projectTitleRows(r.data).map((t) => [r.key, t.lang, t.type, t.text]))],
       ["identifiers", IDENTIFIERS_COLUMNS,
         secondaryRows.flatMap((r) => projectIdentifiers(r.data).map((i) => [r.key, i.raw, i.type, i.isPrimary]))],
       ["contributors", ["document", "role", "name", "org_abbrev"],

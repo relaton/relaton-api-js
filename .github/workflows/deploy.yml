@@ -57,10 +57,16 @@ jobs:
       - name: Dry-run and parse the worker bundle
         run: npm run check:bundle
       - name: Apply D1 migrations
-        run: scripts/d1_migrate.sh api-relaton-org
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        # Migrate the database the Worker binding names (the lane's live
+        # side), not a fixed name: after a reclaim promotion the live
+        # database is the former shadow, and the old name may be gone.
+        run: |
+          set -e
+          live=$(node --experimental-strip-types scripts/d1_flip.ts status | jq -r .live_name)
+          scripts/d1_migrate.sh "$live"
       - name: Deploy Worker
         # The deployed config must carry the D1 binding the live script
         # settings already name, not the committed wrangler.jsonc id — a

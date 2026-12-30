@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { getStatus, makeFetchApi, queryDb, resolveAccount, type CfEnv } from "../packages/relaton-api/src/lib/flip.ts";
-import { backfillHeadroom, measureDatabase, type RunQuery } from "../packages/relaton-api/src/lib/db_sizes.ts";
+import { backfillHeadroom, measureDatabase, sizeGate, type RunQuery } from "../packages/relaton-api/src/lib/db_sizes.ts";
 
 const CHUNK_ROWS = Number(process.env.CHUNK_ROWS ?? 5_000);
 
@@ -28,3 +28,14 @@ for (const [role, name, id] of [
   reports.push({ role, database: name, ...report, backfill_188: backfillHeadroom(report) });
 }
 console.log(JSON.stringify(reports, null, 2));
+
+// The size gate (relaton-api-js#356): fail the run before D1's 10 GB wall
+// turns ingest writes into code 7500. D1_SIZE_GATE_BYTES overrides the
+// threshold (bytes).
+const live = reports.find((r) => r.role === "live");
+const gate = live ? sizeGate(live, Number(process.env.D1_SIZE_GATE_BYTES ?? undefined) || undefined) : null;
+console.log(JSON.stringify({ size_gate: gate }, null, 2));
+if (gate?.over) {
+  console.error(`size gate: live database is ${gate.file_bytes} bytes, at or over the ${gate.limit_bytes} byte gate`);
+  process.exit(1);
+}

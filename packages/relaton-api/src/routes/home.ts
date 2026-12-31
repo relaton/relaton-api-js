@@ -121,7 +121,7 @@ export async function renderHome(db: D1Database, version: string, name = "Relato
     </div>
     <div class="card">
       <a href="/graphql">POST /graphql</a>
-      <p>Query across <em>all</em> flavors: <code>document(key)</code>, <code>documents(title, flavor, year, doctype, status, contributor, relation, first, after)</code>, <code>flavors</code>. GraphiQL playground at this URL.</p>
+      <p>Query across <em>all</em> flavors with the model schema: <code>document(key)</code>, <code>documentsByKeys(keys)</code>, <code>documents(title, flavor, year, doctype, status, contributor, relation, first, after)</code>, <code>flavors</code>. GraphiQL playground at this URL.</p>
     </div>
   </div>
 
@@ -143,7 +143,7 @@ curl -H 'Accept: application/relaton+xml' "https://api.relaton.org/v3/documents/
 # Search every flavor by title, via GraphQL
 curl -s https://api.relaton.org/graphql \\
   -H 'Content-Type: application/json' \\
-  -d '{"query":"{ documents(title: \\"risk management\\", first: 5) { edges { node { key docids { content } titles { content } } } } }"}'</code></pre>
+  -d '{"query":"{ documents(title: \\"risk management\\", first: 5) { edges { node { key docidentifier { content } title { content } } } } }"}'</code></pre>
 
   <h2>Coverage</h2>
   <div class="chips">${chips}</div>

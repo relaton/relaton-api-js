@@ -9,36 +9,71 @@ import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 
-// The model-faithful GraphQL schema (TODO.api/04) over storage v2.
+// The GraphQL schema is derived from the Relaton model schema (the
+// lutaml-model JSON Schema export of relaton/relaton, shipped in the `relaton`
+// npm package and served at /schema/relaton-bib-item.json): every type and
+// field is the model's, and fields resolve from the stored record JSON by
+// model attribute name. These fixtures are live-shaped v1.5 records, plus the
+// deliberate dialect variants the lossless policy covers (a single value at a
+// list field, a value whose shape differs, flavor `ext` fields no generic
+// schema declares).
 const ISO_DOC = {
-  doctype: "standard",
+  schema_version: "v1.1.2",
+  type: "standard",
   language: ["en"],
   script: ["Latn"],
-  edition: 3,
+  edition: { content: "3" },
   docidentifier: [
     { content: "ISO 19115-1:2018", type: "ISO", primary: true },
     { content: "10.2600/19115-1", type: "DOI" },
   ],
   title: [
-    { content: "Geographic information - Metadata", type: "main", language: ["en"], script: ["Latn"] },
-    { content: "Information géographique - Métadonnées", type: "main", language: ["fr"] },
+    { content: "Geographic information - Metadata", type: "main", language: "en", script: "Latn" },
+    { content: "Information géographique - Métadonnées", type: "main", language: "fr" },
   ],
-  date: [{ type: "published", on: "2018-11-01" }],
+  source: [{ type: "src", content: "https://www.iso.org/standard/53798.html" }],
+  docnumber: "19115-1",
+  date: [{ type: "published", at: "2018-11-01" }],
   contributor: [
-    { organization: { name: "International Organization for Standardization", abbreviation: "ISO", url: "https://www.iso.org" }, role: [{ type: "publisher" }] },
+    {
+      role: [{ type: "publisher" }],
+      organization: {
+        name: [{ content: "International Organization for Standardization" }],
+        abbreviation: { content: "ISO" },
+        uri: [{ content: "https://www.iso.org" }],
+      },
+    },
   ],
+  status: { stage: { content: "60" }, substage: { content: "60" } },
   relation: [{ type: "updates", bibitem: { docidentifier: [{ content: "ISO 19115:2003", type: "ISO" }] } }],
-  series: [{ title: { content: "ISO Geographic information", type: "main" }, abbreviation: "GIS" }],
-  classification: [{ type: "ICS", value: "35.240.70" }],
-  status: { stage: { value: "60" }, substage: { value: "60" } },
+  series: [{ type: "main", title: [{ content: "ISO Geographic information", type: "main" }], abbreviation: { content: "GIS" } }],
+  classification: [{ type: "ICS", content: "35.240.70" }],
+  // The schema declares keyword.vocab as one LocalizedString; this record
+  // carries a one-element array (a dialect variant) — it surfaces in
+  // unmodeled instead of being coerced.
+  keyword: [{ vocab: [{ content: "metadata" }] }],
+  ext: {
+    schema_version: "v1.1.2",
+    doctype: { content: "international-standard" },
+    flavor: "iso",
+    ics: [{ code: "35.240.70", text: "Geographic information" }],
+    // Declared as a list of StructuredIdentifier; stored as one object.
+    structuredidentifier: { type: "ISO", project_number: { content: "53798" } },
+    // A flavor ext field no generic schema declares.
+    gbtype: "sample-extra",
+  },
 };
 
 const RFC_DOC = {
-  doctype: "standard",
+  type: "standard",
   docidentifier: [{ content: "RFC 8446", type: "IETF", primary: true }],
-  title: [{ content: "The Transport Layer Security (TLS) Protocol Version 1.3", type: "main" }],
-  date: [{ type: "published", on: "2018-08-01" }],
+  title: [{ content: "The Transport Layer Security (TLS) Protocol Version 1.3", type: "main", language: "en" }],
+  date: [{ type: "published", at: "2018-08-01" }],
   relation: [{ type: "obsoletes", bibitem: { docidentifier: [{ content: "RFC 8446", type: "IETF" }] } }],
+  // Top-level provenance is not a model attribute; ext.stream is IETF flavor
+  // ext (the flavor overlay schema is not merged into the generic model).
+  provenance: { source: "sample" },
+  ext: { doctype: { content: "rfc" }, flavor: "ietf", stream: "IETF" },
 };
 
 const XML = (key: string) => `<bibdata type="standard"><docidentifier primary="true">${key}</docidentifier></bibdata>`;
@@ -94,44 +129,130 @@ beforeAll(async () => {
   }));
 });
 
-describe("model-faithful GraphQL", () => {
-  it("serves the full BibliographicItem projection from the model JSON", async () => {
+describe("model-derived GraphQL", () => {
+  it("serves the stored record through the model schema's own fields", async () => {
     const { data, errors } = await gql(`{
       document(key: "ISO 19115-1:2018") {
-        key flavor doctype editions languages scripts
-        docids { content type primary }
-        titles { content language script type }
-        dates { type on }
-        contributors { role organization { name abbreviation url } }
-        relations { type target }
-        series { title abbreviation }
-        classifications { type value }
-        status { stage substage }
+        key flavor indexedAt
+        id schema_version docnumber type
+        docidentifier { content type primary }
+        title { content language script type }
+        source { type content }
+        date { type at }
+        contributor {
+          role { type }
+          organization { name { content } abbreviation { content } uri { content } }
+        }
+        edition { content }
+        language script
+        status { stage { content } substage { content } }
+        relation { type target bibitem { docidentifier { content } } }
+        series { title { content } abbreviation { content } }
+        classification { type content }
+        ext { flavor doctype { content } ics { code text } structuredidentifier { type } }
       }
     }`);
     expect(errors).toBeUndefined();
     const doc = data!.document as Record<string, unknown>;
     expect(doc.key).toBe("ISO 19115-1:2018");
-    expect(doc.doctype).toBe("standard");
-    expect(doc.editions).toEqual(["3"]);
-    expect(doc.languages).toEqual(["en"]);
-    expect(doc.scripts).toEqual(["Latn"]);
-    expect(doc.docids).toEqual([
+    expect(doc.flavor).toBe("iso");
+    expect(typeof doc.indexedAt).toBe("string");
+    expect(doc.schema_version).toBe("v1.1.2");
+    expect(doc.docnumber).toBe("19115-1");
+    expect(doc.type).toBe("standard");
+    expect(doc.docidentifier).toEqual([
       { content: "ISO 19115-1:2018", type: "ISO", primary: true },
-      { content: "10.2600/19115-1", type: "DOI", primary: false },
+      { content: "10.2600/19115-1", type: "DOI", primary: null },
     ]);
-    expect(doc.titles).toEqual([
+    expect(doc.title).toEqual([
       { content: "Geographic information - Metadata", language: "en", script: "Latn", type: "main" },
       { content: "Information géographique - Métadonnées", language: "fr", script: null, type: "main" },
     ]);
-    expect(doc.dates).toEqual([{ type: "published", on: "2018-11-01" }]);
-    expect(doc.contributors).toEqual([
-      { role: "publisher", organization: { name: "International Organization for Standardization", abbreviation: "ISO", url: "https://www.iso.org" } },
+    expect(doc.source).toEqual([{ type: "src", content: "https://www.iso.org/standard/53798.html" }]);
+    expect(doc.date).toEqual([{ type: "published", at: "2018-11-01" }]);
+    expect(doc.contributor).toEqual([
+      {
+        role: [{ type: "publisher" }],
+        organization: {
+          name: [{ content: "International Organization for Standardization" }],
+          abbreviation: { content: "ISO" },
+          uri: [{ content: "https://www.iso.org" }],
+        },
+      },
     ]);
-    expect(doc.relations).toEqual([{ type: "updates", target: "ISO 19115:2003" }]);
-    expect(doc.series).toEqual([{ title: "ISO Geographic information", abbreviation: "GIS" }]);
-    expect(doc.classifications).toEqual([{ type: "ICS", value: "35.240.70" }]);
-    expect(doc.status).toEqual({ stage: "60", substage: "60" });
+    expect(doc.edition).toEqual({ content: "3" });
+    expect(doc.language).toEqual(["en"]);
+    expect(doc.script).toEqual(["Latn"]);
+    expect(doc.status).toEqual({ stage: { content: "60" }, substage: { content: "60" } });
+    expect(doc.relation).toEqual([
+      { type: "updates", target: "ISO 19115:2003", bibitem: { docidentifier: [{ content: "ISO 19115:2003" }] } },
+    ]);
+    expect(doc.series).toEqual([
+      { title: [{ content: "ISO Geographic information" }], abbreviation: { content: "GIS" } },
+    ]);
+    expect(doc.classification).toEqual([{ type: "ICS", content: "35.240.70" }]);
+    expect(doc.ext).toEqual({
+      flavor: "iso",
+      doctype: { content: "international-standard" },
+      ics: [{ code: "35.240.70", text: "Geographic information" }],
+      // A single stored StructuredIdentifier at a list field is presented as
+      // its one-element list.
+      structuredidentifier: [{ type: "ISO" }],
+    });
+  });
+
+  it("is the model schema: the type's fields are the model's, not a hand-written subset", async () => {
+    const { data } = await gql(`{
+      __type(name: "BibliographicItem") { fields { name } }
+      __schema { types { name } }
+    }`);
+    const itemFields = (data!.__type as { fields: { name: string }[] }).fields.map((f) => f.name);
+    for (const field of [
+      "id", "schema_version", "fetched", "type", "formattedref", "title", "source", "docidentifier",
+      "docnumber", "date", "contributor", "edition", "version", "note", "language", "locale", "script",
+      "abstract", "status", "copyright", "relation", "series", "medium", "place", "price", "extent",
+      "size", "accesslocation", "license", "classification", "keyword", "validity", "depiction", "ext",
+      "unmodeled", "key", "flavor", "indexedAt", "raw", "xml",
+    ]) {
+      expect(itemFields, `BibliographicItem.${field}`).toContain(field);
+    }
+    expect(itemFields).not.toContain("docids");
+    expect(itemFields).not.toContain("titles");
+    const typeNames = (data!.__schema as { types: { name: string }[] }).types.map((t) => t.name);
+    for (const name of ["Title", "Docidentifier", "Contributor", "ContributorRole", "Date", "Organization", "Person", "FullName", "Relation", "ItemBase", "Ext", "Status", "StatusStage", "Place", "Series", "ApiVersion", "DocumentConnection"]) {
+      expect(typeNames, name).toContain(name);
+    }
+  });
+
+  it("surfaces unmodeled and raw data losslessly", async () => {
+    const { data, errors } = await gql(`{
+      iso: document(key: "ISO 19115-1:2018") {
+        unmodeled
+        raw
+        keyword { vocab { content } unmodeled }
+        ext { unmodeled }
+      }
+      rfc: document(key: "RFC 8446") { unmodeled ext { unmodeled } }
+    }`);
+    expect(errors).toBeUndefined();
+    const iso = data!.iso as Record<string, unknown>;
+    // Every top-level property of the live-shaped record is a model attribute.
+    expect(iso.unmodeled).toBeNull();
+    // A declared field whose stored shape differs goes to unmodeled whole.
+    expect(iso.keyword).toEqual([{ vocab: null, unmodeled: { vocab: [{ content: "metadata" }] } }]);
+    // Flavor ext fields no generic schema declares.
+    expect((iso.ext as { unmodeled: unknown }).unmodeled).toEqual({ gbtype: "sample-extra" });
+
+    const rfc = data!.rfc as Record<string, unknown>;
+    expect(rfc.unmodeled).toEqual({ provenance: { source: "sample" } });
+    expect((rfc.ext as { unmodeled: unknown }).unmodeled).toEqual({ stream: "IETF" });
+
+    // `raw` is the stored model JSON exactly as stored.
+    const rest = await SELF.fetch("http://localhost/v3/documents/ISO%2019115-1%3A2018");
+    const body = await rest.json<Record<string, unknown>>();
+    delete body.availability;
+    delete body.access;
+    expect(iso.raw).toEqual(body);
   });
 
   it("serves the opt-in xml field from the R2 blob", async () => {
@@ -139,6 +260,32 @@ describe("model-faithful GraphQL", () => {
     expect((data!.document as { xml: string }).xml).toBe(XML("ISO 19115-1:2018"));
     const missing = await gql(`{ document(key: "RFC 8446") { xml } }`);
     expect((missing.data!.document as { xml: string | null }).xml).toBeNull();
+  });
+
+  it("resolves many identifiers in one documentsByKeys operation, aligned with the input", async () => {
+    const { data, errors } = await gql(
+      `query($keys: [ID!]!) { documentsByKeys(keys: $keys) { key flavor title { content } } }`,
+      { keys: ["ISO 19115-1:2018", "ISO19115-1:2018", "RFC8446", "NOPE 1"] },
+    );
+    expect(errors).toBeUndefined();
+    const items = data!.documentsByKeys as ({ key: string; flavor: string; title: { content: string }[] } | null)[];
+    expect(items.map((item) => item && [item.key, item.flavor])).toEqual([
+      ["ISO 19115-1:2018", "iso"],
+      ["ISO 19115-1:2018", "iso"],
+      ["RFC 8446", "rfcs"],
+      null,
+    ]);
+    // Field selection: only the requested fields come back.
+    expect(Object.keys(items[0]!)).toEqual(["key", "flavor", "title"]);
+  }, 30_000); // the miss loads the pubid grammar engines on first use
+
+  it("caps documentsByKeys at 100 keys", async () => {
+    const keys = Array.from({ length: 101 }, (_, i) => `NOPE ${i}`);
+    const { errors } = await gql(
+      `query($keys: [ID!]!) { documentsByKeys(keys: $keys) { key } }`,
+      { keys },
+    );
+    expect(errors?.[0]?.message).toContain("at most 100");
   });
 
   it("paginates the connection with the shared storage v2 SQL", async () => {
@@ -178,7 +325,7 @@ describe("model-faithful GraphQL", () => {
 
   it("filters by doctype and status when the body is in R2", async () => {
     expect(await env.DB.prepare("SELECT data FROM documents_v2 WHERE key = 'ISO 19115-1:2018'").first("data")).toBe("");
-    for (const filter of [`doctype: "standard", flavor: "iso"`, `status: "60"`]) {
+    for (const filter of [`doctype: "international-standard", flavor: "iso"`, `status: "60"`]) {
       const { data, errors } = await gql(`{ documents(${filter}) { edges { node { key } } } }`);
       expect(errors).toBeUndefined();
       expect((data!.documents as { edges: { node: { key: string } }[] }).edges.map((e) => e.node.key))
@@ -186,39 +333,14 @@ describe("model-faithful GraphQL", () => {
     }
   });
 
-  it("resolves many identifiers in one documentsByKeys operation, aligned with the input", async () => {
-    const { data, errors } = await gql(
-      `query($keys: [ID!]!) { documentsByKeys(keys: $keys) { key flavor titles { content } } }`,
-      { keys: ["ISO 19115-1:2018", "ISO19115-1:2018", "RFC8446", "NOPE 1"] },
-    );
-    expect(errors).toBeUndefined();
-    const items = data!.documentsByKeys as ({ key: string; flavor: string; titles: { content: string }[] } | null)[];
-    expect(items.map((item) => item && [item.key, item.flavor])).toEqual([
-      ["ISO 19115-1:2018", "iso"],
-      ["ISO 19115-1:2018", "iso"],
-      ["RFC 8446", "rfcs"],
-      null,
-    ]);
-    // Field selection: only the requested fields come back.
-    expect(Object.keys(items[0]!)).toEqual(["key", "flavor", "titles"]);
-  });
-
-  it("caps documentsByKeys at 100 keys", async () => {
-    const keys = Array.from({ length: 101 }, (_, i) => `NOPE ${i}`);
-    const { errors } = await gql(
-      `query($keys: [ID!]!) { documentsByKeys(keys: $keys) { key } }`,
-      { keys },
-    );
-    expect(errors?.[0]?.message).toContain("at most 100");
-  });
-
   it("traverses a relation target to its BibliographicItem", async () => {
-    const { data } = await gql(`{ document(key: "RFC 8446") { relations { type target item { key flavor docids { content } } } } }`);
-    const [relation] = ((data!.document as { relations: { type: string; target: string; item: unknown }[] }).relations);
+    const { data } = await gql(`{ document(key: "RFC 8446") { relation { type target item { key flavor docidentifier { content } } } } }`);
+    const [relation] = (data!.document as { relation: { type: string; target: string; item: unknown }[] }).relation;
     expect(relation!.type).toBe("obsoletes");
     // The obsoletes target names RFC 8446 itself; the traversal resolves
     // whatever key it names — here the same document.
     expect((relation!.item as { key: string }).key).toBe("RFC 8446");
+    expect((relation!.item as { docidentifier: { content: string }[] }).docidentifier[0]!.content).toBe("RFC 8446");
   });
 
   it("reports flavors and version from storage v2", async () => {

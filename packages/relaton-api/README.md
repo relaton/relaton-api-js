@@ -23,10 +23,16 @@ W3C, 3GPP, …).
   `ResolveResponseSchema`), `/v3/flavors`, `/v3/updates` (per-flavor
   last-update dates, `?since=` filter), `/v3/version`,
   RFC 9457 problem+json errors, OpenAPI 3.1 at `/openapi.json`.
-- **GraphQL** — model-faithful `BibliographicItem` schema at `/graphql`:
-  field-level selection, `documentsByKeys(keys: [ID!]!)` for batch resolution
-  (max 100, results aligned with the input), and per-request batching so one
-  operation fetches its documents in a single D1 batch.
+- **GraphQL** — at `/graphql`, with a schema derived from the Relaton model
+  schema served at `/schema/relaton-bib-item.json`: every model type
+  (`BibliographicItem`, `Title`, `Docidentifier`, `Contributor`, `Relation`,
+  `Ext`, …) and attribute is a field resolved by attribute name from the stored
+  record; API extensions `key`, `flavor`, `indexedAt`, `raw` (stored JSON),
+  `unmodeled` (undeclared or shape-mismatched stored properties — lossless),
+  opt-in `xml`, and `relation { target item }` traversal.
+  `documentsByKeys(keys: [ID!]!)` resolves up to 100 identifiers or keys in
+  one operation (results aligned with the input), and per-request batching
+  fetches the documents of one operation in a single D1 batch.
 - **MCP** — read-only server at `/mcp` (relaton_search / relaton_fetch /
   relaton_cite / relaton_create_record / relaton_verify).
 - **lutaml cloud store** — `/collections`, `/collections/{c}/manifest`,

@@ -38,7 +38,7 @@ IHO, OGC, …) with identifier parsing that matches the pubid gem.
 - GET /v3/resolve?q=…&flavor=…&limit=…&cursor=… — any identifier string → pubid parse + ranked candidate record keys, one per record at its best tier (exact > lookup/slug/docid > dated > undated > subset > supplement > substring > fuzzy), cursor paging via next_cursor; candidates, never authority
 - GET /verify?code=10.17487/RFC8446 — live DOI (CrossRef) / ISBN (OpenLibrary) resolution
 - GET /collections — browsable collections; /collections/{flavor}/entries/{key} — record pages
-- OpenAPI spec: /openapi.json — reference UI: /docs — GraphQL: /graphql (POST; select only the fields you need — document(key), documentsByKeys(keys) for batch resolution, documents(filter, first, after), flavors, version) — JSON Schemas: /schema
+- OpenAPI spec: /openapi.json — reference UI: /docs — GraphQL: /graphql (POST; the schema is derived from the model schema at /schema/relaton-bib-item.json — select only the fields you need; document(key), documentsByKeys(keys) for batch resolution, documents(filter, first, after), flavors, version; raw/unmodeled return any stored data losslessly) — JSON Schemas: /schema
 
 ## MCP server
 - URL: https://api.relaton.org/mcp (Streamable HTTP, JSON-RPC 2.0, public, read-only)

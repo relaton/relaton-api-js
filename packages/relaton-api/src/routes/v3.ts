@@ -1,7 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
-import { getDocument, listFlavorKeys, resolveDocumentByKey, resolveDocumentKey, resolveFallbackDocumentKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
+import { getDocument, listFlavorKeys, resolveDocumentByKey, resolveDocumentByKeyFallback, resolveDocumentKey, resolveFallbackDocumentKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
 import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
 import { lookupDocumentsBatch } from "../lib/batch_lookup";
 import { BatchDocumentsRequestSchema, BatchDocumentsResponseSchema } from "./batch_schema";
@@ -796,6 +796,7 @@ v3Routes.openapi(keyRoute, async (c) => {
   let doc: StorageV2Doc | null = null;
   let primaryFlavor: string | null = null;
   let prefetchedExact: Awaited<ReturnType<typeof getDocumentWithExactRealizations>>["exactRows"] | undefined;
+  const timings = timingsFor(c.req.raw);
 
   // All-parts query: the synthesized aggregate record of the base family
   // (relaton-api-js#300). The gem's cache key renders "... (all parts)".
@@ -839,7 +840,7 @@ v3Routes.openapi(keyRoute, async (c) => {
       // Fast path: canonical Work key PK lookup + exact realization rows in one
       // D1 batch (1 round-trip instead of 2); only check publisher-qualified
       // realization docids and alias/slug fallbacks on miss (relaton-api-js#241, #246).
-      const { doc: direct, exactRows } = await getDocumentWithExactRealizations(c.env.DB, keyText, c.env.BUCKET);
+      const { doc: direct, exactRows } = await getDocumentWithExactRealizations(c.env.DB, keyText, c.env.BUCKET, timings);
       if (direct) {
         primaryFlavor = direct.flavor;
         prefetchedExact = exactRows;
@@ -852,26 +853,41 @@ v3Routes.openapi(keyRoute, async (c) => {
         }
       } else {
         if (!doc) {
-          // The miss path's independent lanes run together (relaton-api-js#382):
+          // The miss path's independent lanes run together (relaton-api-js#382),
+          // and the dataset horizon the 404 carries (relaton-api-js#354) runs
+          // alongside them instead of after the remote check (relaton-api-js#394):
           // the qualified-realization docid, the key fallbacks, the undated
-          // lane and the all-parts aggregate each cost their own D1 round
-          // trip, and an unknown key paid for all of them one after another
-          // (~412 ms cold). Precedence is unchanged: realization docid, key
-          // fallbacks, undated, all-parts.
-          const [qualified, work, undatedDoc, aggregate] = await Promise.all([
-            requestedFlavor ? Promise.resolve(null) : getRealizationByDocid(c.env.DB, keyText, c.env.BUCKET),
-            resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText), c.env.BUCKET),
-            // A bare (undated) key whose editions sit in the undated lane —
-            // a flavour whose records carry no undated identifier (GB) —
-            // answers as its newest edition (relaton-api-js#349); the
-            // undated transformation below serves the most-recent-reference
-            // form.
-            resolveUndatedDocument(c.env.DB, keyText, requestedFlavor ?? null, c.env.BUCKET),
-            // A bare code of a multi-part family whose records are all parts
-            // (GB/T 15843) answers as the family's all-parts aggregate
-            // (relaton-api-js#349).
-            resolveAllPartsDocument(c.env.DB, keyText, c.env.BUCKET, { flavorHint: requestedFlavor ?? null }),
-          ]);
+          // lane, the all-parts aggregate and the horizon. Precedence is
+          // unchanged: realization docid, key fallbacks, undated, all-parts.
+          // The fast path above already missed the canonical key, so the key
+          // lane starts at its fallback batch (no second PK lookup).
+          const horizonP = timings.measure("horizon", () =>
+            datasetHorizon(c.env.DB, keyText, requestedFlavor ?? null, timings));
+          // A lane hit returns without awaiting the horizon; observe its
+          // rejection here so only the 404 path sees it.
+          void horizonP.catch(() => {});
+          const [qualified, work, undatedDoc, aggregate] = await timings.measure("miss", () =>
+            Promise.all([
+              requestedFlavor
+                ? Promise.resolve(null)
+                : getRealizationByDocid(c.env.DB, keyText, c.env.BUCKET, timings),
+              resolveDocumentByKeyFallback(
+                c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText), c.env.BUCKET, timings,
+              ),
+              // A bare (undated) key whose editions sit in the undated lane —
+              // a flavour whose records carry no undated identifier (GB) —
+              // answers as its newest edition (relaton-api-js#349); the
+              // undated transformation below serves the most-recent-reference
+              // form.
+              resolveUndatedDocument(c.env.DB, keyText, requestedFlavor ?? null, c.env.BUCKET, timings),
+              // A bare code of a multi-part family whose records are all parts
+              // (GB/T 15843) answers as the family's all-parts aggregate
+              // (relaton-api-js#349).
+              resolveAllPartsDocument(c.env.DB, keyText, c.env.BUCKET, {
+                flavorHint: requestedFlavor ?? null,
+                timings,
+              }),
+            ]));
           if (qualified) {
             doc = qualified;
           } else if (work) {
@@ -909,8 +925,12 @@ v3Routes.openapi(keyRoute, async (c) => {
             // answered, not a bare world-negative (relaton-api-js#354): the
             // horizon headers say which generation and whether the dataset's
             // holdings for the key's edition year are complete.
-            const horizon = await datasetHorizon(c.env.DB, keyText, requestedFlavor ?? null);
-            return problem(c, 404, "Not Found", `unknown key ${keyText}`, horizonHeaders(horizon));
+            const horizon = await horizonP;
+            const serverTiming = timings.serverTiming();
+            return problem(c, 404, "Not Found", `unknown key ${keyText}`, {
+              ...horizonHeaders(horizon),
+              ...(serverTiming ? { "Server-Timing": serverTiming } : {}),
+            });
           }
         }
       }

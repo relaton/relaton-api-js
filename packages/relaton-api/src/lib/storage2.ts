@@ -304,7 +304,23 @@ export async function resolveDocumentByKey(
   // Fast PK lookup first (95%+ hit rate on canonical keys).
   const direct = await getDocument(db, keyText, bucket, timings);
   if (direct) return direct;
+  return resolveDocumentByKeyFallback(db, keyText, norm, slugRender, bucket, timings);
+}
 
+/**
+ * The fallback half of `resolveDocumentByKey`, for a caller that already knows
+ * `keyText` is not a record key (relaton-api-js#394): the normalised lookup
+ * keys (doc_keys), the record's identifiers and the pubid slug form, in one
+ * D1 batch.
+ */
+export async function resolveDocumentByKeyFallback(
+  db: D1Database,
+  keyText: string,
+  norm: string,
+  slugRender: string | null,
+  bucket: R2Bucket,
+  timings?: PhaseTimings,
+): Promise<StorageV2Doc | null> {
   const results = await db.batch<DocRow>(fallbackLookups(db, ALIASED_DOC_COLUMNS, keyText, norm, slugRender));
   timings?.d1(results);
   for (const res of results) {

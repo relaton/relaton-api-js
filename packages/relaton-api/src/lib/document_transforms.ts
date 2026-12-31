@@ -16,6 +16,7 @@ import { getDocument, scalarText, type StorageV2Doc } from "./storage2.ts";
 import { docBodyOf } from "./doc_bodies.ts";
 import { componentsOf, editionYearOf, parseId, parseIdUrn } from "../pubid/engine.ts";
 import { lanesFor, placeholders } from "../pubid/lanes.ts";
+import type { PhaseTimings } from "./timing";
 
 export interface DateRange {
   before: string | null;
@@ -460,6 +461,7 @@ export async function resolveUndatedDocument(
   keyText: string,
   flavorHint: string | null,
   bucket: R2Bucket,
+  timings?: PhaseTimings,
 ): Promise<StorageV2Doc | null> {
   const query = await parseId(keyText, flavorHint ?? undefined);
   // Only a key that names no edition of its own: a dated key is an exact
@@ -469,11 +471,13 @@ export async function resolveUndatedDocument(
   if (!lanes.undated.length) return null;
   const flavorClause = flavorHint ? ` AND flavor = ?${lanes.undated.length + 1}` : "";
   const binds = flavorHint ? [...lanes.undated, flavorHint] : lanes.undated;
-  const row = await db.prepare(
+  const res = await db.prepare(
     `SELECT key FROM documents_search WHERE undated_norm IN (${placeholders(lanes.undated)})${flavorClause}
      ORDER BY year DESC, key ASC LIMIT 1`,
-  ).bind(...binds).first<{ key: string }>();
-  return row ? getDocument(db, row.key, bucket) : null;
+  ).bind(...binds).all<{ key: string }>();
+  timings?.d1(res);
+  const row = res.results?.[0];
+  return row ? getDocument(db, row.key, bucket, timings) : null;
 }
 
 interface FamilyRow {
@@ -506,16 +510,18 @@ export async function resolveAllPartsDocument(
   db: D1Database,
   base: string,
   bucket: R2Bucket,
-  opts: { flavorHint?: string | null; range?: DateRange | null } = {},
+  opts: { flavorHint?: string | null; range?: DateRange | null; timings?: PhaseTimings } = {},
 ): Promise<StorageV2Doc | null> {
   const lanes = await lanesFor(base, opts.flavorHint ?? null);
   if (!lanes.allParts.length) return null;
-  const { results } = await db.prepare(
+  const families = await db.prepare(
     `SELECT s.key, s.flavor, s.file, s.docid, s.year, d.indexed_at
      FROM documents_search AS s JOIN documents_v2 AS d ON d.key = s.key
      WHERE s.allparts_norm IN (${placeholders(lanes.allParts)})
      ORDER BY s.key`,
   ).bind(...lanes.allParts).all<FamilyRow>();
+  opts.timings?.d1(families);
+  const results = families.results;
   const rows = results ?? [];
   if (!rows.length) return null;
 
@@ -551,7 +557,7 @@ export async function resolveAllPartsDocument(
   const others = members
     .filter((member) => member.part !== baseMember.part)
     .sort((a, b) => compareTextDesc(a.docid, b.docid));
-  const baseDoc = await getDocument(db, baseMember.row.key, bucket);
+  const baseDoc = await getDocument(db, baseMember.row.key, bucket, opts.timings);
   if (!baseDoc) return null;
   const transformed = await allPartsData(baseDoc.data, baseMember.row.flavor, others.map((member) => member.docid));
   if (!transformed) return null;

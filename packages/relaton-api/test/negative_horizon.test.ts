@@ -87,6 +87,19 @@ describe("the dataset horizon on an unknown key's 404 (relaton-api-js#354)", () 
     expect(res.status).toBe(404);
     expect(res.headers.get("X-Relaton-Negative")).toBeNull();
   });
+
+  it("attributes the miss path phases in Server-Timing without changing the horizon headers", async () => {
+    const res = await miss(`/v3/documents/${encodeURIComponent("ISO 9001:2020")}`);
+    expect(res.status).toBe(404);
+    expect(res.headers.get("X-Relaton-Flavor")).toBe("iso");
+    expect(res.headers.get("X-Relaton-Dataset-Last-Modified")).toBe(HORIZON);
+    expect(res.headers.get("X-Relaton-Negative")).toBe("authoritative");
+    expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
+    const header = res.headers.get("Server-Timing") ?? "";
+    const names = header.split(",").map((part) => part.trim().split(";")[0]);
+    expect(names).toEqual(expect.arrayContaining(["miss", "horizon", "remote", "d1"]));
+    expect(header).toMatch(/d1;dur=[\d.]+;desc="rows_read=\d+"/);
+  });
 });
 
 describe("isAuthoritativeYear", () => {

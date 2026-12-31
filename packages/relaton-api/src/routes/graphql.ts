@@ -1,14 +1,13 @@
+import { GraphQLError } from "graphql";
 import { createSchema, createYoga } from "graphql-yoga";
 import type { Context, Handler } from "hono";
 import type { AppEnv, Env } from "../env";
+import { getDocumentsByKeys, lookupDocumentsBatch } from "../lib/batch_lookup";
 import {
-  getDocument,
-  getDocumentByLookupKey,
   scalarText,
   searchDocumentPages,
   type StorageV2Doc,
 } from "../lib/storage2";
-import { normKey } from "../pubid/keys.ts";
 
 // The model-faithful GraphQL schema (TODO.api/04): it mirrors the Relaton
 // bibliographic model, reading the lossless `data` JSON from storage v2 —
@@ -17,6 +16,8 @@ import { normKey } from "../pubid/keys.ts";
 const typeDefs = /* GraphQL */ `
   type Query {
     document(key: ID!): BibliographicItem
+    "Resolve many identifiers or keys at once; results align with keys and are null where unknown."
+    documentsByKeys(keys: [ID!]!): [BibliographicItem]!
     documents(
       key: String
       title: String
@@ -255,8 +256,75 @@ const bibliographicItemFields = {
   },
 };
 
+/**
+ * Per-request document loader: every document a single GraphQL operation
+ * touches is fetched in batches instead of one D1 round trip per field.
+ * `load` resolves identifiers and keys through the PUBID-aware batch lookup
+ * (same lanes as GET /v3/documents/{key}); calls made in the same tick share
+ * one lookup batch. `loadExact` fetches stored keys in one D1 batch.
+ */
+export interface DocumentLoader {
+  load(query: string): Promise<StorageV2Doc | null>;
+  loadExact(keys: string[]): Promise<(StorageV2Doc | null)[]>;
+}
+
+export function createDocumentLoader(env: Env): DocumentLoader {
+  let queue: { query: string; resolve: (doc: StorageV2Doc | null) => void; reject: (reason: unknown) => void }[] = [];
+  let scheduled = false;
+  // One answer per identifier for the life of the request: a document named
+  // by several fields (documentsByKeys, several relations) is fetched once.
+  const cache = new Map<string, Promise<StorageV2Doc | null>>();
+  const exactCache = new Map<string, Promise<StorageV2Doc | null>>();
+
+  const flush = async () => {
+    const batch = queue;
+    queue = [];
+    scheduled = false;
+    const queries = [...new Set(batch.map((item) => item.query.trim()))];
+    try {
+      const matches = await lookupDocumentsBatch(env.DB, env.BUCKET, queries);
+      const byQuery = new Map<string, StorageV2Doc>();
+      for (const match of matches) {
+        if (match.status === "found") byQuery.set(match.query, match.doc);
+      }
+      for (const item of batch) item.resolve(byQuery.get(item.query.trim()) ?? null);
+    } catch (error) {
+      for (const item of batch) item.reject(error);
+    }
+  };
+
+  return {
+    load(query) {
+      const key = query.trim();
+      let cached = cache.get(key);
+      if (!cached) {
+        cached = new Promise<StorageV2Doc | null>((resolve, reject) => {
+          queue.push({ query: key, resolve, reject });
+          if (!scheduled) {
+            scheduled = true;
+            queueMicrotask(() => {
+              void flush();
+            });
+          }
+        });
+        cache.set(key, cached);
+      }
+      return cached;
+    },
+    async loadExact(keys) {
+      const missing = [...new Set(keys.filter((key) => key.length > 0 && !exactCache.has(key)))];
+      if (missing.length) {
+        const fetched = await getDocumentsByKeys(env.DB, env.BUCKET, missing);
+        for (const key of missing) exactCache.set(key, Promise.resolve(fetched.get(key) ?? null));
+      }
+      return Promise.all(keys.map((key) => exactCache.get(key) ?? Promise.resolve(null)));
+    },
+  };
+}
+
 interface GqlContext {
   env: Env;
+  loader: DocumentLoader;
 }
 
 interface RelationFilterInput {
@@ -277,12 +345,18 @@ interface DocumentsArgs {
   first?: number | null;
 }
 
+const DOCUMENTS_BY_KEYS_MAX = 100;
+
 const resolvers = {
   Query: {
-    document: async (_p: unknown, args: { key: string }, ctx: GqlContext) =>
-      (await getDocument(ctx.env.DB, args.key, ctx.env.BUCKET))
-      ?? (await getDocumentByLookupKey(ctx.env.DB, normKey(args.key), ctx.env.BUCKET))
-      ?? (await getDocumentByLookupKey(ctx.env.DB, normKey(args.key).replace(/-/g, ""), ctx.env.BUCKET)),
+    document: (_p: unknown, args: { key: string }, ctx: GqlContext) => ctx.loader.load(args.key),
+
+    documentsByKeys: async (_p: unknown, args: { keys: string[] }, ctx: GqlContext) => {
+      if (args.keys.length > DOCUMENTS_BY_KEYS_MAX) {
+        throw new GraphQLError(`documentsByKeys accepts at most ${DOCUMENTS_BY_KEYS_MAX} keys`);
+      }
+      return Promise.all(args.keys.map((key) => ctx.loader.load(key)));
+    },
 
     documents: async (_p: unknown, args: DocumentsArgs, ctx: GqlContext) => {
       const first = Math.min(Math.max(args.first ?? 20, 1), 100);
@@ -301,7 +375,7 @@ const resolvers = {
       });
       const hasNextPage = rows.length > first;
       const page = rows.slice(0, first);
-      const docs = await Promise.all(page.map((r) => getDocument(ctx.env.DB, r.key, ctx.env.BUCKET)));
+      const docs = await ctx.loader.loadExact(page.map((r) => r.key));
       const edges = docs
         .filter((d): d is StorageV2Doc => d !== null)
         .map((doc) => ({
@@ -345,7 +419,7 @@ const resolvers = {
       relation.bibitem?.docidentifier?.[0]?.content ?? relation.target ?? null,
     item: async (relation: { bibitem?: { docidentifier?: { content?: string }[] }; target?: string }, _a: unknown, ctx: GqlContext) => {
       const target = relation.bibitem?.docidentifier?.[0]?.content ?? relation.target;
-      return target ? getDocument(ctx.env.DB, target, ctx.env.BUCKET) : null;
+      return target ? ctx.loader.load(target) : null;
     },
   },
 
@@ -370,9 +444,9 @@ const resolvers = {
 };
 
 export function graphqlRoute(): Handler<AppEnv> {
-  const yoga = createYoga<{ env: Env }>({
+  const yoga = createYoga<{ env: Env; loader: DocumentLoader }>({
     schema: createSchema({ typeDefs, resolvers }),
     graphqlEndpoint: "/graphql",
   });
-  return (c: Context<AppEnv>) => yoga(c.req.raw, { env: c.env });
+  return (c: Context<AppEnv>) => yoga(c.req.raw, { env: c.env, loader: createDocumentLoader(c.env) });
 }

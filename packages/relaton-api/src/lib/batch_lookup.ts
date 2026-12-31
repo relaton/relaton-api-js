@@ -21,13 +21,13 @@ import type { StorageV2Doc } from "./storage2.ts";
 
 /** D1 caps a statement at 100 bound parameters; stay under it. */
 const IN_CHUNK = 80;
-/** R2 body reads in flight at once. */
-const BODY_CONCURRENCY = 32;
+/** R2 body reads in flight at once: a full 100-query batch reads in one wave. */
+const BODY_CONCURRENCY = 100;
 
 const DOC_COLUMNS = "key, flavor, file, data, digest, indexed_at";
 
 export interface BatchLookupOptions {
-  /** R2 body reads in flight at once (default 32). */
+  /** R2 body reads in flight at once (default 100). */
   concurrency?: number;
 }
 

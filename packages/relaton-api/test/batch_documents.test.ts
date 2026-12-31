@@ -11,6 +11,7 @@ import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
+import otherTitlesFtsSql from "../migrations/0027_documents_search_other_titles_fts.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 
 // POST /v3/documents/batch: many queries, one request, one result per query.
@@ -160,7 +161,7 @@ beforeAll(async () => {
     latencySql,
     realizationsSql, realizationsDigestSql,
     storeProtocolSql,
-    otherTitlesSql,
+    otherTitlesSql, otherTitlesFtsSql,
   ]) {
     await env.DB.batch(splitSqlStatements(sql).map((statement) => env.DB.prepare(statement)));
   }

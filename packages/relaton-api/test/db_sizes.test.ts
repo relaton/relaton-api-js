@@ -3,6 +3,7 @@ import { env } from "cloudflare:test";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
+import otherTitlesFtsSql from "../migrations/0027_documents_search_other_titles_fts.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
@@ -21,7 +22,7 @@ const failingOn = (pattern: RegExp): RunQuery => async (sql, params) => {
 };
 
 beforeAll(async () => {
-  for (const sql of [storageV2Sql, searchV2Sql, otherTitlesSql, trigramSql, latencySql, realizationsSql, realizationsDigestSql]) {
+  for (const sql of [storageV2Sql, searchV2Sql, otherTitlesSql, otherTitlesFtsSql, trigramSql, latencySql, realizationsSql, realizationsDigestSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
   }
   const data = JSON.stringify({ title: "x".repeat(2000) });

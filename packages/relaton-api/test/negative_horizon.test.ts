@@ -4,6 +4,7 @@ import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
+import otherTitlesFtsSql from "../migrations/0027_documents_search_other_titles_fts.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
@@ -15,7 +16,7 @@ import { splitSqlStatements } from "./split-sql";
 const HORIZON = "2026-12-24";
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, trigramSql, realizationsSql, realizationsDigestSql, storeProtocolSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, otherTitlesFtsSql, trigramSql, realizationsSql, realizationsDigestSql, storeProtocolSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((statement) => env.DB.prepare(statement)));
   }
   const token = (env as unknown as { ADMIN_TOKEN?: string }).ADMIN_TOKEN ?? "";

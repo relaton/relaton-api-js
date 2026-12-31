@@ -4,6 +4,7 @@ import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
+import otherTitlesFtsSql from "../migrations/0027_documents_search_other_titles_fts.sql?raw";
 import type { RunQuery } from "../src/lib/db_sizes";
 import { dropProjectionTable, moveOtherTitles } from "../src/lib/titles_to_search";
 import { splitSqlStatements } from "./split-sql";
@@ -39,7 +40,7 @@ beforeEach(async () => {
       "contributors", "relations", "classifications", "documents_v2", "flavors_v2"]
       .map((table) => env.DB.prepare(`DROP TABLE IF EXISTS ${table}`)),
   );
-  for (const sql of [storageV2Sql, searchV2Sql, trigramSql, otherTitlesSql]) {
+  for (const sql of [storageV2Sql, searchV2Sql, trigramSql, otherTitlesSql, otherTitlesFtsSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
   }
   await env.DB.batch(DOCUMENTS.flatMap((d) => [

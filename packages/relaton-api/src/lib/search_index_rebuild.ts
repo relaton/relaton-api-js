@@ -10,8 +10,12 @@ export interface SearchHealth {
 }
 
 const SEARCH_INDEXES = [
-  { table: "documents_search_fts", columns: "docid, title, abstract", rows: "fts_rows" },
-  { table: "documents_search_trigram", columns: "docid, title, norm", rows: "trigram_rows" },
+  // other_titles is 565 MB of text (eu alone 544 MB; relaton-api-js#369): a
+  // 1000-row window keeps one statement's FTS build inside D1's request
+  // budget, where the trigram index (docid, title, norm only) takes the
+  // caller's step.
+  { table: "documents_search_fts", columns: "docid, title, abstract, other_titles", rows: "fts_rows", step: 1_000 },
+  { table: "documents_search_trigram", columns: "docid, title, norm", rows: "trigram_rows", step: 0 },
 ] as const;
 
 const TRIGGER_COUNT = bulkTriggerDropStatements().length;
@@ -127,11 +131,12 @@ export async function rebuildSearchIndexes(run: RunQuery, options: RebuildOption
   const maxRowid = Number(top?.n ?? 0);
 
   for (const index of SEARCH_INDEXES) {
+    const indexStep = index.step || step;
     let from = 1;
     let failures = 0;
     let isUnknown = false;
     while (from <= maxRowid) {
-      const to = from + step - 1;
+      const to = from + indexStep - 1;
       try {
         if (isUnknown) {
           const isStored = (await indexedUpTo(run, index.table)) >= from;

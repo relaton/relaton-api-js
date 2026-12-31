@@ -36,7 +36,7 @@ import { diffRecords, previousEdition, relationBetween, type DiffSide } from "..
 import { renderAtomFeed } from "../lib/atom";
 import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
-import { canFuzzyLaneAddRecords, collectionFuzzyQuery, ftsPhrase, searchCollectionByText, textCondition } from "../lib/collection_search";
+import { canFuzzyLaneAddRecords, collectionFuzzyQuery, ftsPhrase, otherTitlesHighlights, searchCollectionByText, textCondition } from "../lib/collection_search";
 import { recordGrammarMiss } from "../lib/obs";
 import { datasetHorizon, horizonHeaders } from "../lib/dataset_horizon";
 import { readRemoteDocument, REMOTE_RETRY_AFTER_SECONDS, REMOTE_UNAVAILABLE_PROBLEM_TYPE } from "../remote/read";
@@ -301,7 +301,12 @@ const collectionRoute = createRoute({
       doctype: z.string().optional(),
       status: z.string().optional(),
       q: z.string().optional().openapi({
-        description: "A substring of the primary identifier or of the title that the result shows: the English main title, or the first available title. It does not search the titles in other languages",
+        description:
+          "Search text. A `q` of 3+ characters matches a substring of the primary identifier or of the title that the result " +
+          "shows (the English main title, or the first available title) through the trigram index, and the titles in other " +
+          "languages by words through the keyword index (`other_titles`). A shorter `q` matches a substring of the " +
+          "identifier, the shown title or an other-language title. An item whose match is in an other-language title " +
+          "carries `highlight` — the matched title with the matched words in `<mark>` (relaton-api-js#369).",
       }),
     }),
   },
@@ -1018,11 +1023,15 @@ v3Routes.openapi(collectionRoute, async (c) => {
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
 
+  // A match in another-language title shows the title that matched
+  // (relaton-api-js#369): the keyword index's snippet of other_titles.
+  const otherHighlights = text ? await otherTitlesHighlights(c.env.DB, text, page.map((r) => r.key)) : new Map<string, string>();
   const items = page.map((r) => ({
     key: r.key,
     flavor: r.flavor,
     docid: r.docid ?? null,
     title: r.title ?? null,
+    ...(otherHighlights.has(r.key) ? { highlight: otherHighlights.get(r.key) } : {}),
     api: `/v3/documents/${encodeURIComponent(r.key)}`,
   }));
 
@@ -1569,7 +1578,7 @@ const searchRoute = createRoute({
   },
   responses: {
     200: {
-      description: `Relevance-ranked documents under rank contract ${RANK_CONTRACT.version}, with per-lane ranks, a Link header while the ranked window has more. Each item carries \`api\` (the document URL, /v3/documents/{key}), \`exports\` — that URL per export format: bibtex, ris, csl-json, xml, yaml — and \`availability\`. The \`facets\` carry the keyword-hit counts per flavor, doctype and status, and folded to \`availability\`. The Link header carries the watch feed for the query (\`rel="alternate"; type="application/atom+xml"\`)`,
+      description: `Relevance-ranked documents under rank contract ${RANK_CONTRACT.version}, with per-lane ranks, a Link header while the ranked window has more. Each item carries \`api\` (the document URL, /v3/documents/{key}), \`exports\` — that URL per export format: bibtex, ris, csl-json, xml, yaml — and \`availability\`. The keyword lane searches docid, title, abstract and the titles in other languages (other_titles, migration 0027); \`highlight\` is the matched text — the keyword lane's other-language title snippet (\`<mark>\` around the matched words) or the trigram lane's docid/title snippet. The \`facets\` carry the keyword-hit counts per flavor, doctype and status, and folded to \`availability\`. The Link header carries the watch feed for the query (\`rel="alternate"; type="application/atom+xml"\`)`,
       content: { "application/json": { schema: z.any() } },
     },
     422: { description: "Blank query or malformed cursor", content: { "application/problem+json": { schema: z.any() } } },

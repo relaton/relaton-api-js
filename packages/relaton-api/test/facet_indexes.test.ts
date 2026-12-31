@@ -9,10 +9,11 @@ import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import facetIndexesSql from "../migrations/0019_documents_search_facet_indexes.sql?raw";
+import facetCoverSql from "../migrations/0028_documents_search_facet_indexes.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, otherTitlesFtsSql, dropV1Sql, trigramSql, latencySql, facetIndexesSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, otherTitlesFtsSql, dropV1Sql, trigramSql, latencySql, facetIndexesSql, facetCoverSql]) {
     const statements = splitSqlStatements(sql);
     await env.DB.batch(statements.map((s) => env.DB.prepare(s)));
   }
@@ -62,5 +63,41 @@ describe("0019_documents_search_facet_indexes (#276)", () => {
       ...candidates,
     );
     expect(plan.some((line) => line.includes("idx_ds_flavor_file") && line.includes("file=?"))).toBe(true);
+  });
+});
+
+describe("0028_documents_search_facet_indexes (#395)", () => {
+  it.each([
+    ["flavor = 'iso'", ["publisher", "doctype", "year"], "idx_ds_flavor_facet"],
+    ["year = 2020", ["publisher", "doctype", "year", "flavor"], "idx_ds_year_facet"],
+    ["doctype = 'standard'", ["publisher", "year", "flavor"], "idx_ds_doctype_facet"],
+  ])("answers the facets under %s from a covering composite index", async (filter, dimensions, index) => {
+    for (const dimension of dimensions as string[]) {
+      const plan = await planOf(facetQuery(dimension, filter as string));
+      const text = plan.join("\n");
+      expect(text, `${filter} / ${dimension}`).toContain(`COVERING INDEX ${index}`);
+      expect(text, `${filter} / ${dimension}`).not.toMatch(/SCAN documents_search\b/);
+    }
+  });
+
+  it("answers the equality-filtered dimension from a covering index", async () => {
+    for (const [filter, dimension] of [["flavor = 'iso'", "flavor"], ["doctype = 'standard'", "doctype"]]) {
+      const text = (await planOf(facetQuery(dimension, filter))).join("\n");
+      expect(text, `${filter} / ${dimension}`).toContain("COVERING INDEX");
+      expect(text, `${filter} / ${dimension}`).not.toMatch(/SCAN documents_search\b/);
+    }
+  });
+
+  it("answers a combined flavor and year filter from a covering index", async () => {
+    for (const dimension of ["publisher", "doctype", "year", "flavor"]) {
+      const text = (await planOf(facetQuery(dimension, "flavor = 'iso' AND year = 2020"))).join("\n");
+      expect(text, dimension).toContain("COVERING INDEX");
+      expect(text, dimension).not.toMatch(/SCAN documents_search\b/);
+    }
+  });
+
+  it("answers the unfiltered publisher facet from the partial publisher index", async () => {
+    const plan = await planOf(facetQuery("publisher"));
+    expect(plan.join("\n")).toContain("COVERING INDEX idx_ds_publisher");
   });
 });

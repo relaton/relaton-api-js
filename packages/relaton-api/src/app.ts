@@ -28,6 +28,7 @@ IHO, OGC, …) with identifier parsing that matches the pubid gem.
 
 ## HTTP API (read-only, no auth)
 - GET /v3/documents/{key} — one record by key; Accept: application/json | application/relaton+xml | application/xml | application/yaml | application/x-bibtex | text/x-research-info-systems | application/vnd.citationstyles.csl+json (or ?format=json|xml|yaml|bibtex|ris|csl-json); the JSON answer carries availability (open|preview|commercial|unknown) and access — the publisher's page, the recorded preview link, and the co-publisher / authorised-reseller realizations of the same work
+- POST /v3/documents/batch {"queries": ["ISO 9001:2015", "RFC 8446", …], "format"?: "json|yaml|bibtex|ris|csl-json", "select"?: ["title", "date", …]} — resolve up to 100 identifiers or keys in one request (same lanes as GET /v3/documents/{key}); one result per query in request order with matched_by (key|lookup|slug|docid|undated), availability, and record (or content in another format); select projects top-level JSON fields
 - GET /v3/updates.atom?q=… — Atom 1.0 update feed (fleet-wide, per flavor /v3/flavors/{flavor}/updates.atom); ?q= is a watch query resolved like /v3/resolve (a designation, a prefix, a keyword)
 - GET /v3/documents?q=…&flavor=…&doctype=…&status=…&year=…&cursor=…&limit=… — key-ordered search, Link-header paging
 - GET /v3/documents/keys?flavor=…&cursor=…&limit=… — every document key of a flavor, key-ordered, up to 50000 a page → {keys, next_cursor, total}
@@ -37,7 +38,7 @@ IHO, OGC, …) with identifier parsing that matches the pubid gem.
 - GET /v3/resolve?q=…&flavor=…&limit=…&cursor=… — any identifier string → pubid parse + ranked candidate record keys, one per record at its best tier (exact > lookup/slug/docid > dated > undated > subset > supplement > substring > fuzzy), cursor paging via next_cursor; candidates, never authority
 - GET /verify?code=10.17487/RFC8446 — live DOI (CrossRef) / ISBN (OpenLibrary) resolution
 - GET /collections — browsable collections; /collections/{flavor}/entries/{key} — record pages
-- OpenAPI spec: /openapi.json — reference UI: /docs — GraphQL: /graphql — JSON Schemas: /schema
+- OpenAPI spec: /openapi.json — reference UI: /docs — GraphQL: /graphql (POST; select only the fields you need — document(key), documentsByKeys(keys) for batch resolution, documents(filter, first, after), flavors, version) — JSON Schemas: /schema
 
 ## MCP server
 - URL: https://api.relaton.org/mcp (Streamable HTTP, JSON-RPC 2.0, public, read-only)
@@ -56,6 +57,10 @@ Records are Relaton bibliographic items (relaton.org/model); the TypeScript
 implementation with zod schemas and YAML/XML/AsciiBib serializers is
 relaton-ts (github.com/relaton/relaton-api-js, packages/relaton-ts).
 `;
+
+// Read-only POST endpoints: like GET they run on a D1 read-replication
+// session (see the session middleware below).
+const READ_ONLY_POST_PATHS = new Set(["/v3/documents/batch", "/v3/cite"]);
 
 export function createApp(configInput: unknown = {}) {
   const config: RelatonApiConfig = parseConfig(configInput);
@@ -97,14 +102,15 @@ export function createApp(configInput: unknown = {}) {
   // replica only through the Sessions API: a plain env.DB query still runs
   // on the single-threaded primary, and a burst of searches exhausts its
   // 10-second resource budget ("Dataset busy" 503, relaton#851). Each
-  // GET/HEAD request opens a fresh unconstrained session, so the read can
-  // be served from the replica nearest the client. The admin/ingest POST
+  // GET/HEAD request — and each read-only POST (/v3/documents/batch,
+  // /v3/cite) — opens a fresh unconstrained session, so the read can be
+  // served from the replica nearest the client. The admin/ingest POST
   // routes keep the plain binding and stay on the primary.
   app.use("*", async (c, next) => {
     const db = (c.env as { DB?: D1Database } | undefined)?.DB;
     if (
       db && typeof db.withSession === "function" &&
-      (c.req.method === "GET" || c.req.method === "HEAD")
+      (c.req.method === "GET" || c.req.method === "HEAD" || READ_ONLY_POST_PATHS.has(c.req.path))
     ) {
       // A derived env per request — c.env is the shared bindings object, and
       // the prototype chain still resolves every other binding.
@@ -148,6 +154,8 @@ export function createApp(configInput: unknown = {}) {
   app.use("/create/preview", rateLimitGuard);
   // Batch POST: one request fans out to up to 50 reference checks.
   app.use("/v3/validate", rateLimitGuard);
+  // Batch document fetch: one POST resolves up to 100 queries.
+  app.use("/v3/documents/batch", rateLimitGuard);
   // Contribution submissions are authenticated but still public-write.
   app.use("/v3/contributions", rateLimitGuard);
 

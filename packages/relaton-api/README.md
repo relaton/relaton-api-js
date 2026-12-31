@@ -14,13 +14,19 @@ W3C, 3GPP, …).
   then a **remote-cache** entry — a DOI this API fetched, validated and stored
   itself, behind the `REMOTE_CACHE_*` vars, see the repository README),
   `/v3/documents`
-  (key-ordered cursor paging with filters), `/v3/documents/keys` (every key
+  (key-ordered cursor paging with filters), `POST /v3/documents/batch` (up to
+  100 identifiers or keys resolved in one request, one result per query in
+  order, optional `format` and JSON `select` projection),
+  `/v3/documents/keys` (every key
   of a flavor in large pages, with its `doc_count`), `/v3/resolve` (identifier string
   → pubid parse + ranked candidate keys; types `ResolveResponse` /
   `ResolveResponseSchema`), `/v3/flavors`, `/v3/updates` (per-flavor
   last-update dates, `?since=` filter), `/v3/version`,
   RFC 9457 problem+json errors, OpenAPI 3.1 at `/openapi.json`.
-- **GraphQL** — model-faithful `BibliographicItem` schema at `/graphql`.
+- **GraphQL** — model-faithful `BibliographicItem` schema at `/graphql`:
+  field-level selection, `documentsByKeys(keys: [ID!]!)` for batch resolution
+  (max 100, results aligned with the input), and per-request batching so one
+  operation fetches its documents in a single D1 batch.
 - **MCP** — read-only server at `/mcp` (relaton_search / relaton_fetch /
   relaton_cite / relaton_create_record / relaton_verify).
 - **lutaml cloud store** — `/collections`, `/collections/{c}/manifest`,

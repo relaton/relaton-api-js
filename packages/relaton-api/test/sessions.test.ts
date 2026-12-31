@@ -3,8 +3,9 @@ import { createApp } from "../src/app";
 
 // relaton#851: D1 read replication is enabled on both databases
 // (read_replication.mode = auto) but Cloudflare reaches it only through the
-// Sessions API. A GET/HEAD request runs on a fresh unconstrained session;
-// a POST keeps the plain binding (the primary).
+// Sessions API. A GET/HEAD request — and a read-only POST such as the batch
+// document fetch — runs on a fresh unconstrained session; a write POST keeps
+// the plain binding (the primary).
 function fakeDb(seen: string[]) {
   const statement = (name: string) => {
     const stmt = {
@@ -77,5 +78,23 @@ describe("D1 read replication sessions (relaton#851)", () => {
     );
     expect(res.status).toBe(200);
     expect(seen.filter((s) => s.startsWith("withSession"))).toEqual([]);
+  });
+
+  it("serves the read-only batch POST through a fresh first-unconstrained session", async () => {
+    const seen: string[] = [];
+    const app = createApp({});
+    const res = await app.request(
+      "https://api.relaton.org/v3/documents/batch",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ queries: ["ISO 9001"] }),
+      },
+      { DB: fakeDb(seen) } as never,
+    );
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(seen).toContain("withSession:first-unconstrained");
+    expect(seen).toContain("session.prepare");
+    expect(seen).not.toContain("primary.prepare");
   });
 });

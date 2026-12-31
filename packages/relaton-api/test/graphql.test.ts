@@ -186,6 +186,32 @@ describe("model-faithful GraphQL", () => {
     }
   });
 
+  it("resolves many identifiers in one documentsByKeys operation, aligned with the input", async () => {
+    const { data, errors } = await gql(
+      `query($keys: [ID!]!) { documentsByKeys(keys: $keys) { key flavor titles { content } } }`,
+      { keys: ["ISO 19115-1:2018", "ISO19115-1:2018", "RFC8446", "NOPE 1"] },
+    );
+    expect(errors).toBeUndefined();
+    const items = data!.documentsByKeys as ({ key: string; flavor: string; titles: { content: string }[] } | null)[];
+    expect(items.map((item) => item && [item.key, item.flavor])).toEqual([
+      ["ISO 19115-1:2018", "iso"],
+      ["ISO 19115-1:2018", "iso"],
+      ["RFC 8446", "rfcs"],
+      null,
+    ]);
+    // Field selection: only the requested fields come back.
+    expect(Object.keys(items[0]!)).toEqual(["key", "flavor", "titles"]);
+  });
+
+  it("caps documentsByKeys at 100 keys", async () => {
+    const keys = Array.from({ length: 101 }, (_, i) => `NOPE ${i}`);
+    const { errors } = await gql(
+      `query($keys: [ID!]!) { documentsByKeys(keys: $keys) { key } }`,
+      { keys },
+    );
+    expect(errors?.[0]?.message).toContain("at most 100");
+  });
+
   it("traverses a relation target to its BibliographicItem", async () => {
     const { data } = await gql(`{ document(key: "RFC 8446") { relations { type target item { key flavor docids { content } } } } }`);
     const [relation] = ((data!.document as { relations: { type: string; target: string; item: unknown }[] }).relations);

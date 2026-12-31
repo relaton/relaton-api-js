@@ -3,6 +3,8 @@ import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
 import { getDocument, listFlavorKeys, resolveDocumentByKey, resolveDocumentKey, resolveFallbackDocumentKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
 import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
+import { lookupDocumentsBatch } from "../lib/batch_lookup";
+import { BatchDocumentsRequestSchema, BatchDocumentsResponseSchema } from "./batch_schema";
 import { AVAILABILITY_VALUES, accessLinksFor, availabilityFacet, availabilityOf } from "../lib/availability";
 import {
   allPartsBaseOf,
@@ -245,6 +247,29 @@ const keyRoute = createRoute({
     404: { description: "Unknown key, unknown flavor realization, or no edition in the requested publication date range. An unknown key's 404 carries the dataset horizon of the key's flavor when it parses to one: `X-Relaton-Flavor`, `X-Relaton-Dataset-Last-Modified` (the flavor's last dataset commit), `X-Relaton-Dataset-Indexed-At`, and `X-Relaton-Negative: authoritative | provisional` — `authoritative` when the key is dated and its edition year predates the dataset horizon (the 404 is then `Cache-Control: public, max-age=300`), `provisional` otherwise; none of these on a remote-cache negative (`X-Relaton-Cache: negative`). A remote-cached key answers 404 here too — a source-confirmed miss, or a namespace this deployment does not parse", content: { "application/problem+json": { schema: z.any() } } },
     406: { description: "XML requested but no bibdata XML is stored (or the answer is a synthesized all-parts/undated/date-range representation), or an Accept header names only types this route cannot serve (anything outside application/relaton+xml, application/xml, application/yaml, application/x-yaml, application/x-bibtex, text/x-research-info-systems, application/vnd.citationstyles.csl+json, application/json)", content: { "application/problem+json": { schema: z.any() } } },
     503: { description: "The remote cache is enabled for this key's namespace, nothing is stored for it, and the upstream could not answer. Retry after Retry-After", content: { "application/problem+json": { schema: z.any() } } },
+  },
+});
+
+const batchRoute = createRoute({
+  method: "post",
+  path: "/v3/documents/batch",
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: BatchDocumentsRequestSchema,
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description:
+        "One result per query, in request order: the found record (its stored model JSON in `record`, or the rendered text in `content` for the yaml and citation-export formats) with its key, flavor, availability, generation and matching lane, or `not_found`. Many lookups in one request share one D1 batch of index probes and parallel body reads instead of one round trip per key.",
+      content: { "application/json": { schema: BatchDocumentsResponseSchema } },
+    },
+    400: { description: "Malformed body: queries missing, empty or over the 100-query limit", content: { "application/problem+json": { schema: z.any() } } },
+    422: { description: "`select` given with a format other than json", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
 
@@ -885,6 +910,54 @@ v3Routes.openapi(keyRoute, async (c) => {
     })));
   } catch { /* no execution context — skip caching */ }
   return served;
+}, (result, c) => {
+  if (!result.success) {
+    return problem(c, 400, "Bad Request", result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
+  }
+});
+
+// Batch document fetch: many queries in, one result per query in request
+// order. The lookups share one D1 batch of index probes and parallel body
+// reads (lib/batch_lookup), so a client building a bibliography does not
+// fan out one HTTP request and one D1 round trip per reference.
+v3Routes.openapi(batchRoute, async (c) => {
+  const body = c.req.valid("json");
+  const format = body.format ?? "json";
+  if (body.select && format !== "json") {
+    return problem(c, 422, "Unprocessable Content", "select applies to format=json only");
+  }
+  const matches = await lookupDocumentsBatch(c.env.DB, c.env.BUCKET, body.queries);
+  let found = 0;
+  const results = matches.map((match) => {
+    if (match.status !== "found") return { query: match.query, status: "not_found" as const };
+    found += 1;
+    const item = {
+      query: match.query,
+      status: "found" as const,
+      key: match.doc.key,
+      flavor: match.doc.flavor,
+      matched_by: match.matchedBy,
+      indexed_at: match.doc.indexedAt,
+      availability: availabilityOf(match.doc.flavor),
+    };
+    if (format === "json") {
+      const data = match.doc.data;
+      const record = body.select
+        ? Object.fromEntries(
+          body.select
+            .filter((field) => Object.prototype.hasOwnProperty.call(data, field))
+            .map((field) => [field, data[field]]),
+        )
+        : data;
+      return { ...item, record };
+    }
+    const content = format === "yaml" ? yamlOf(match.doc.data) : renderExport(match.doc.data, format);
+    return { ...item, content };
+  });
+  return c.json({
+    results,
+    summary: { total: results.length, found, not_found: results.length - found },
+  }, 200);
 }, (result, c) => {
   if (!result.success) {
     return problem(c, 400, "Bad Request", result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));

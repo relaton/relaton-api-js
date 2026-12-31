@@ -64,7 +64,8 @@ describe("the model-schema GraphQL generator", () => {
     }
   });
 
-  it("names every generated type a valid GraphQL name", () => {    const valid = /^[_A-Za-z][_0-9A-Za-z]*$/;
+  it("names every generated type a valid GraphQL name", () => {
+    const valid = /^[_A-Za-z][_0-9A-Za-z]*$/;
     for (const type of model.types) {
       expect(type.name, type.name).toMatch(valid);
       expect(type.name.startsWith("__")).toBe(false);

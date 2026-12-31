@@ -4,6 +4,7 @@ import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
+import otherTitlesFtsSql from "../migrations/0027_documents_search_other_titles_fts.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
@@ -49,7 +50,7 @@ async function ingest(flavor: string, rows: unknown[]) {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, latencySql, realizationsSql, realizationsDigestSql, storeProtocolSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, otherTitlesFtsSql, dropV1Sql, trigramSql, latencySql, realizationsSql, realizationsDigestSql, storeProtocolSql]) {
     const statements = splitSqlStatements(sql);
     await env.DB.batch(statements.map((s) => env.DB.prepare(s)));
   }
@@ -455,5 +456,121 @@ describe("canFuzzyLaneAddRecords", () => {
     const res = await SELF.fetch(`http://localhost/v3/documents?q=${encodeURIComponent("no such words")}`);
     expect(res.headers.get("Server-Timing")).not.toMatch(/trigram/);
     expect(await res.json<Page>()).toEqual({ items: [], fuzzy_hits: [], next_cursor: null });
+  });
+});
+
+// The titles in other languages (relaton-api-js#369): other_titles rides the
+// keyword index (migration 0027), so a word query finds a document by its
+// French title too — in /v3/documents?q=, /v3/search and the facets — and the
+// result shows the title that matched.
+describe("searching the titles in other languages", () => {
+  type Hit = { key: string; title?: string | null; flavor?: string; lanes?: Record<string, number | string>; highlight?: string };
+  type PageHits = { items: Hit[]; fuzzy_hits: Hit[]; next_cursor: string | null };
+  const FR_TITLE = "Représentation normalisée de la localisation géographique par coordonnées";
+
+  beforeAll(async () => {
+    await ingest("iso", [
+      {
+        key: "ISO 6709:2022",
+        file: "data/iso-6709-2022.yaml",
+        data: {
+          doctype: "standard",
+          docidentifier: [{ content: "ISO 6709:2022", type: "ISO", primary: true }],
+          title: [
+            { content: "Standard representation of geographic point location by coordinates", type: "main", language: ["en"] },
+            { content: FR_TITLE, type: "main", language: ["fr"] },
+          ],
+          date: [{ type: "published", at: "2022-01-01" }],
+        },
+        keys: ["ISO6709:2022"],
+      },
+      {
+        key: "ISO 6709:2008",
+        file: "data/iso-6709-2008.yaml",
+        data: {
+          doctype: "standard",
+          docidentifier: [{ content: "ISO 6709:2008", type: "ISO", primary: true }],
+          title: [{ content: "Representation of geographic point location by coordinates", type: "main", language: ["en"] }],
+          date: [{ type: "published", at: "2008-01-01" }],
+        },
+        keys: ["ISO6709:2008"],
+      },
+    ]);
+    // A document that only its other-language title answers the probe below,
+    // among 30 whose shown title holds the word (the bounded scan fills its
+    // page with those; the other-language hit sorts first and is merged in).
+    await ingest("xsf", [
+      {
+        key: "XSF D0000",
+        file: "data/xsf-d0000.yaml",
+        data: {
+          doctype: "standard",
+          docidentifier: [{ content: "XSF D0000", type: "XSF", primary: true }],
+          title: [
+            { content: "Unrelated title", type: "main", language: ["en"] },
+            { content: "Une notice mergeprobe sans rapport", type: "main", language: ["fr"] },
+          ],
+          date: [{ type: "published", at: "2020-01-01" }],
+        },
+        keys: ["XSFD0000"],
+      },
+      ...Array.from({ length: 30 }, (_, i) => {
+        const key = `XSF D${String(i + 1).padStart(4, "0")}`;
+        return {
+          key,
+          file: `data/xsf-d${String(i + 1).padStart(4, "0")}.yaml`,
+          data: DOC(key, "XSF", "2020", `Mergeprobe item ${i + 1}`),
+          keys: [key.replace(/\s+/g, "")],
+        };
+      }),
+    ]);
+  });
+
+  it("finds a document by its French title in /v3/documents?q= and shows the matched title", async () => {
+    const res = await SELF.fetch(`http://localhost/v3/documents?q=${encodeURIComponent("géographique")}`);
+    expect(res.status).toBe(200);
+    const body = await res.json<PageHits>();
+    expect(body.items.map((i) => i.key)).toEqual(["ISO 6709:2022"]);
+    expect(body.items[0]!.title).toBe("Standard representation of geographic point location by coordinates");
+    expect(body.items[0]!.highlight).toContain("<mark>géographique</mark>");
+    expect(body.items[0]!.highlight).toContain("Représentation normalisée");
+  });
+
+  it("folds the letter case and the accents of the other-language query", async () => {
+    const body = await (await SELF.fetch(`http://localhost/v3/documents?q=GEOGRAPHIQUE`)).json<PageHits>();
+    expect(body.items.map((i) => i.key)).toEqual(["ISO 6709:2022"]);
+  });
+
+  it("serves a query shorter than a trigram against an other-language title", async () => {
+    const body = await (await SELF.fetch(`http://localhost/v3/documents?q=${encodeURIComponent("é")}`)).json<PageHits>();
+    expect(body.items.map((i) => i.key)).toContain("ISO 6709:2022");
+  });
+
+  it("merges the other-language hits into a full page of the bounded scan, in key order", async () => {
+    // The trigram scan fills its page with the shown-title matches
+    // (XSFD0001..); the other-language lane's hit (XSFD0000) sorts first and
+    // is merged in.
+    const body = await (await SELF.fetch(`http://localhost/v3/documents?q=Mergeprobe&limit=10`)).json<PageHits>();
+    expect(body.items.map((i) => i.key)).toEqual(Array.from({ length: 10 }, (_, i) => `XSF D${String(i).padStart(4, "0")}`).slice(0, 10));
+    expect(body.items[0]!.highlight).toContain("<mark>mergeprobe</mark>");
+    expect(body.items[1]!.key).toBe("XSF D0001");
+  });
+
+  it("counts an other-language title match in the facets", async () => {
+    const res = await SELF.fetch(`http://localhost/v3/documents/facets?q=${encodeURIComponent("géographique")}`);
+    expect(res.status).toBe(200);
+    const body = await res.json<{ facets: { flavor: { value: string; n: number }[] } }>();
+    expect(body.facets.flavor).toEqual([{ value: "iso", n: 1 }]);
+  });
+
+  it("finds the document by its French title in /v3/search, in the keyword lane, with the highlight", async () => {
+    const res = await SELF.fetch(`http://localhost/v3/search?q=${encodeURIComponent("géographique")}`);
+    expect(res.status).toBe(200);
+    const body = await res.json<{ items: Hit[] }>();
+    const hit = body.items.find((i) => i.key === "ISO 6709:2022");
+    expect(hit).toBeDefined();
+    expect(hit!.title).toBe("Standard representation of geographic point location by coordinates");
+    expect(hit!.lanes?.keyword).toBeGreaterThanOrEqual(1);
+    expect(hit!.highlight).toContain("<mark>géographique</mark>");
   });
 });

@@ -33,7 +33,7 @@ walks and exports. Use `/v3/search` when the order must mean relevance.
 
    | Lane | Source | Lane order | Weight |
    |---|---|---|---|
-   | `keyword` | FTS5 `documents_search_fts` (docid, title, abstract), prefix-AND tokens | `bm25()` | 1.0 |
+   | `keyword` | FTS5 `documents_search_fts` (docid, title, abstract, other_titles — the titles in other languages), prefix-AND tokens | `bm25()` | 1.0 |
    | `trigram` | FTS5 trigram `documents_search_trigram` (docid, title, norm), phrase-quoted, `q` of 3+ characters | FTS5 `rank` | 0.6 |
    | `semantic` | Vectorize `relaton-records`, BGE base embeddings of docid + title + abstract | cosine | 0.8 |
 
@@ -77,7 +77,7 @@ walks and exports. Use `/v3/search` when the order must mean relevance.
 
 - `lanes` gives the rank of the item in each lane that holds it, and the
   identifier tier when it is pinned. It explains the position of the item.
-- `highlight` comes from the trigram lane, when that lane matched.
+- `highlight` is the matched text: the keyword lane's `other_titles` snippet when the match is in a title in another language (the matched words in `<mark>`; relaton-api-js#369), else the trigram lane's docid/title snippet when that lane matched.
 - `semantic` is `true` only when the semantic lane ran and answered. Without
   the AI and Vectorize bindings, or when they fail, the other lanes answer
   alone. This is never an error.

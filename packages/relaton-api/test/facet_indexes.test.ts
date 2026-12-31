@@ -81,7 +81,8 @@ describe("0028_documents_search_facet_indexes (#395)", () => {
   });
 
   it("answers the equality-filtered dimension from a covering index", async () => {
-    for (const [filter, dimension] of [["flavor = 'iso'", "flavor"], ["doctype = 'standard'", "doctype"]]) {
+    const cases: [string, string][] = [["flavor = 'iso'", "flavor"], ["doctype = 'standard'", "doctype"]];
+    for (const [filter, dimension] of cases) {
       const text = (await planOf(facetQuery(dimension, filter))).join("\n");
       expect(text, `${filter} / ${dimension}`).toContain("COVERING INDEX");
       expect(text, `${filter} / ${dimension}`).not.toMatch(/SCAN documents_search\b/);

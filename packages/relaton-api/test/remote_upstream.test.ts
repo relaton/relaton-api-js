@@ -182,4 +182,20 @@ describe("UpstreamClient", () => {
     expect((await probing.client.get(URL_A, BUDGET)).ok).toBe(true);
     expect(upstreamHostSnapshot(1_000)[0]).toMatchObject({ failures: 0, open: false });
   });
+
+  it("lets one optional call narrow its own attempts and timeout", async () => {
+    let calls = 0;
+    const throttled = (async () => {
+      calls++;
+      return response(429, "slow down", { "Retry-After": "1" });
+    }) as unknown as typeof fetch;
+    const { client } = clientWith(throttled);
+    const outcome = await client.get(URL_A, BUDGET, {}, { maxAttempts: 2 });
+    expect(outcome.ok).toBe(false);
+    expect(calls).toBe(2);
+    // The client's own default (3) still governs a call without options.
+    calls = 0;
+    await client.get(URL_A, BUDGET);
+    expect(calls).toBe(3);
+  });
 });

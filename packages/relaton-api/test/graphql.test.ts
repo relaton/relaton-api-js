@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { SELF, env } from "cloudflare:test";
+import { createApp } from "../src/app";
 import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
@@ -352,5 +353,22 @@ describe("model-derived GraphQL", () => {
       { flavor: "rfcs", repo: "relaton/relaton-data-rfcs", docCount: 1 },
     ]);
     expect((data!.version as { relaton: string }).relaton).toBe("3.0.4");
+  });
+  it("answers 503 + Retry-After when D1 is overloaded instead of a 200 with errors", async () => {
+    const fakeDb = {
+      prepare: () => {
+        throw new Error("D1_ERROR: D1 DB is overloaded");
+      },
+    };
+    const overloadedEnv = Object.create(env, { DB: { value: fakeDb, enumerable: true } });
+    const res = await createApp({}).request("http://localhost/graphql", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: '{ document(key: "ISO 19115-1:2018") { key } }' }),
+    }, overloadedEnv as never);
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Retry-After")).toBe("60");
+    const body = await res.json<{ errors?: { message: string }[] }>();
+    expect(body.errors?.[0]?.message).toContain("D1 DB is overloaded");
   });
 });

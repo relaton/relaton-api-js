@@ -347,7 +347,7 @@ describe("content negotiation and conditional requests", () => {
 
 describe("negative caching", () => {
   it("caches a doi.org-confirmed miss and repeats it without asking again", async () => {
-    responder = (url) => (url.startsWith("https://doi.org/ra/") ? json([]) : undefined);
+    responder = (url) => (url.startsWith("https://doi.org/ra/") ? json([]) : new Response("Resource not found.", { status: 404 }));
     const first = await get();
     expect(first.res.status).toBe(404);
     expect(first.res.headers.get("content-type")).toContain("application/problem+json");
@@ -395,7 +395,7 @@ describe("negative caching", () => {
 
   it("answers a DOI of an agency it cannot parse as a miss, without caching it", async () => {
     responder = (url) => {
-      if (!url.startsWith("https://doi.org/ra/")) return undefined;
+      if (!url.startsWith("https://doi.org/ra/")) return new Response("Resource not found.", { status: 404 });
       return json([{ RA: "DataCite", status: "HTTP 200 OK" }]);
     };
     const { res } = await get();
@@ -548,7 +548,9 @@ describe("retries and throttling", () => {
     responder = () => new Response("slow down", { status: 429, headers: { "Retry-After": "60" } });
     const { res } = await get();
     expect(res.status).toBe(503);
-    expect(upstreamCalls).toHaveLength(1);
+    // The agency lookup and the work lookup run together: each asked once, neither retried.
+    expect(upstreamCalls).toHaveLength(2);
+    expect(upstreamCalls.filter((u) => u.startsWith("https://api.crossref.org/"))).toHaveLength(1);
     expect(await storedEntry()).toBeNull();
   });
 });

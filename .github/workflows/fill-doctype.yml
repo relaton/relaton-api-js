@@ -1,0 +1,82 @@
+name: fill-doctype
+
+# Fills documents_search.doctype from the stored record bodies
+# (relaton-api-js#368). deriveSearchRow read a top-level data.doctype that the
+# live records do not carry (the value is in ext.doctype.content), so the rows
+# ingested before the fix have doctype NULL. Drives the worker's
+# /admin/fill-doctype route: it resolves each body from the bucket and writes
+# only the doctype column (the FTS and trigram sync triggers do not fire, so
+# the full-text entries are not rewritten).
+#
+# Resumable: pass `after` with the last key of an interrupted run. Idempotent:
+# a row whose doctype already matches is not written.
+
+on:
+  workflow_dispatch:
+    inputs:
+      after:
+        description: "Start after this key (from an interrupted run)"
+        type: string
+        required: false
+        default: ""
+      until:
+        description: "Stop before this key (one driver per key range)"
+        type: string
+        required: false
+        default: ""
+      limit:
+        description: "Scan at most N rows (empty = all)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  # The ingest lane: never interleave with an ingest wave's writes.
+  group: ingest-d1
+  cancel-in-progress: false
+
+jobs:
+  fill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 720
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Record the Time Travel bookmark to restore to
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eo pipefail
+          LIVE=$(node --experimental-strip-types scripts/d1_flip.ts status | jq -r .live_name)
+          npx wrangler d1 time-travel info "$LIVE" | tee time-travel.txt
+          {
+            echo "## Time Travel bookmark of $LIVE before the doctype fill"
+            echo '```'
+            cat time-travel.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Fill documents_search.doctype
+        env:
+          ADMIN_TOKEN: ${{ secrets.CLOUDFLARE_ADMIN_TOKEN }}
+          AFTER: ${{ inputs.after }}
+          UNTIL: ${{ inputs.until }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          set -eo pipefail
+          node --experimental-strip-types scripts/fill_doctype.ts \
+            --worker https://api.relaton.org --rows 900 \
+            ${LIMIT:+--limit "$LIMIT"} ${AFTER:+--after "$AFTER"} ${UNTIL:+--until "$UNTIL"} | tee fill.jsonl
+          {
+            echo "## Doctype fill"
+            echo '```json'
+            tail -1 fill.jsonl
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

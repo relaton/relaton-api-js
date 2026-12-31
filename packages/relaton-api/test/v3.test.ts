@@ -214,7 +214,7 @@ describe("GET /v3/documents/{key}", () => {
       const res = await SELF.fetch(`http://localhost/v3/documents/ISO%2099999:2999?format=${format}`);
       expect(res.status, format).toBe(200);
       expect(res.headers.get("content-type"), format).toContain(type);
-      expect(res.headers.get("Vary"), format).toBe("Accept");
+      expect(res.headers.get("Vary"), format).toBe("Accept, Accept-Encoding");
       expect(await res.text(), format).toBe(expected);
     }
   });

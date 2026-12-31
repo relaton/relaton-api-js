@@ -389,8 +389,12 @@ export async function rankedSearch(
     db.batch(batchStmts),
     (async (): Promise<string[]> => {
       if (!env || p.semantic === false) return [];
-      const { semanticSearchV2 } = await import("./semantic");
-      return (await semanticSearchV2(env, q, depth)).map((h) => h.key);
+      const run = async (): Promise<string[]> => {
+        const { semanticSearchV2 } = await import("./semantic");
+        return (await semanticSearchV2(env, q, depth)).map((h) => h.key);
+      };
+      // The semantic lane's own duration in Server-Timing (relaton-api-js#383).
+      return timings ? await timings.measure("semantic", run) : await run();
     })(),
   ]);
   timings?.d1(batchRes);

@@ -41,6 +41,11 @@ IHO, OGC, …) with identifier parsing that matches the pubid gem.
 - GET /collections — browsable collections; /collections/{flavor}/entries/{key} — record pages
 - OpenAPI spec: /openapi.json — reference UI: /docs — GraphQL: /graphql (POST; the schema is derived from the model schema at /schema/relaton-bib-item.json — select only the fields you need; document(key), documentsByKeys(keys) for batch resolution, documents(filter, first, after), flavors, version; raw/unmodeled return any stored data losslessly) — JSON Schemas: /schema
 
+## Transport notes
+- XML, YAML and the citation exports (BibTeX, RIS, CSL-JSON) are gzip-compressed when the client sends Accept-Encoding: gzip (bodies over 1 KB); JSON is compressed by the edge. The ETag is the tag of the uncompressed body.
+- Send a User-Agent header: the Cloudflare zone blocks the default Python urllib User-Agent (HTTP 403, Cloudflare error 1010). curl, python-requests, axios, Go and browsers pass.
+- Warm document reads are served from the edge (X-Relaton-Cache: hit) without a D1 query; a re-ingest invalidates them.
+
 ## MCP server
 - URL: https://api.relaton.org/mcp (Streamable HTTP, JSON-RPC 2.0, public, read-only)
 - Tools: relaton_search, relaton_fetch (yaml|xml|json), relaton_cite (Metanorma anchor + AsciiBib block),

@@ -191,6 +191,51 @@ function ifNoneMatchSatisfied(header: string | undefined, etag: string): boolean
   return (header ?? "").split(",").map((t) => t.trim()).some((t) => t === "*" || opaque(t) === opaque(etag));
 }
 
+const COMPRESS_MIN_BYTES = 1024;
+
+/** Whether Accept-Encoding allows gzip (an explicit `q=0` for gzip declines it). */
+function acceptsGzip(header: string | undefined): boolean {
+  if (!header) return false;
+  return header.split(",").some((part) => {
+    const [name = "", ...params] = part.trim().toLowerCase().split(";");
+    if (name.trim() !== "gzip") return false;
+    const q = params.map((p) => p.trim()).find((p) => p.startsWith("q="));
+    return q === undefined || Number(q.slice(2)) > 0;
+  });
+}
+
+async function gzipText(text: string): Promise<Uint8Array> {
+  const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/** JSON is compressed by the edge automatically; the other representations also vary on Accept-Encoding. */
+function varyOf(type: string): string {
+  return type === JSON_TYPE ? "Accept" : "Accept, Accept-Encoding";
+}
+
+/**
+ * The 200 of a document representation, gzipped when the client accepts it
+ * and the body is worth compressing (relaton-api-js#385). JSON is left to
+ * Cloudflare's automatic compression; XML, YAML and the citation exports are
+ * not compressed by the edge, so the worker does it with CompressionStream.
+ * The ETag stays the tag of the uncompressed body.
+ */
+async function encodedResponse(
+  c: any,
+  body: string,
+  type: string,
+  headers: Record<string, string>,
+): Promise<Response> {
+  const bytes = new TextEncoder().encode(body);
+  const compress = type !== JSON_TYPE && bytes.length >= COMPRESS_MIN_BYTES && acceptsGzip(c.req.header("accept-encoding"));
+  if (!compress) return c.body(body, 200, { "Content-Type": type, ...headers });
+  return new Response((await gzipText(body)) as unknown as BodyInit, {
+    status: 200,
+    headers: { "Content-Type": type, ...headers, "Content-Encoding": "gzip" },
+  });
+}
+
 function yamlOf(data: Record<string, unknown>): string {
   return dumpYaml(data, { lineWidth: -1 });
 }
@@ -732,9 +777,12 @@ v3Routes.openapi(keyRoute, async (c) => {
         }
         if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) return c.body(null, 304, caching);
         if (c.req.method === "HEAD") return c.body(null, 200, caching);
-        const served = new Response(hit.body, hit);
-        served.headers.set("X-Relaton-Cache", "hit");
-        return served;
+        const cachedHeaders: Record<string, string> = {};
+        hit.headers.forEach((value, name) => {
+          if (!["content-encoding", "content-length", "content-type", "x-relaton-cache"].includes(name)) cachedHeaders[name] = value;
+        });
+        cachedHeaders["X-Relaton-Cache"] = "hit";
+        return encodedResponse(c, await hit.text(), aliasedType!, cachedHeaders);
       }
     } catch { /* cache unavailable in this runtime — resolve through D1 */ }
   }
@@ -916,13 +964,18 @@ v3Routes.openapi(keyRoute, async (c) => {
       const hit = await edge.match(cacheKeyOf(doc, type, variant));
       if (hit) {
         const etag = hit.headers.get("ETag")!;
-        const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "hit", ...realizationHeaders };
+        const vary = varyOf(type);
+        const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "hit", ...realizationHeaders, Vary: vary };
         if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) return c.body(null, 304, caching);
         if (c.req.method === "HEAD") return c.body(null, 200, caching);
-        const served = new Response(hit.body, hit);
-        served.headers.set("X-Relaton-Cache", "hit");
-        for (const [hk, hv] of Object.entries(realizationHeaders)) served.headers.set(hk, hv);
-        return served;
+        const cachedHeaders: Record<string, string> = {};
+        hit.headers.forEach((value, name) => {
+          if (!["content-encoding", "content-length", "content-type", "x-relaton-cache"].includes(name)) cachedHeaders[name] = value;
+        });
+        for (const [hk, hv] of Object.entries(realizationHeaders)) cachedHeaders[hk] = hv;
+        cachedHeaders.Vary = vary;
+        cachedHeaders["X-Relaton-Cache"] = "hit";
+        return encodedResponse(c, await hit.text(), type, cachedHeaders);
       }
     } catch { /* cache unavailable in this runtime — build normally */ }
   }
@@ -961,7 +1014,8 @@ v3Routes.openapi(keyRoute, async (c) => {
   }
 
   const etag = await etagOf(body);
-  const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "miss", ...realizationHeaders, ...representationHeaders };
+  const storedHeaders = { "Content-Type": type, ETag: etag, "Cache-Control": IMMUTABLE, ...realizationHeaders, ...representationHeaders, Vary: varyOf(type) };
+  const caching = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "miss", ...realizationHeaders, ...representationHeaders, Vary: varyOf(type) };
   if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) {
     return c.body(null, 304, caching);
   }
@@ -969,7 +1023,7 @@ v3Routes.openapi(keyRoute, async (c) => {
     try {
       const versionedKey = cacheKeyOf(doc, type, variant);
       c.executionCtx.waitUntil(edge.put(versionedKey, new Response(body, {
-        headers: { "Content-Type": type, ETag: etag, "Cache-Control": IMMUTABLE, ...realizationHeaders },
+        headers: storedHeaders,
       })));
       if (aliasKey) {
         const pointerKey = aliasKey;
@@ -988,11 +1042,11 @@ v3Routes.openapi(keyRoute, async (c) => {
     } catch { /* no execution context — skip caching */ }
     return c.body(null, 200, caching);
   }
-  const served = c.body(body, 200, { "Content-Type": type, ...caching });
+  const served = await encodedResponse(c, body, type, { ...caching, "X-Relaton-Cache": "miss" });
   try {
     const versionedKey = cacheKeyOf(doc, type, variant);
     c.executionCtx.waitUntil(edge.put(versionedKey, new Response(body, {
-      headers: served.headers,
+      headers: storedHeaders,
     })));
     if (aliasKey) {
       const pointerKey = aliasKey;

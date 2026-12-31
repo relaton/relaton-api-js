@@ -235,7 +235,8 @@ describe("a cold GET of a DOI key", () => {
     expect(body.relation[0]!.bibitem.title).toEqual([{ type: "main", content: "The Parent Book", script: "Latn" }]);
     const batch = upstreamCalls.find((u) => u.includes("/works?"));
     expect(batch).toContain(`filter=doi:${encodeURIComponent(TARGET)}`);
-    expect(batch).not.toContain("https");
+    expect(batch).not.toContain("https%3A");
+    expect(batch).not.toContain("doi.org");
     expect(upstreamCalls).toHaveLength(3);
   });
 

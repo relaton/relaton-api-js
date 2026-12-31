@@ -9,8 +9,8 @@ can deploy its own instance of this API — see [Deploying your own](#deploying-
 | Endpoint | Purpose |
 |---|---|
 | `GET /` | Landing page with live coverage stats and a search demo |
-| `GET /v3/documents/{key}` | One document by key — `Accept: application/json` (default) / `application/relaton+xml` / `application/yaml`; strong ETag + immutable caching, `If-None-Match` → 304, HEAD; unknown keys fall back through normalized tokens (case/spacing/hyphens). `<base> (all parts)` serves the synthesized all-parts aggregate; an undated key serves the most-recent-reference form of its edition; `publication_date_before=` / `publication_date_after=` (YYYY-MM-DD) select an edition by publication date. The JSON representation carries `availability` (`open` / `preview` / `commercial` / `unknown` — the flavour class the facet and the search filter count) and `access`, the places the document can be obtained from: the record's own normalised link (`role: publisher`, `reseller` for a resold designation), the recorded preview link (`role: preview`), and the other realizations of the same work (co-publisher editions and the authorised reseller's page, e.g. BSI's for an ASTM work). A key no dataset document answers may be a **remote-cache** identity (a DOI, when its namespace is allowlisted — see [Remote cache](#remote-cache)): the answer is the item this API fetched, validated and stored from the upstream, served with `X-Relaton-Remote-*` provenance headers |
-| `POST /v3/documents/batch` | Batch document fetch: `{"queries": ["ISO 9001:2015", "RFC 8446", …], "format"?: "json\|yaml\|bibtex\|ris\|csl-json", "select"?: ["title", "date", …]}` → one result per query in request order, max 100 queries. Each query walks the same identity lanes as `GET /v3/documents/{key}` (stored key, publisher-qualified realization docid, normalised lookup keys, recorded identifiers, pubid slug, then the undated lane's newest edition) and reports `matched_by` (`key`/`lookup`/`slug`/`docid`/`undated`), `key`, `flavor`, `indexed_at`, `availability` and the record (or `content` in another format), plus `summary: {total, found, not_found}`. All lookups share one D1 batch and parallel R2 body reads; `select` (JSON only) projects top-level fields. GET-only features (remote-cache fallback, all-parts, publication-date ranges, `access` links) are not part of a batch answer |
+| `GET /v3/documents/{key}` | One document by key — `Accept: application/json` (default) / `application/relaton+xml` / `application/yaml`; strong ETag + immutable caching, `If-None-Match` → 304, HEAD; unknown keys fall back through normalized tokens (case/spacing/hyphens). `<base> (all parts)` serves the synthesized all-parts aggregate; an undated key serves the most-recent-reference form of its edition; `publication_date_before=` / `publication_date_after=` (YYYY-MM-DD) select an edition by publication date. The JSON representation carries `availability` (`open` / `preview` / `commercial` / `unknown` — the flavour class the facet and the search filter count) and `access`, the places the document can be obtained from: the record's own normalised link (`role: publisher`, `reseller` for a resold designation), the recorded preview link (`role: preview`), and the other realizations of the same work (co-publisher editions and the authorised reseller's page, e.g. BSI's for an ASTM work). A key no dataset document answers may be a **remote-cache** identity (a DOI or ISBN, when its namespace is allowlisted — see [Remote cache](#remote-cache)): the answer is the item this API fetched, validated and stored from the upstream, served with `X-Relaton-Remote-*` provenance headers |
+| `POST /v3/documents/batch` | Batch document fetch: `{"queries": ["ISO 9001:2015", "RFC 8446", …], "format"?: "json\|yaml\|bibtex\|ris\|csl-json", "select"?: ["title", "date", …]}` → one result per query in request order, max 100 queries. Each query walks the same identity lanes as `GET /v3/documents/{key}` (stored key, publisher-qualified realization docid, normalised lookup keys, recorded identifiers, pubid slug, then the undated lane's newest edition) and reports `matched_by` (`key`/`lookup`/`slug`/`docid`/`undated`/`remote`), `key`, `flavor`, `indexed_at`, `availability` and the record (or `content` in another format), plus `summary: {total, found, not_found}`. All lookups share one D1 batch and parallel R2 body reads; `select` (JSON only) projects top-level fields. A remote-cache identity (a DOI, an ISBN) the dataset misses answers from the remote cache (`matched_by: "remote"`): stored entries freely, the first 8 cold remote queries of a request fetched from the upstream. GET-only features (all-parts, publication-date ranges, `access` links) are not part of a batch answer |
 | `GET /v3/documents?q=&flavor=&doctype=&status=&year=&cursor=&limit=` | Key-ordered search with cursor paging (`Link: rel="next"`, `next_cursor`); RFC 9457 problem+json errors. `q` matches a substring of the primary identifier or of the title that the result shows, in any script and any letter case, through the trigram index. The shown title is the English main title, or the first available title. `q` does not search the titles in other languages; the GraphQL `title` filter does. The `fuzzy_hits` lane adds normalized-token matches |
 | `GET /v3/documents/keys?flavor=&cursor=&limit=` | Every document key of one flavor, key-ordered, up to 50,000 a page (default 10,000) → `{keys, next_cursor, total}`. Each key resolves at `/v3/documents/{key}`; `total` is `doc_count` of `/v3/flavors`, which every ingest keeps equal to the rows of the flavor. Strong ETag, `If-None-Match` → 304, `Cache-Control: public, max-age=300`. Use it for sitemaps (#215) |
 | `GET /v3/search?q=&flavor=&doctype=&status=&year=&availability=&semantic=&cursor=&limit=` | Relevance-ranked hybrid search: identifier pin, then keyword (bm25) + trigram + semantic lanes fused by weighted RRF, per-lane ranks on every item, each item's `availability` and an `availability` facet beside `flavor`/`doctype`/`status` — see [the rank contract](docs/search-rank-contract.md). `availability=` keeps one level in every lane, the identifier pin included |
@@ -21,7 +21,7 @@ can deploy its own instance of this API — see [Deploying your own](#deploying-
 | `GET /v3/updates?since=YYYY-MM-DD` | Per-flavor last update → `{generated_at, flavors: [{flavor, repo, doc_count, updated_at, indexed_at, index_sha256, ingest}]}`, flavor-ordered. `updated_at` is the dataset's own last-update date — the machine index manifest's `generated`, stamped on ingest as `last_modified` — falling back to `indexed_at` while it is null. `since` (a date, or a full ISO timestamp; a bare date reads at its UTC day start) keeps only record sets whose `updated_at` is on/after that point; an invalid value is 400 problem+json. Strong ETag, `If-None-Match` → 304, `Cache-Control: public, max-age=60` |
 | `GET /schema`, `GET /schema/relaton-{bib-item,ietf-item}.json` | The model JSON Schemas (draft 2020-12), served from the `relaton` npm package |
 | `GET /openapi.json`, `GET /docs` | OpenAPI 3.1 spec + Scalar UI |
-| `POST /graphql` | GraphQL across all flavors. The schema is derived from the Relaton model schema served at `/schema/relaton-bib-item.json`: one GraphQL type per model definition (`BibliographicItem`, `Title`, `Docidentifier`, `Contributor`, `Date`, `Relation`, `Ext`, …) and every model attribute as a field, resolved by attribute name from the stored record JSON. `document(key)` resolves through the same identifier lanes as the REST document route; `documentsByKeys(keys: [ID!]!)` resolves up to 100 identifiers or keys in one operation (results aligned with the input and `null` where unknown); `documents(key/flavor/title/year/doctype/status/contributor/relation, first/after)` searches; `flavors` and `version` complete the surface. API extension fields: `key`, `flavor`, `indexedAt`, opt-in `xml` from R2, `raw` (the stored JSON exactly as stored), `unmodeled` (stored properties the model type does not declare, or whose shape differs — lossless), and `relation { target item }` traversal. Per-request batching fetches the documents of one operation in a single D1 batch instead of one query per field. GraphiQL playground at GET `/graphql` |
+| `POST /graphql` | GraphQL across all flavors. The schema is derived from the Relaton model schema served at `/schema/relaton-bib-item.json`: one GraphQL type per model definition (`BibliographicItem`, `Title`, `Docidentifier`, `Contributor`, `Date`, `Relation`, `Ext`, …) and every model attribute as a field, resolved by attribute name from the stored record JSON. `document(key)` resolves through the same identifier lanes as the REST document route (the remote cache included: a DOI or ISBN key answers the fetched item); `documentsByKeys(keys: [ID!]!)` resolves up to 100 identifiers or keys in one operation (results aligned with the input and `null` where unknown; remote-cache keys: stored entries freely, the first 8 cold remote keys of the operation fetched from the upstream); `documents(key/flavor/title/year/doctype/status/contributor/relation, first/after)` searches; `flavors` and `version` complete the surface. API extension fields: `key`, `flavor`, `indexedAt`, opt-in `xml` from R2, `raw` (the stored JSON exactly as stored), `unmodeled` (stored properties the model type does not declare, or whose shape differs — lossless), and `relation { target item }` traversal. Per-request batching fetches the documents of one operation in a single D1 batch instead of one query per field. GraphiQL playground at GET `/graphql` |
 | `POST /admin/ingest/:flavor` | Chunked ingestion (Bearer `ADMIN_TOKEN`) |
 | `POST /admin/remote-fetch` | Warm the remote cache (Bearer `ADMIN_TOKEN`): `{"identifiers": ["10.1002/9781118653128", …]}` → per-identifier outcome plus the cache's size and per-host load. The only way in besides a cold read; there is no public write |
 | `GET /admin/freshness` | Freshness SLA report (Bearer `ADMIN_TOKEN`): `{ok, checked_at, sla: {lag_hours, age_hours}, flavors, problems}` — the `ingest: true` flavors whose `indexed_at` is older than 26 h or lags its `last_modified` by more than 48 h |
@@ -236,16 +236,18 @@ gh variable set RELATON_GEM --repo <org>/<repo> --body "git:https://github.com/r
 
 A key no dataset document answers may still be an identity this API can answer
 itself: a **shared read-through cache** for fetch results that are not curated
-datasets, starting with DOI (relaton-api-js#308). The motivation is the fleet's
-compile traffic — one Wiley book DOI carries 25 `has-part` relations, so a cold
-fetch costs a client five slow upstream calls, and every client paid them
-separately (metanorma/metanorma-pdfa#196, relaton/relaton#907).
+datasets — **DOI** (Crossref, relaton-api-js#308) and **ISBN** (OpenLibrary,
+#376). The motivation is the fleet's compile traffic — one Wiley book DOI
+carries 25 `has-part` relations, so a cold fetch costs a client five slow
+upstream calls, and every client paid them separately
+(metanorma/metanorma-pdfa#196, relaton/relaton#907).
 
-**Off by default.** Three `vars` gate it, and a default deployment sets none of them:
+**Enabled in the deployed configuration**: `wrangler.jsonc` sets
+`REMOTE_CACHE_NAMESPACES: "doi,isbn"`. Three `vars` gate it:
 
 | Var | Meaning |
 |---|---|
-| `REMOTE_CACHE_NAMESPACES` | the namespace allowlist, comma-separated (`doi`). Absent or empty = off: every key answers from the dataset alone, as before |
+| `REMOTE_CACHE_NAMESPACES` | the namespace allowlist, comma-separated (`doi,isbn`). Absent or empty = off: every key answers from the dataset alone, as before |
 | `REMOTE_CACHE_DISABLED` | the kill switch: any truthy value turns reads *and* writes off, without touching the allowlist |
 | `REMOTE_CACHE_READ_ONLY` | serve-only mode: stored entries answer, nothing is fetched and nothing is written |
 
@@ -258,6 +260,12 @@ remote-cache entry:
   `https://doi.org/10.1002/9781118653128`, `http://dx.doi.org/…` and the bare
   `10.1002/9781118653128` are one entry, and a DOI is lower-cased (it is
   case-insensitive). A miss on one spelling can never be cached for another.
+  An ISBN is one entry as its ISBN-13: `isbn:9780306406157`, the hyphenated
+  printed form, `ISBN 0-306-40615-2`, `urn:isbn:…` and the ISBN-10
+  `0306406152` all map to `isbn:9780306406157` (the ISBN-10 gets the 978
+  prefix and a recomputed check digit, as `Relaton::Isbn::Isbn#parse` does);
+  an ISBN whose check digit does not hold is not an ISBN and never becomes an
+  entry.
 - JSON (default), `application/relaton+xml` and `application/yaml`; one strong
   ETag per representation, `If-None-Match` → `304`, `HEAD` with headers only.
 - `Cache-Control: public, max-age=<fresh window left>, stale-while-revalidate=<stale window left>`.
@@ -286,6 +294,25 @@ publisher location of a chapter. Each enrichment runs inside its own failure —
 one that fails leaves the field out instead of failing the fetch
 (relaton/relaton#907).
 
+An ISBN key takes one upstream call: `https://openlibrary.org/api/volumes/brief/isbn/<isbn13>.json`,
+the endpoint `Relaton::Isbn::OpenLibrary` reads, mapped field for field as the
+gem's `Relaton::Isbn::Parser` does (title and subtitle, the ISBN as the
+primary `ISBN` docidentifier, the record URL as `source`, authors as person
+contributors with role `author`, publishers as organization contributors with
+role `publisher`, `publishDates`, `publish_places`, `ext.flavor = "isbn"`). A
+record whose `details.bib_key` names another ISBN, or that fails the model, is
+rejected and nothing is stored.
+
+**Batch and GraphQL.** `POST /v3/documents/batch`, GraphQL `document(key)`,
+`documentsByKeys(keys)` and relation traversal answer a remote identity the
+dataset misses from the same cache (`matched_by: "remote"` in a batch): a
+stored entry answers freely (fresh or stale, and a negative answer is a miss),
+and the **first 8 cold remote keys of one request** are fetched from the
+upstream in request order; the rest of a larger fan-out is served from stored
+entries only, so one request never turns into a burst against an upstream
+(relaton-api-js#376, `lib/remote/lookup.ts`). A GET of §Read path is never
+limited: a single key always fetches on a miss.
+
 `POST /admin/remote-fetch` is the operator's door: a list of identifiers, each
 fetched and stored exactly as a cold read would, and the cache's status (row and
 byte counts, per-host breaker state) in the same answer.
@@ -297,8 +324,9 @@ Guard rails, all in `src/remote/upstream.ts`:
   (a 4xx is an answer), with the upstream's own `Retry-After` — delta-seconds
   only — or `X-Rate-Limit-Interval` as the backoff. A `Retry-After` longer than
   2 s is obeyed by abandoning the call rather than retrying inside it;
-- per-host concurrency 3 (Crossref) and 2 (doi.org) with a 100 ms minimum gap,
-  so a burst of cold keys cannot fan out into a burst against one host;
+- per-host concurrency 3 (Crossref), 2 (doi.org) and 2 (openlibrary.org) with
+  a 100–200 ms minimum gap, so a burst of cold keys cannot fan out into a
+  burst against one host;
 - a per-host circuit breaker: 5 consecutive failures open it for 30 s, then one
   probe goes through;
 - concurrent misses of one key share a single upstream fetch.
@@ -320,7 +348,9 @@ the convention a dataset document's blob uses, and equally evictable.
 
 TTL per namespace. DOI: **6 h fresh, a 30-day stale window, 1 h negative** (an
 expired miss is asked about again, never repeated — a negative entry has no stale
-window). An upstream `Cache-Control: max-age` is honored within 60 s to 7 days.
+window). ISBN: **7 days fresh, a 30-day stale window, 6 h negative** — book
+metadata is far more stable than a DOI's. An upstream `Cache-Control: max-age`
+is honored within 60 s to 7 days.
 
 **Invalidation is by version, not by deletion.** Every row carries the relaton
 model version (the schema pin `relaton` ships) and its adapter's grammar hash; an
@@ -330,15 +360,17 @@ invalidates the namespace on the next read, and nothing is dropped blindly.
 
 ### Adapters
 
-`src/remote/adapters/`: `doi` today, mapping a Crossref work field for field as
-the Ruby gem's `Relaton::Doi::Parser` does (the type and relation tables, the
-title/subtitle/short split, the DOI/ISBN/ISSN identifiers with the `issn.<type>`
-spelling, the source URIs, the contributor set, the place split, the extent, the
-series, the medium, the `ext` doctype) — so a cached item and a gem-built item
-are the same record to a client. A **DataCite** DOI is a miss, not a *cached*
-miss: it answers 404 and stores nothing, so a real DOI is never poisoned as
-absent. A new upstream (DataCite, ISBN, an expensive flavor lookup) is a
-namespace + adapter entry and no route change.
+`src/remote/adapters/`: `doi` and `isbn`. The `doi` adapter maps a Crossref
+work field for field as the Ruby gem's `Relaton::Doi::Parser` does (the type
+and relation tables, the title/subtitle/short split, the DOI/ISBN/ISSN
+identifiers with the `issn.<type>` spelling, the source URIs, the contributor
+set, the place split, the extent, the series, the medium, the `ext` doctype) —
+so a cached item and a gem-built item are the same record to a client. A
+**DataCite** DOI is a miss, not a *cached* miss: it answers 404 and stores
+nothing, so a real DOI is never poisoned as absent. The `isbn` adapter maps
+the OpenLibrary brief-volume record as `Relaton::Isbn::Parser` does (above).
+A new upstream (DataCite, an expensive flavor lookup) is a namespace + adapter
+entry and no route change.
 
 ### Remote cache metrics
 

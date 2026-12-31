@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { canonicalizeRemoteKey, doiOf, remoteKeyPath } from "../src/remote/keys";
+import { canonicalizeRemoteKey, doiOf, isbnOf, remoteKeyPath } from "../src/remote/keys";
 import {
   DOI_TTL_POLICY,
+  ISBN_TTL_POLICY,
   positiveTtlMs,
   remoteCacheControl,
   remoteCachePolicy,
@@ -81,6 +82,58 @@ describe("canonicalizeRemoteKey", () => {
   });
 });
 
+// ISBN-10 0-306-40615-2 is the canonical ISBN-13 978-0-306-40615-7.
+const ISBN13 = "9780306406157";
+const ISBN10 = "0306406152";
+
+describe("ISBN canonicalization (relaton-api-js#376)", () => {
+  it("folds every ISBN spelling into one canonical ISBN-13 key", () => {
+    const forms = [
+      `isbn:${ISBN13}`,
+      `ISBN:${ISBN13}`,
+      `ISBN ${ISBN13}`,
+      `ISBN-13: 978-0-306-40615-7`,
+      `urn:isbn:${ISBN13}`,
+      `978-0-306-40615-7`,
+      ISBN13,
+      // ISBN-10 becomes the 978 ISBN-13 with a recomputed check digit.
+      `isbn:${ISBN10}`,
+      `ISBN 0-306-40615-2`,
+      `0-306-40615-2`,
+      `0306406152`,
+    ];
+    for (const form of forms) {
+      expect(canonicalizeRemoteKey(form), form).toEqual({
+        namespace: "isbn",
+        identifier: "9780306406157",
+        key: `isbn:${ISBN13}`,
+      });
+    }
+    expect(isbnOf("ISBN-10: 0306406152")).toBe(ISBN13);
+    expect(isbnOf("0-8044-2957-X")).not.toBeNull(); // ISBN-10 with an X check digit
+  });
+
+  it("answers null for anything that is not an ISBN or fails its check digit", () => {
+    for (const input of [
+      "ISO 9001:2015",
+      "RFC 8446",
+      "isbn:",
+      "isbn:9780306406158", // wrong check digit
+      "0306406153", // wrong ISBN-10 check digit
+      "978030640615", // 12 digits
+      "9770306406157", // not a 978/979 Bookland prefix
+      "isbn:9780306406157X",
+      "9780306406157000000",
+    ]) {
+      expect(canonicalizeRemoteKey(input), input).toBeNull();
+    }
+  });
+
+  it("keeps DOI a DOI: a DOI never canonicalizes as an ISBN", () => {
+    expect(canonicalizeRemoteKey(`doi:${DOI}`)).toEqual({ namespace: "doi", identifier: DOI, key: `doi:${DOI}` });
+  });
+});
+
 describe("remoteCachePolicy", () => {
   it("is off by default: an unconfigured deployment never touches an upstream", () => {
     expect(remoteCachePolicy(env({})).namespaces.size).toBe(0);
@@ -94,9 +147,10 @@ describe("remoteCachePolicy", () => {
   });
 
   it("ignores a namespace it has no adapter for, rather than failing the read path", () => {
-    const policy = remoteCachePolicy(env({ REMOTE_CACHE_NAMESPACES: "isbn, datacite" }));
+    const policy = remoteCachePolicy(env({ REMOTE_CACHE_NAMESPACES: "datacite" }));
     expect(policy.namespaces.size).toBe(0);
-    expect(remoteCachePolicy(env({ REMOTE_CACHE_NAMESPACES: "isbn,doi" })).namespaces.has("doi")).toBe(true);
+    expect([...remoteCachePolicy(env({ REMOTE_CACHE_NAMESPACES: "datacite,doi,isbn" })).namespaces].sort())
+      .toEqual(["doi", "isbn"]);
   });
 
   it("kill switch: off whatever the allowlist says", () => {
@@ -115,7 +169,8 @@ describe("remoteCachePolicy", () => {
 
   it("every namespace of the allowlist has a TTL policy", () => {
     expect(ttlPolicyOf("doi")).toBe(DOI_TTL_POLICY);
-    expect(ttlPolicyOf("isbn")).toBeNull();
+    expect(ttlPolicyOf("isbn")).toBe(ISBN_TTL_POLICY);
+    expect(ttlPolicyOf("datacite")).toBeNull();
   });
 });
 

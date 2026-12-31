@@ -72,6 +72,13 @@ export interface RemoteReadRequest {
   flavorHint: string | null;
   /** Where a background revalidation is parked, when there is an execution context. */
   waitUntil?: (promise: Promise<unknown>) => void;
+  /**
+   * Fetch and store from the upstream on a miss (default true). `false`
+   * serves the stored entries only — fresh or stale — and never reaches an
+   * upstream: the batch and GraphQL lookups use it so one fan-out request
+   * cannot drive a burst against an upstream.
+   */
+  fetchOnMiss?: boolean;
   now?: () => number;
   timings?: PhaseTimings;
 }
@@ -214,6 +221,12 @@ export async function readRemoteDocument(req: RemoteReadRequest): Promise<Remote
     return negativeOutcome(current, at);
   } else if (current?.status === "not_found") {
     observe(req.env, key, "negative_expired", { reason: current.reason, cacheAgeSeconds: ageSeconds(current, at) });
+  }
+
+  if (req.fetchOnMiss === false) {
+    // Serve-only for this call: a miss or an entry past its stale window
+    // answers nothing, without asking the upstream and without writing.
+    return NOT_APPLICABLE;
   }
 
   if (policy.readOnly) {
@@ -498,4 +511,62 @@ function hostOf(url: string | null): string {
   } catch {
     return "";
   }
+}
+
+// --- the item view (batch, GraphQL) ----------------------------------------
+
+/** A remote item as the batch and GraphQL lookups consume it. */
+export interface RemoteItemDocument {
+  /** The canonical remote key (`doi:…`, `isbn:…`). */
+  key: string;
+  /** The publishing flavor (`doi`, `isbn`). */
+  flavor: string;
+  /** The stored model JSON. */
+  data: Record<string, unknown>;
+  /** The instant the item answered (the fetched/stored generation). */
+  indexedAt: string;
+  /** Where it answered from: a fresh entry, a stale entry, or the miss fetch. */
+  cache: "hit" | "stale" | "miss";
+}
+
+/**
+ * Resolve a remote key to its item JSON — the JSON representation the
+ * document route serves — or null when the key is not a remote key of an
+ * enabled namespace, the upstream confirms a miss, or (with `fetchOnMiss:
+ * false`) no fresh or stale entry is stored.
+ */
+export async function readRemoteItem(
+  env: Env,
+  keyText: string,
+  opts: { fetchOnMiss?: boolean; now?: () => number; waitUntil?: (promise: Promise<unknown>) => void; timings?: PhaseTimings } = {},
+): Promise<RemoteItemDocument | null> {
+  const resolved = await resolveRemoteKey(env, keyText);
+  if (!resolved) return null;
+  const now = opts.now ?? (() => Date.now());
+  const outcome = await readRemoteDocument({
+    env,
+    keyText,
+    representation: JSON_TYPE,
+    method: "GET",
+    flavorHint: null,
+    now,
+    ...(opts.fetchOnMiss !== undefined ? { fetchOnMiss: opts.fetchOnMiss } : {}),
+    ...(opts.waitUntil ? { waitUntil: opts.waitUntil } : {}),
+    ...(opts.timings ? { timings: opts.timings } : {}),
+  });
+  if (outcome.kind !== "document" || outcome.status !== 200 || outcome.body === null) return null;
+  let data: unknown;
+  try {
+    data = JSON.parse(outcome.body);
+  } catch {
+    return null;
+  }
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return null;
+  return {
+    key: resolved.key.key,
+    flavor: resolved.adapter.flavorOf(resolved.key.identifier),
+    data: data as Record<string, unknown>,
+    indexedAt: new Date(now()).toISOString(),
+    cache: outcome.cache,
+  };
 }

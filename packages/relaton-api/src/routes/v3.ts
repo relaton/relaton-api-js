@@ -230,7 +230,11 @@ async function encodedResponse(
   const bytes = new TextEncoder().encode(body);
   const compress = type !== JSON_TYPE && bytes.length >= COMPRESS_MIN_BYTES && acceptsGzip(c.req.header("accept-encoding"));
   if (!compress) return c.body(body, 200, { "Content-Type": type, ...headers });
-  return new Response((await gzipText(body)) as unknown as BodyInit, {
+  const gzipped = await gzipText(body);
+  // A small body deflates to more bytes than it had (gzip framing): answer
+  // uncompressed unless the compressed body is actually smaller.
+  if (gzipped.length >= bytes.length) return c.body(body, 200, { "Content-Type": type, ...headers });
+  return new Response(gzipped as unknown as BodyInit, {
     status: 200,
     headers: { "Content-Type": type, ...headers, "Content-Encoding": "gzip" },
   });

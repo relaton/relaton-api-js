@@ -107,12 +107,16 @@ describe("document bodies in R2 (#320)", () => {
     // cache key moves): the answer is byte-identical.
     await env.DB.prepare("UPDATE documents_v2 SET data = ?1, indexed_at = ?2 WHERE key = ?3")
       .bind(JSON.stringify(DOC_2015), "2026-01-02T00:00:00Z", "ISO 9001:2015").run();
+    const invalidated = await SELF.fetch("http://localhost/admin/invalidate-edge/iso", auth({ method: "POST" }));
+    expect(invalidated.status).toBe(204);
     const inline = await SELF.fetch("http://localhost/v3/documents/ISO%209001:2015");
     expect(inline.headers.get("X-Relaton-Cache")).toBe("miss");
     expect(await inline.text()).toBe(body);
     expect(inline.headers.get("ETag")).toBe(etag);
     await env.DB.prepare("UPDATE documents_v2 SET data = '', indexed_at = ?1 WHERE key = ?2")
       .bind("2026-01-03T00:00:00Z", "ISO 9001:2015").run();
+    const invalidatedAgain = await SELF.fetch("http://localhost/admin/invalidate-edge/iso", auth({ method: "POST" }));
+    expect(invalidatedAgain.status).toBe(204);
   });
 
   it("answers the other record readers from R2: YAML, export, timeline, diff, store object", async () => {
@@ -155,6 +159,8 @@ describe("document bodies in R2 (#320)", () => {
     // moves it: the worker's R2 binding does the puts, one UPDATE clears the page.
     await env.DB.prepare("UPDATE documents_v2 SET data = ?1, indexed_at = ?2 WHERE key = ?3")
       .bind(JSON.stringify(DOC_2015), "2026-03-01T00:00:00Z", "ISO 9001:2015").run();
+    const invalidated = await SELF.fetch("http://localhost/admin/invalidate-edge/iso", auth({ method: "POST" }));
+    expect(invalidated.status).toBe(204);
 
     const res = await SELF.fetch("http://localhost/admin/offload-bodies?limit=900", auth({ method: "POST" }));
     expect(res.status).toBe(200);
@@ -205,6 +211,8 @@ describe("document bodies in R2 (#320)", () => {
     // Move the edge-cache key so the read reaches the bucket.
     await env.DB.prepare("UPDATE documents_v2 SET indexed_at = ?1 WHERE key = ?2")
       .bind("2026-02-01T00:00:00Z", "ISO 9001:2015").run();
+    const invalidated = await SELF.fetch("http://localhost/admin/invalidate-edge/iso", auth({ method: "POST" }));
+    expect(invalidated.status).toBe(204);
     const row = await env.DB.prepare("SELECT digest FROM documents_v2 WHERE key = ?1").bind("ISO 9001:2015")
       .first<{ digest: string }>();
     const key = docBodyKey(digestHex(row!.digest)!);

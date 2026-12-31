@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, type SqlStatement } from "../lib/ingest_sql";
+import { bumpFlavorEpoch } from "../lib/edge_doc_alias";
 import {
   isSearchRowChanged,
   STORED_SEARCH_SELECT,
@@ -84,8 +85,24 @@ adminRoutes.post("/admin/ingest-v2/:flavor", async (c) => {
   }
 
   await putBlobs(c.env.BUCKET, chunk.blobs);
+  // A re-ingest changes the records' indexed_at: bump the flavour epoch so
+  // edge-cache document aliases minted before it no longer answer
+  // (relaton-api-js#388).
+  await bumpFlavorEpoch(flavor);
 
   return c.json({ ok: true, rows: chunk.rows.length, blobs: Object.keys(chunk.blobs).length });
+});
+
+// Edge-cache invalidation for a flavour (relaton-api-js#388): bumps the
+// flavour epoch so document alias pointers minted before it stop answering.
+// For manual D1 edits that bypass ingest (and tests that mutate rows directly).
+adminRoutes.post("/admin/invalidate-edge/:flavor", async (c) => {
+  if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
+    return c.text("Forbidden.", 403);
+  }
+  const flavor = c.req.param("flavor").replace(/[^a-z0-9-]/gi, "");
+  await bumpFlavorEpoch(flavor);
+  return c.body(null, 204);
 });
 
 // One document body into the content-addressed bucket, for the CLI's

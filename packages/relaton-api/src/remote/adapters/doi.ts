@@ -29,7 +29,7 @@
 import { parseItem, toXml } from "relaton";
 import type { RemoteKey } from "../keys";
 import { upstreamMaxAgeSeconds } from "../config";
-import { UpstreamClient, type UpstreamOutcome } from "../upstream";
+import { UpstreamClient, type UpstreamBudget, type UpstreamOutcome } from "../upstream";
 import type { AdapterContext, AdapterResult, RemoteAdapter } from "./types";
 import { isbnAdapter } from "./isbn";
 import {
@@ -54,6 +54,20 @@ const CROSSREF_WORKS_URL = "https://api.crossref.org/works";
 export const RELATION_BATCH = 20;
 /** Crossref rows an enrichment search reads before it picks its match. */
 const ENRICHMENT_ROWS = 5;
+/**
+ * How long the optional enrichments (related-work titles, parent item,
+ * publisher location) may take, from the moment the work answered
+ * (relaton-api-js#381). Crossref's search endpoint answers in ~5-7 s from an
+ * APAC colo, while the work lookup answers in ~1 s: the enrichments get this
+ * window (long enough for the search to complete) with no retry after a
+ * timeout, and never the whole fetch budget — a slow search used to retry
+ * until the 15 s budget ran out (~14 s for a single cold DOI).
+ */
+export const ENRICHMENT_BUDGET_MS = 8_000;
+// Enrichment calls: the whole enrichment window as the per-attempt timeout
+// (a ~6 s search succeeds), and a second attempt only for a fast failure
+// such as a 429 throttle.
+const ENRICHMENT_REQUEST = { timeoutMs: ENRICHMENT_BUDGET_MS, maxAttempts: 2 } as const;
 
 /** The agencies this build can parse. DataCite has its own payload shape. */
 const SUPPORTED_AGENCIES = new Set(["Crossref"]);
@@ -83,17 +97,22 @@ function transientOf(outcome: Exclude<UpstreamOutcome, { ok: true }>, calls: num
   return { kind: "transient", calls, detail: `${stage}: ${outcome.failure.kind} (${outcome.failure.detail})` };
 }
 
-/** The titles of every related work, in batched Crossref lookups. */
-async function relationTitlesOf(ctx: AdapterContext, work: CrossrefWork): Promise<{ titles: Map<string, string[]>; calls: number }> {
+/** The titles of every related work, in batched Crossref lookups (all batches at once). */
+async function relationTitlesOf(
+  ctx: AdapterContext,
+  work: CrossrefWork,
+  budget: UpstreamBudget,
+): Promise<{ titles: Map<string, string[]>; calls: number }> {
   const dois = relationDoisOf(work);
   const titles = new Map<string, string[]>();
-  let calls = 0;
-  for (let i = 0; i < dois.length; i += RELATION_BATCH) {
-    const batch = dois.slice(i, i + RELATION_BATCH);
-    calls++;
+  const batches: string[][] = [];
+  for (let i = 0; i < dois.length; i += RELATION_BATCH) batches.push(dois.slice(i, i + RELATION_BATCH));
+  const outcomes = await Promise.all(batches.map((batch) => {
     const url = `${CROSSREF_WORKS_URL}?filter=${batch.map((doi) => `doi:${escape(doi)}`).join(",")}`
       + `&select=DOI,title&rows=${RELATION_BATCH}`;
-    const outcome = await ctx.client.get(url, ctx.budget);
+    return ctx.client.get(url, budget, {}, ENRICHMENT_REQUEST);
+  }));
+  for (const outcome of outcomes) {
     if (!outcome.ok || outcome.response.status !== 200) continue;
     for (const item of crossrefItemsOf(outcome.response.text)) {
       const doi = typeof item.DOI === "string" ? item.DOI.toLowerCase() : null;
@@ -101,16 +120,20 @@ async function relationTitlesOf(ctx: AdapterContext, work: CrossrefWork): Promis
       if (doi && itemTitles.length) titles.set(doi, itemTitles);
     }
   }
-  return { titles, calls };
+  return { titles, calls: batches.length };
 }
 
 /** The parent book of a book part, for the authors and editors it carries. */
-async function parentItemOf(ctx: AdapterContext, work: CrossrefWork): Promise<{ item: CrossrefWork | null; calls: number }> {
+async function parentItemOf(
+  ctx: AdapterContext,
+  work: CrossrefWork,
+  budget: UpstreamBudget,
+): Promise<{ item: CrossrefWork | null; calls: number }> {
   const query = parentQueryOf(work);
   if (!query) return { item: null, calls: 0 };
   const url = `${CROSSREF_WORKS_URL}?query=${escape(query.query)}&filter=${escape(query.filter)}`
     + `&select=DOI,title,author,editor&rows=${ENRICHMENT_ROWS}`;
-  const outcome = await ctx.client.get(url, ctx.budget);
+  const outcome = await ctx.client.get(url, budget, {}, ENRICHMENT_REQUEST);
   if (!outcome.ok || outcome.response.status !== 200) return { item: null, calls: 1 };
   const container = (work["container-title"] as string[] | undefined)?.[0];
   const item = crossrefItemsOf(outcome.response.text).find((candidate) =>
@@ -120,12 +143,16 @@ async function parentItemOf(ctx: AdapterContext, work: CrossrefWork): Promise<{ 
 }
 
 /** The `publisher-location` of the container, for a work that carries none. */
-async function locationOf(ctx: AdapterContext, work: CrossrefWork): Promise<{ location: string | null; calls: number }> {
+async function locationOf(
+  ctx: AdapterContext,
+  work: CrossrefWork,
+  budget: UpstreamBudget,
+): Promise<{ location: string | null; calls: number }> {
   const query = locationQueryOf(work);
   if (!query) return { location: null, calls: 0 };
   const url = `${CROSSREF_WORKS_URL}?query=${escape(query.query)}&filter=${escape(query.filter)}`
     + `&select=DOI,title,container-title,publisher-location&rows=${ENRICHMENT_ROWS}`;
-  const outcome = await ctx.client.get(url, ctx.budget);
+  const outcome = await ctx.client.get(url, budget, {}, ENRICHMENT_REQUEST);
   if (!outcome.ok || outcome.response.status !== 200) return { location: null, calls: 1 };
   const match = crossrefItemsOf(outcome.response.text).find((candidate) =>
     typeof candidate["publisher-location"] === "string"
@@ -139,33 +166,35 @@ async function fetchDoi(ctx: AdapterContext, key: RemoteKey): Promise<AdapterRes
   const doi = key.identifier;
   let calls = 0;
 
-  // 1. Which registration agency holds this DOI.
+  // 1. doi.org's registration-agency answer and 2. the work itself, at once:
+  // the agency lookup is one more round trip that the Crossref answer rarely
+  // needs (it is only the verdict when the work itself has nothing to say),
+  // so waiting for it in series added ~0.5-1 s to every cold fetch.
   const raUrl = `${DOI_ORG_RA_URL}${escape(doi)}`;
-  const agency = await ctx.client.get(raUrl, ctx.budget);
-  calls++;
-  if (!agency.ok) {
-    if (agency.failure.kind === "status" && agency.failure.status === 404) {
-      return { kind: "not_found", reason: "doi_not_registered", detail: `doi.org has no DOI ${doi}`, sourceUrl: raUrl, calls };
+  const workUrl = `${CROSSREF_WORKS_URL}/${escape(doi)}`;
+  const [agency, work] = await Promise.all([
+    ctx.client.get(raUrl, ctx.budget),
+    ctx.client.get(workUrl, ctx.budget),
+  ]);
+  calls += 2;
+
+  let named: string | null = null;
+  // "missing" = doi.org answers 404 or names no agency (a confirmed miss);
+  // "unknown" = doi.org could not be read (the work decides; a 404 there is
+  // not cached as a miss, since another agency may hold the DOI).
+  let agencyState: "named" | "missing" | "unknown" = "unknown";
+  if (agency.ok) {
+    if (agency.response.status === 404) {
+      agencyState = "missing";
+    } else if (agency.response.status === 200) {
+      named = registrationAgencyOf(agency.response.text);
+      agencyState = named === null ? "missing" : "named";
     }
-    return transientOf(agency, calls, "doi.org/ra");
   }
-  if (agency.response.status === 404) {
+  if (agencyState === "missing") {
     return { kind: "not_found", reason: "doi_not_registered", detail: `doi.org has no DOI ${doi}`, sourceUrl: raUrl, calls };
   }
-  if (agency.response.status !== 200) {
-    return { kind: "transient", calls, detail: `doi.org/ra answered ${agency.response.status} for ${doi}` };
-  }
-  const named = registrationAgencyOf(agency.response.text);
-  if (named === null) {
-    return {
-      kind: "not_found",
-      reason: "doi_not_registered",
-      detail: `doi.org names no registration agency for ${doi}`,
-      sourceUrl: raUrl,
-      calls,
-    };
-  }
-  if (!SUPPORTED_AGENCIES.has(named)) {
+  if (agencyState === "named" && !SUPPORTED_AGENCIES.has(named!)) {
     return {
       kind: "unsupported",
       reason: "agency_unsupported",
@@ -174,12 +203,15 @@ async function fetchDoi(ctx: AdapterContext, key: RemoteKey): Promise<AdapterRes
     };
   }
 
-  // 2. The work itself.
-  const workUrl = `${CROSSREF_WORKS_URL}/${escape(doi)}`;
-  const work = await ctx.client.get(workUrl, ctx.budget);
-  calls++;
   if (!work.ok) return transientOf(work, calls, "crossref/works");
   if (work.response.status === 404) {
+    if (agencyState === "unknown") {
+      return {
+        kind: "transient",
+        calls,
+        detail: `Crossref answered 404 for ${doi} while doi.org/ra could not be read`,
+      };
+    }
     return { kind: "not_found", reason: "crossref_404", detail: `Crossref has no work ${doi}`, sourceUrl: workUrl, calls };
   }
   if (work.response.status !== 200) {
@@ -198,13 +230,17 @@ async function fetchDoi(ctx: AdapterContext, key: RemoteKey): Promise<AdapterRes
     };
   }
 
-  // 3. Enrichment, in parallel. None of it may fail the fetch.
+  // 3. Enrichment, in parallel, inside its own bounded window. None of it
+  // may fail the fetch, and none of it may hold the fetch to the whole budget.
+  const enrichBudget: UpstreamBudget = {
+    deadlineAt: Math.min(ctx.budget.deadlineAt, Date.now() + ENRICHMENT_BUDGET_MS),
+  };
   const [relations, parent, location] = await Promise.all([
-    relationTitlesOf(ctx, message),
-    needsParentItem(message) ? parentItemOf(ctx, message) : Promise.resolve({ item: null, calls: 0 }),
+    relationTitlesOf(ctx, message, enrichBudget),
+    needsParentItem(message) ? parentItemOf(ctx, message, enrichBudget) : Promise.resolve({ item: null, calls: 0 }),
     typeof message["publisher-location"] === "string"
       ? Promise.resolve({ location: null, calls: 0 })
-      : locationOf(ctx, message),
+      : locationOf(ctx, message, enrichBudget),
   ]);
   calls += relations.calls + parent.calls + location.calls;
 

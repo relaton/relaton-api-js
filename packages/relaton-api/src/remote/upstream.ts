@@ -176,11 +176,22 @@ export class UpstreamClient {
   /**
    * One bounded GET: the answer, or the failure that means "the upstream did
    * not answer". A 4xx is an answer — the caller classifies it.
+   *
+   * `options` narrows this call's own bound: an optional enrichment may give
+   * up sooner (a shorter `timeoutMs` or fewer `maxAttempts`) than the
+   * client's default without changing the client for the rest of the fetch.
    */
-  async get(url: string, budget: UpstreamBudget, headers: Record<string, string> = {}): Promise<UpstreamOutcome> {
+  async get(
+    url: string,
+    budget: UpstreamBudget,
+    headers: Record<string, string> = {},
+    options: { timeoutMs?: number; maxAttempts?: number } = {},
+  ): Promise<UpstreamOutcome> {
     const host = hostNameOf(url);
     const state = hostStateOf(host);
     const limit = hostLimitOf(host);
+    const maxAttempts = Math.max(1, options.maxAttempts ?? this.maxAttempts);
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let attempts = 0;
     let waitedMs = 0;
 
@@ -191,7 +202,7 @@ export class UpstreamClient {
 
       let outcome: Awaited<ReturnType<typeof this.attempt>>;
       try {
-        outcome = await this.attempt(url, budget, headers);
+        outcome = await this.attempt(url, budget, headers, timeoutMs);
       } finally {
         gate.release();
       }
@@ -206,7 +217,7 @@ export class UpstreamClient {
           this.recordSuccess(state);
           return { ok: true, response: { status, headers: responseHeaders, text, attempts, waitedMs } };
         }
-        if (attempts >= this.maxAttempts) {
+        if (attempts >= maxAttempts) {
           this.recordFailure(state);
           return {
             ok: false,
@@ -231,7 +242,7 @@ export class UpstreamClient {
       }
 
       this.recordFailure(state);
-      if (attempts >= this.maxAttempts) {
+      if (attempts >= maxAttempts) {
         return { ok: false, failure: outcome.failure, attempts };
       }
       const delay = backoffMsOf(null, attempts, this.maxBackoffMs);
@@ -244,6 +255,7 @@ export class UpstreamClient {
     url: string,
     budget: UpstreamBudget,
     headers: Record<string, string>,
+    timeoutMsCap: number = this.timeoutMs,
   ): Promise<
     | { kind: "response"; status: number; responseHeaders: Headers; text: string; waitedMs: number }
     | { kind: "failure"; failure: UpstreamFailure; waitedMs: number }
@@ -252,7 +264,7 @@ export class UpstreamClient {
     if (remaining <= 0) {
       return { kind: "failure", failure: { kind: "timeout", detail: "upstream budget exhausted" }, waitedMs: 0 };
     }
-    const timeoutMs = Math.min(this.timeoutMs, remaining);
+    const timeoutMs = Math.min(timeoutMsCap, remaining);
     try {
       const res = await this.fetchImpl(url, {
         headers: { "User-Agent": UPSTREAM_USER_AGENT, Accept: "application/json", ...headers },

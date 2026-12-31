@@ -21,6 +21,7 @@ import type { Context, Handler } from "hono";
 import type { AppEnv, Env } from "../env";
 import { getDocumentsByKeys, lookupDocumentsBatch } from "../lib/batch_lookup";
 import { searchDocumentPages, type StorageV2Doc } from "../lib/storage2";
+import { isRetryableReadError, RETRY_AFTER_SECONDS } from "../lib/import_status";
 import { lookupRemoteDocuments } from "../remote/lookup";
 import {
   buildModelGraphql,
@@ -475,6 +476,31 @@ export function graphqlRoute(): Handler<AppEnv> {
   const yoga = createYoga<{ env: Env; loader: DocumentLoader }>({
     schema,
     graphqlEndpoint: "/graphql",
+    // The error message is the classification the HTTP layer uses: a D1
+    // overload or an import window must read as a 503 (below), not as an
+    // opaque "Unexpected error." the wrapper cannot tell apart.
+    maskedErrors: false,
   });
-  return (c: Context<AppEnv>) => yoga(c.req.raw, { env: c.env, loader: createDocumentLoader(c.env) });
+  return async (c: Context<AppEnv>) => {
+    const res = await yoga(c.req.raw, { env: c.env, loader: createDocumentLoader(c.env) });
+    // GraphQL answers resolver failures inside a 200 JSON body. A retryable
+    // D1 read failure (overload, import window — lib/import_status) is the
+    // same transient condition the REST routes answer 503 + Retry-After for:
+    // give it that status and header so a client backs off instead of
+    // reading the overload as a permanent error (relaton-api-js#382).
+    const contentType = res.headers.get("content-type") ?? "";
+    if (res.status !== 200 || !contentType.includes("application/json")) return res;
+    const body = await res.text();
+    let retryable = false;
+    try {
+      const parsed = JSON.parse(body) as { errors?: { message?: unknown }[] };
+      retryable = Array.isArray(parsed.errors)
+        && parsed.errors.some((e) => typeof e.message === "string" && isRetryableReadError(e.message));
+    } catch { /* not JSON: pass it through */ }
+    if (!retryable) return new Response(body, { status: res.status, headers: res.headers });
+    const headers = new Headers(res.headers);
+    headers.set("Retry-After", String(RETRY_AFTER_SECONDS));
+    headers.set("Cache-Control", "no-store");
+    return new Response(body, { status: 503, headers });
+  };
 }

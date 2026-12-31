@@ -21,6 +21,7 @@ import type { Context, Handler } from "hono";
 import type { AppEnv, Env } from "../env";
 import { getDocumentsByKeys, lookupDocumentsBatch } from "../lib/batch_lookup";
 import { searchDocumentPages, type StorageV2Doc } from "../lib/storage2";
+import { lookupRemoteDocuments } from "../remote/lookup";
 import {
   buildModelGraphql,
   modeledValue,
@@ -171,6 +172,7 @@ function rootFields(): GraphQLFieldConfigMap<unknown, GqlContext> {
       description: "The stored bibdata XML, from R2 — opt-in; null when none is stored.",
       resolve: async (doc: unknown, _args: unknown, ctx: GqlContext) => {
         const record = doc as StorageV2Doc;
+        if (!record.file) return null; // a remote-cache item has no stored XML blob
         const obj = await ctx.env.BUCKET.get(blobKeyOf(record.flavor, record.file));
         return obj ? await obj.text() : null;
       },
@@ -240,6 +242,17 @@ export function createDocumentLoader(env: Env): DocumentLoader {
       const byQuery = new Map<string, StorageV2Doc>();
       for (const match of matches) {
         if (match.status === "found") byQuery.set(match.query, match.doc);
+      }
+      // A query the dataset missed that names a remote identity (a DOI, an
+      // ISBN) is answered from the remote cache (lib/remote/lookup): stored
+      // entries freely, the first cold keys of the operation upstream.
+      const missed = queries.filter((query) => !byQuery.has(query));
+      if (missed.length) {
+        const remote = await lookupRemoteDocuments(env, missed);
+        for (const query of missed) {
+          const doc = remote.get(query);
+          if (doc) byQuery.set(query, { key: doc.key, flavor: doc.flavor, file: "", data: doc.data, indexedAt: doc.indexedAt });
+        }
       }
       for (const item of batch) item.resolve(byQuery.get(item.query.trim()) ?? null);
     } catch (error) {
@@ -364,13 +377,15 @@ const queryType = new GraphQLObjectType({
   fields: {
     document: {
       type: typeByName.get(ROOT)!,
-      description: "Resolve one identifier or key — the same lanes as GET /v3/documents/{key}.",
+      description:
+        "Resolve one identifier or key — the same lanes as GET /v3/documents/{key}, the remote cache included (a DOI or ISBN key answers the fetched item).",
       args: { key: { type: new GraphQLNonNull(GraphQLID) } },
       resolve: (_p: unknown, args: { key: string }, ctx: GqlContext) => ctx.loader.load(args.key),
     },
     documentsByKeys: {
       type: new GraphQLNonNull(new GraphQLList(typeByName.get(ROOT)!)),
-      description: "Resolve many identifiers or keys at once; results align with keys and are null where unknown.",
+      description:
+        "Resolve many identifiers or keys at once; results align with keys and are null where unknown. A DOI or ISBN key answers through the remote cache: stored entries freely, the first 8 cold remote keys of the operation from the upstream.",
       args: { keys: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLID))) } },
       resolve: async (_p: unknown, args: { keys: string[] }, ctx: GqlContext) => {
         if (args.keys.length > DOCUMENTS_BY_KEYS_MAX) {

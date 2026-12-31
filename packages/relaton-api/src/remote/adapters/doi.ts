@@ -26,10 +26,12 @@
 // the gem spends one request per relation: a book with 25 `has-part`
 // relations costs two requests here, not twenty-five.
 
-import { parseItem, toXml, type RelatonItem } from "relaton";
+import { parseItem, toXml } from "relaton";
 import type { RemoteKey } from "../keys";
 import { upstreamMaxAgeSeconds } from "../config";
-import { UpstreamClient, type UpstreamBudget, type UpstreamOutcome } from "../upstream";
+import { UpstreamClient, type UpstreamOutcome } from "../upstream";
+import type { AdapterContext, AdapterResult, RemoteAdapter } from "./types";
+import { isbnAdapter } from "./isbn";
 import {
   crossrefItemOf,
   doisClaimedBy,
@@ -39,6 +41,8 @@ import {
   relationDoisOf,
   type CrossrefWork,
 } from "./crossref_item";
+
+export type { AdapterContext, AdapterResult, RemoteAdapter } from "./types";
 
 /** Bump when the Crossref → Relaton mapping changes: it invalidates every entry. */
 export const DOI_GRAMMAR_VERSION = "crossref-1";
@@ -53,38 +57,6 @@ const ENRICHMENT_ROWS = 5;
 
 /** The agencies this build can parse. DataCite has its own payload shape. */
 const SUPPORTED_AGENCIES = new Set(["Crossref"]);
-
-export interface AdapterContext {
-  client: UpstreamClient;
-  budget: UpstreamBudget;
-  /** The `fetched` date stamped on a stored item, as the gem's `parse_fetched`. */
-  fetchedOn: string;
-}
-
-export type AdapterResult =
-  | {
-      kind: "item";
-      item: RelatonItem;
-      json: string;
-      xml: string;
-      flavor: string;
-      sourceUrl: string;
-      upstream: { etag: string | null; lastModified: string | null; maxAgeSeconds: number | null };
-      calls: number;
-    }
-  | { kind: "not_found"; reason: string; detail: string; sourceUrl: string | null; calls: number }
-  | { kind: "unsupported"; reason: string; detail: string; calls: number }
-  | { kind: "rejected"; reason: string; detail: string; calls: number }
-  | { kind: "transient"; detail: string; calls: number };
-
-export interface RemoteAdapter {
-  namespace: string;
-  grammarVersion: string;
-  /** The hosts this adapter may call, for the per-host limits and the metrics. */
-  hosts: readonly string[];
-  flavorOf(identifier: string): string;
-  fetch(ctx: AdapterContext, key: RemoteKey): Promise<AdapterResult>;
-}
 
 /**
  * The Relaton flavor of a DOI, as the gem's `Parser#create_bibitem` picks the
@@ -289,6 +261,7 @@ export const doiAdapter: RemoteAdapter = {
 /** Every adapter of this build, by namespace: a new upstream adds an entry here and no route change. */
 export const REMOTE_ADAPTERS: Readonly<Record<string, RemoteAdapter>> = {
   doi: doiAdapter,
+  isbn: isbnAdapter,
 };
 
 /** The `message.items` array of a Crossref search answer. */

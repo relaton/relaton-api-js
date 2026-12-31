@@ -8,7 +8,14 @@
   "vars": {
     "API_VERSION": "3.0.0",
     "LIVE_DB_ID": "c7c620c7-b102-4f85-9a8c-66c0fd3db246",
-    "BLUEGREEN": "off"
+    "BLUEGREEN": "off",
+    // The shared read-through remote cache (lib/remote): a DOI or ISBN key
+    // the datasets miss is fetched from Crossref / OpenLibrary, validated
+    // and stored in D1 + R2, then served with ETag/304 and stale-while-
+    // revalidate (relaton-api-js#308, #376). The kill switch is
+    // REMOTE_CACHE_DISABLED: "1"; REMOTE_CACHE_READ_ONLY: "1" serves the
+    // stored entries only.
+    "REMOTE_CACHE_NAMESPACES": "doi,isbn"
   },
   "observability": {
     "enabled": true

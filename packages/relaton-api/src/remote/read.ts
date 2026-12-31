@@ -33,7 +33,7 @@ import {
   type RemoteCachePolicy,
   type RemoteTtlPolicy,
 } from "./config";
-import { REMOTE_ADAPTERS, type AdapterContext, type RemoteAdapter } from "./adapters/doi";
+import { ENRICHMENT_GRACE_MS, REMOTE_ADAPTERS, type AdapterContext, type RemoteAdapter } from "./adapters/doi";
 import {
   grammarHashOf,
   lookupRemoteEntry,
@@ -43,6 +43,7 @@ import {
   sha256Hex,
   writeRemoteEntry,
   type RemoteEntry,
+  type RemoteWrite,
 } from "./store";
 import { UpstreamClient } from "./upstream";
 import { recordRemoteCache, type RemoteEvent } from "./observe";
@@ -145,6 +146,17 @@ export interface RemoteWriteContext {
   waitUntil?: (promise: Promise<unknown>) => void;
 }
 
+/** How a refresh treats the adapter's optional enrichments (relaton-api-js#393). */
+export interface RefreshOptions {
+  /**
+   * Bound the optional enrichments to this grace window: past it the entry is
+   * stored with the item as far as they got, and the enrichments that are
+   * still running rewrite the stored entry in the background. Absent, the
+   * refresh waits for every enrichment (the warm path).
+   */
+  enrichmentGraceMs?: number;
+}
+
 /**
  * The remote identity of a document key, for a deployment whose allowlist
  * names its namespace — or null when the cache is off, no adapter claims the
@@ -235,7 +247,14 @@ export async function readRemoteDocument(req: RemoteReadRequest): Promise<Remote
     return current?.status === "ok" ? unavailable("the remote cache is in read-only mode") : NOT_APPLICABLE;
   }
 
-  const refreshed = await refreshDeduped({ env: req.env, now: req.now, timings: req.timings }, key, adapter, ttl, grammarHash);
+  const refreshed = await refreshDeduped(
+    { env: req.env, now: req.now, timings: req.timings, ...(req.waitUntil ? { waitUntil: req.waitUntil } : {}) },
+    key,
+    adapter,
+    ttl,
+    grammarHash,
+    { enrichmentGraceMs: ENRICHMENT_GRACE_MS },
+  );
   const fetched = await lookupRemoteEntry(req.env.DB, key);
 
   switch (refreshed.kind) {
@@ -396,11 +415,12 @@ function refreshDeduped(
   adapter: RemoteAdapter,
   ttl: RemoteTtlPolicy,
   grammarHash: string,
+  options: RefreshOptions = {},
 ): Promise<RefreshOutcome> {
   const running = inFlight.get(key.key);
   if (running) return running;
   const started = Date.now();
-  const outcome = refreshRemoteEntry(ctx, key, adapter, ttl, grammarHash).then((result) => ({
+  const outcome = refreshRemoteEntry(ctx, key, adapter, ttl, grammarHash, options).then((result) => ({
     ...result,
     ms: Date.now() - started,
   })).finally(() => {
@@ -416,6 +436,7 @@ export async function refreshRemoteEntry(
   adapter: RemoteAdapter,
   ttl: RemoteTtlPolicy,
   grammarHash: string,
+  options: RefreshOptions = {},
 ): Promise<RefreshOutcome> {
   const now = ctx.now ?? (() => Date.now());
   const at = now();
@@ -423,6 +444,7 @@ export async function refreshRemoteEntry(
     client: new UpstreamClient(),
     budget: { deadlineAt: at + REMOTE_FETCH_BUDGET_MS },
     fetchedOn: new Date(at).toISOString().slice(0, 10),
+    ...(options.enrichmentGraceMs !== undefined ? { enrichmentGraceMs: options.enrichmentGraceMs } : {}),
   };
   ctx.timings?.add("remote_fetch");
   const result = await adapter.fetch(adapterCtx, key);
@@ -430,7 +452,7 @@ export async function refreshRemoteEntry(
 
   if (result.kind === "item") {
     const validMs = positiveTtlMs(ttl, result.upstream.maxAgeSeconds);
-    await writeRemoteEntry(ctx.env.DB, ctx.env.BUCKET, {
+    const write: RemoteWrite = {
       key,
       status: "ok",
       flavor: result.flavor,
@@ -444,13 +466,15 @@ export async function refreshRemoteEntry(
       sourceUrl: result.sourceUrl,
       json: result.json,
       xml: result.xml,
-    });
+    };
+    await writeRemoteEntry(ctx.env.DB, ctx.env.BUCKET, write);
     observe(ctx.env, key, "miss", {
       host: hostOf(result.sourceUrl),
       upstreamCalls: base.calls,
       retries: base.retries,
       payloadBytes: result.json.length,
     });
+    if (result.hydration) hydrateInBackground(ctx, write, result.hydration, result.json, base.calls);
     return { kind: "item", ...base };
   }
 
@@ -485,6 +509,35 @@ export async function refreshRemoteEntry(
     return { kind: "rejected", reason: result.reason, detail: result.detail, ...base };
   }
   return { kind: "transient", reason: "upstream", detail: result.detail, ...base };
+}
+
+/**
+ * Rewrite a stored entry with the enrichments that missed the grace window
+ * (relaton-api-js#393). The base item is already a complete, valid answer: a
+ * hydration that adds nothing (or fails) leaves the stored entry as it is, and
+ * one whose entry was replaced by another fetch in the meantime stands down.
+ */
+function hydrateInBackground(
+  ctx: RemoteWriteContext,
+  write: RemoteWrite,
+  hydration: () => Promise<{ json: string; xml: string } | null>,
+  baseJson: string,
+  calls: number,
+): void {
+  if (!ctx.waitUntil) return;
+  ctx.waitUntil((async () => {
+    try {
+      const hydrated = await hydration();
+      if (!hydrated || hydrated.json === baseJson) return;
+      const current = await lookupRemoteEntry(ctx.env.DB, write.key);
+      if (!current || current.status !== "ok" || current.grammarHash !== write.grammarHash
+        || current.fetchedAt !== write.fetchedAt) return;
+      await writeRemoteEntry(ctx.env.DB, ctx.env.BUCKET, { ...write, json: hydrated.json, xml: hydrated.xml });
+      observe(ctx.env, write.key, "hydrated", { upstreamCalls: calls, payloadBytes: hydrated.json.length });
+    } catch {
+      // The stored base item stays the answer.
+    }
+  })());
 }
 
 function revalidateInBackground(

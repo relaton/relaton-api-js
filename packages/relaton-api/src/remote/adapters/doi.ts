@@ -68,6 +68,15 @@ export const ENRICHMENT_BUDGET_MS = 8_000;
 // (a ~6 s search succeeds), and a second attempt only for a fast failure
 // such as a 429 throttle.
 const ENRICHMENT_REQUEST = { timeoutMs: ENRICHMENT_BUDGET_MS, maxAttempts: 2 } as const;
+/**
+ * How long a cold read waits for the optional enrichments before it answers
+ * with the item as far as they got (relaton-api-js#393). Crossref's search
+ * endpoint answers in ~3.5-5 s from an APAC colo, so a cold fetch that waited
+ * for it spent ~5-6 s on an optional field; past this grace the item answers
+ * at once and the enrichments hydrate the stored entry in the background.
+ * From the warm path (no grace) the fetch still waits for every enrichment.
+ */
+export const ENRICHMENT_GRACE_MS = 1_000;
 
 /** The agencies this build can parse. DataCite has its own payload shape. */
 const SUPPORTED_AGENCIES = new Set(["Crossref"]);
@@ -95,6 +104,39 @@ function escape(text: string): string {
 
 function transientOf(outcome: Exclude<UpstreamOutcome, { ok: true }>, calls: number, stage: string): AdapterResult {
   return { kind: "transient", calls, detail: `${stage}: ${outcome.failure.kind} (${outcome.failure.detail})` };
+}
+
+// The sentinel a grace race resolves with when an enrichment has not answered
+// inside the window (relaton-api-js#393).
+const GRACE_EXPIRED = Symbol("grace-expired");
+
+/**
+ * `promise`'s answer when it arrives within `ms`, else GRACE_EXPIRED — the
+ * promise itself keeps running for the background hydration.
+ */
+function withinGrace<T>(promise: Promise<T>, ms: number): Promise<T | typeof GRACE_EXPIRED> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(GRACE_EXPIRED), ms);
+    const settle = (value: T | typeof GRACE_EXPIRED) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    promise.then(settle, () => settle(GRACE_EXPIRED));
+  });
+}
+
+// The enrichment calls a work's fetch makes, for the base result's call count
+// while an enrichment is still in flight.
+function relationBatchesOf(work: CrossrefWork): number {
+  return Math.ceil(relationDoisOf(work).length / RELATION_BATCH);
+}
+
+function parentCallsOf(work: CrossrefWork): number {
+  return needsParentItem(work) && parentQueryOf(work) ? 1 : 0;
+}
+
+function locationCallsOf(work: CrossrefWork): number {
+  return typeof work["publisher-location"] === "string" ? 0 : locationQueryOf(work) ? 1 : 0;
 }
 
 /** The titles of every related work, in batched Crossref lookups (all batches at once). */
@@ -231,17 +273,43 @@ async function fetchDoi(ctx: AdapterContext, key: RemoteKey): Promise<AdapterRes
   }
 
   // 3. Enrichment, in parallel, inside its own bounded window. None of it
-  // may fail the fetch, and none of it may hold the fetch to the whole budget.
+  // may fail the fetch, and none of it may hold the fetch to the whole budget:
+  // on the read path the enrichments race a short grace and any still running
+  // hydrate the stored entry in the background (relaton-api-js#393).
   const enrichBudget: UpstreamBudget = {
     deadlineAt: Math.min(ctx.budget.deadlineAt, Date.now() + ENRICHMENT_BUDGET_MS),
   };
-  const [relations, parent, location] = await Promise.all([
-    relationTitlesOf(ctx, message, enrichBudget),
-    needsParentItem(message) ? parentItemOf(ctx, message, enrichBudget) : Promise.resolve({ item: null, calls: 0 }),
-    typeof message["publisher-location"] === "string"
-      ? Promise.resolve({ location: null, calls: 0 })
-      : locationOf(ctx, message, enrichBudget),
-  ]);
+  const relationsP = relationTitlesOf(ctx, message, enrichBudget)
+    .catch(() => ({ titles: new Map<string, string[]>(), calls: relationBatchesOf(message) }));
+  const parentP = needsParentItem(message)
+    ? parentItemOf(ctx, message, enrichBudget)
+      .catch(() => ({ item: null, calls: parentCallsOf(message) }))
+    : Promise.resolve({ item: null, calls: 0 });
+  const locationP = typeof message["publisher-location"] === "string"
+    ? Promise.resolve({ location: null, calls: 0 })
+    : locationOf(ctx, message, enrichBudget)
+      .catch(() => ({ location: null, calls: locationCallsOf(message) }));
+
+  const graceMs = ctx.enrichmentGraceMs;
+  let relations: Awaited<typeof relationsP>;
+  let parent: Awaited<typeof parentP>;
+  let location: Awaited<typeof locationP>;
+  let enrichmentPending = false;
+  if (graceMs !== undefined && graceMs >= 0) {
+    const [r, p, l] = await Promise.all([
+      withinGrace(relationsP, graceMs),
+      withinGrace(parentP, graceMs),
+      withinGrace(locationP, graceMs),
+    ]);
+    enrichmentPending = r === GRACE_EXPIRED || p === GRACE_EXPIRED || l === GRACE_EXPIRED;
+    relations = r === GRACE_EXPIRED
+      ? { titles: new Map<string, string[]>(), calls: relationBatchesOf(message) }
+      : r;
+    parent = p === GRACE_EXPIRED ? { item: null, calls: parentCallsOf(message) } : p;
+    location = l === GRACE_EXPIRED ? { location: null, calls: locationCallsOf(message) } : l;
+  } else {
+    [relations, parent, location] = await Promise.all([relationsP, parentP, locationP]);
+  }
   calls += relations.calls + parent.calls + location.calls;
 
   // 4. The item, validated against the model and against the requested DOI.
@@ -270,6 +338,24 @@ async function fetchDoi(ctx: AdapterContext, key: RemoteKey): Promise<AdapterRes
     };
   }
 
+  // An enrichment that missed the grace window finishes its own call in the
+  // background; the stored entry is rewritten with the enriched item once it
+  // answers. A failed or empty enrichment leaves the stored item as it is.
+  const hydration = enrichmentPending
+    ? async (): Promise<{ json: string; xml: string } | null> => {
+      const [fullRelations, fullParent, fullLocation] = await Promise.all([relationsP, parentP, locationP]);
+      const enriched = crossrefItemOf(message, {
+        relationTitles: fullRelations.titles,
+        parentItem: fullParent.item,
+        location: fullLocation.location,
+      }, { fetchedOn: ctx.fetchedOn });
+      if (!doisClaimedBy(enriched).includes(doi)) return null;
+      const parsedEnriched = parseItem(enriched);
+      if (!parsedEnriched.ok) return null;
+      return { json: JSON.stringify(parsedEnriched.item), xml: toXml(parsedEnriched.item) };
+    }
+    : undefined;
+
   return {
     kind: "item",
     item: parsed.item,
@@ -283,6 +369,7 @@ async function fetchDoi(ctx: AdapterContext, key: RemoteKey): Promise<AdapterRes
       maxAgeSeconds: upstreamMaxAgeSeconds(work.response.headers.get("cache-control")),
     },
     calls,
+    ...(hydration ? { hydration } : {}),
   };
 }
 

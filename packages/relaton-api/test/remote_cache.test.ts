@@ -14,13 +14,13 @@ import realizationsDigestSql from "../migrations/0026_document_realizations_dige
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import remoteCacheSql from "../migrations/0023_remote_cache.sql?raw";
 import { splitSqlStatements } from "./split-sql";
-import { grammarHashOf, lookupRemoteEntry, REMOTE_MODEL_VERSION, remoteBlobKeysOf } from "../src/remote/store";
+import { grammarHashOf, lookupRemoteEntry, REMOTE_MODEL_VERSION, remoteBlobKeysOf, sha256Hex } from "../src/remote/store";
 import { resetUpstreamState } from "../src/remote/upstream";
 import { resetRemoteReadState } from "../src/remote/read";
 import { canonicalizeRemoteKey } from "../src/remote/keys";
 import { DOI_TTL_POLICY } from "../src/remote/config";
 import { RELATON_TS_VERSION } from "../src/remote/version";
-import { DOI_GRAMMAR_VERSION } from "../src/remote/adapters/doi";
+import { DOI_GRAMMAR_VERSION, ENRICHMENT_GRACE_MS } from "../src/remote/adapters/doi";
 
 // The remote cache behind GET /v3/documents/{key} (relaton-api-js#308): a DOI
 // key no dataset document answers is fetched from doi.org + Crossref by the
@@ -67,7 +67,7 @@ const CROSSREF_OK = json({
   },
 });
 
-type Responder = (url: string, attempt: number) => Response | undefined;
+type Responder = (url: string, attempt: number) => Response | Promise<Response> | undefined;
 
 const realFetch = globalThis.fetch;
 let upstreamCalls: string[] = [];
@@ -263,6 +263,125 @@ describe("a cold GET of a DOI key", () => {
     expect(hit!.blobs[1]).toBe("doi");
     expect(hit!.blobs[4]).toBe(KEY.key);
     expect(hit!.doubles[3]).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("enrichment grace and background hydration (relaton-api-js#393)", () => {
+  // Well past the grace window, so the base answer cannot be waiting on it.
+  const DELAY = ENRICHMENT_GRACE_MS + 1_500;
+
+  async function storedJson(): Promise<Record<string, any>> {
+    const blobs = await remoteBlobKeysOf(KEY);
+    const obj = await env.BUCKET.get(blobs.json);
+    return JSON.parse(await obj!.text()) as Record<string, any>;
+  }
+
+  it("answers with the base item when the enrichment misses the grace and hydrates the stored entry after", { timeout: 60_000 }, async () => {
+    let enrichmentDone = false;
+    responder = (url) => {
+      if (url.startsWith("https://doi.org/ra/")) return json([{ RA: "Crossref" }]);
+      if (url.includes("/works?")) {
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            enrichmentDone = true;
+            resolve(json({
+              status: "ok",
+              message: {
+                items: [
+                  { DOI: `${DOI}.ch1`, title: ["Chapter One"] },
+                  { DOI: `${DOI}.ch2`, title: ["Chapter Two"] },
+                ],
+              },
+            }));
+          }, DELAY);
+        });
+      }
+      return json({ status: "ok", message: WORK });
+    };
+
+    const started = Date.now();
+    const { res, background } = await get();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Relaton-Cache")).toBe("miss");
+    // The answer did not wait for the enrichment search.
+    expect(enrichmentDone).toBe(false);
+    expect(Date.now() - started).toBeLessThan(DELAY);
+    const body = JSON.parse(await text(res)) as { relation: { bibitem: { title?: unknown } }[] };
+    expect(body.relation).toHaveLength(2);
+    expect(body.relation[0]!.bibitem.title).toBeUndefined();
+
+    // The base item is what was stored at answer time.
+    const baseEntry = await storedEntry();
+    expect(baseEntry!.status).toBe("ok");
+    expect((await storedJson()).relation[0].bibitem.title).toBeUndefined();
+
+    // The background hydration rewrites the entry once the enrichment answers,
+    // keeping the entry's generation (fetchedAt, validUntil).
+    await Promise.all(background);
+    const entry = await storedEntry();
+    expect(entry!.fetchedAt).toBe(baseEntry!.fetchedAt);
+    expect(entry!.validUntil).toBe(baseEntry!.validUntil);
+    expect(entry!.contentHash).not.toBe(baseEntry!.contentHash);
+    const blobs = await remoteBlobKeysOf(KEY);
+    const hydratedText = await (await env.BUCKET.get(blobs.json))!.text();
+    expect(entry!.contentHash).toBe(await sha256Hex(hydratedText));
+    const hydrated = JSON.parse(hydratedText) as { relation: { bibitem: { title?: { content: string }[] } }[] };
+    expect(hydrated.relation[0]!.bibitem.title![0]!.content).toBe("Chapter One");
+    expect(await (await env.BUCKET.get(blobs.xml))!.text()).toContain("Chapter One");
+
+    // The next read is a hit with the enriched item and its ETag.
+    const second = await get();
+    expect(second.res.status).toBe(200);
+    expect(second.res.headers.get("X-Relaton-Cache")).toBe("hit");
+    expect(second.res.headers.get("ETag")).toBe(`"${entry!.contentHash}"`);
+    const secondBody = JSON.parse(await text(second.res)) as { relation: { bibitem: { title?: { content: string }[] } }[] };
+    expect(secondBody.relation[0]!.bibitem.title![0]!.content).toBe("Chapter One");
+    // The cold fetch still made the same three upstream calls (agency, work, one relation batch).
+    expect(upstreamCalls).toHaveLength(3);
+  });
+
+  it("keeps the stored entry when a late enrichment adds nothing", { timeout: 60_000 }, async () => {
+    const SIMPLE = {
+      DOI,
+      type: "journal-article",
+      title: ["A Journal Article"],
+      publisher: "Wiley",
+      URL: `https://doi.org/${DOI}`,
+      published: { "date-parts": [[2020, 1, 1]] },
+      author: [{ given: "Ada", family: "Lovelace" }],
+    };
+    responder = (url) => {
+      if (url.startsWith("https://doi.org/ra/")) return json([{ RA: "Crossref" }]);
+      if (url.includes("/works?query=")) {
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(json({
+            status: "ok",
+            message: {
+              items: [{
+                DOI: "10.1002/other",
+                title: ["Something Else"],
+                "container-title": ["Another Book"],
+                "publisher-location": "Paris",
+              }],
+            },
+          })), DELAY);
+        });
+      }
+      return json({ status: "ok", message: SIMPLE });
+    };
+    const { res, background } = await get();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Relaton-Cache")).toBe("miss");
+    const baseEntry = await storedEntry();
+    await text(res);
+    await Promise.all(background);
+    const after = await storedEntry();
+    // The enrichment found no matching container: the entry is the base one.
+    expect(after!.contentHash).toBe(baseEntry!.contentHash);
+    expect(after!.fetchedAt).toBe(baseEntry!.fetchedAt);
+    expect((await storedJson()).place).toBeUndefined();
+    // The upstream call count includes the late search.
+    expect(upstreamCalls).toHaveLength(3);
   });
 });
 

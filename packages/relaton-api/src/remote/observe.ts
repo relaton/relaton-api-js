@@ -27,6 +27,7 @@ export type RemoteEvent =
   | "upstream_error"
   | "identity_rejected"
   | "revalidate_failed"
+  | "hydrated"
   | "r2_miss";
 
 export interface RemoteObservation {

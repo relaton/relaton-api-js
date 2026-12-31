@@ -12,6 +12,14 @@ export interface AdapterContext {
   budget: UpstreamBudget;
   /** The `fetched` date stamped on a stored item, as the gem's `parse_fetched`. */
   fetchedOn: string;
+  /**
+   * When set, the optional enrichments race this grace window instead of
+   * holding the fetch: the adapter answers with the item as far as the
+   * enrichments got and returns a `hydration` callback for the background
+   * rewrite (relaton-api-js#393). Absent (the warm path), the fetch waits
+   * for every enrichment.
+   */
+  enrichmentGraceMs?: number;
 }
 
 export type AdapterResult =
@@ -24,6 +32,13 @@ export type AdapterResult =
       sourceUrl: string;
       upstream: { etag: string | null; lastModified: string | null; maxAgeSeconds: number | null };
       calls: number;
+      /**
+       * The optional enrichments that did not answer inside the grace window:
+       * resolves to the enriched representations when they finish, or null
+       * when the enriched item fails validation. The caller rewrites the
+       * stored entry with them in the background (relaton-api-js#393).
+       */
+      hydration?: () => Promise<{ json: string; xml: string } | null>;
     }
   | { kind: "not_found"; reason: string; detail: string; sourceUrl: string | null; calls: number }
   | { kind: "unsupported"; reason: string; detail: string; calls: number }

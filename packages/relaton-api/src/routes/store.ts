@@ -1,6 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import type { AppEnv } from "../env";
 import { tokenMatches } from "../lib/admin_auth";
+import { bumpFlavorEpoch } from "../lib/edge_doc_alias";
 import { decodeCursor, encodeCursor } from "../lib/cursor";
 import { buildIngestStatements } from "../lib/ingest_sql";
 import { docBodyOf, putDocBody } from "../lib/doc_bodies";
@@ -373,5 +374,8 @@ storeRoutes.openapi(storeDeleteRoute, async (c) => {
     c.env.DB.prepare("DELETE FROM documents_v2 WHERE key = ?1").bind(keyText),
     ...flavors.map((flavor) => c.env.DB.prepare(recount).bind(flavor)),
   ]);
+  // A deleted record must not keep answering from an edge-cache document
+  // alias: bump the affected flavours' epoch (relaton-api-js#388).
+  for (const flavor of flavors) await bumpFlavorEpoch(flavor);
   return c.body(null, 204);
 });

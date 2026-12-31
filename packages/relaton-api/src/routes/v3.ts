@@ -40,6 +40,7 @@ import { canFuzzyLaneAddRecords, collectionFuzzyQuery, ftsPhrase, searchCollecti
 import { recordGrammarMiss } from "../lib/obs";
 import { datasetHorizon, horizonHeaders } from "../lib/dataset_horizon";
 import { readRemoteDocument, REMOTE_RETRY_AFTER_SECONDS, REMOTE_UNAVAILABLE_PROBLEM_TYPE } from "../remote/read";
+import { lookupRemoteDocuments } from "../remote/lookup";
 import { CITE_STYLES, isCiteStyle, renderCitation } from "../lib/cite";
 import { MAX_REFERENCES, reportMarkdown, splitReferences, validateReferences } from "../lib/validate";
 import { RESOLVE_FLAVORS } from "../pubid/engine";
@@ -927,21 +928,40 @@ v3Routes.openapi(batchRoute, async (c) => {
     return problem(c, 422, "Unprocessable Content", "select applies to format=json only");
   }
   const matches = await lookupDocumentsBatch(c.env.DB, c.env.BUCKET, body.queries);
+  // A query the dataset missed that names a remote identity (a DOI, an ISBN)
+  // is answered from the remote cache: stored entries answer freely, the
+  // first cold keys of the request fetch from the upstream (lib/remote/lookup).
+  let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+  try {
+    const execution = c.executionCtx;
+    waitUntil = (promise) => execution.waitUntil(promise);
+  } catch { /* no execution context — skip background work */ }
+  const remote = await lookupRemoteDocuments(
+    c.env,
+    matches.filter((match) => match.status !== "found").map((match) => match.query),
+    waitUntil ? { waitUntil } : {},
+  );
   let found = 0;
   const results = matches.map((match) => {
-    if (match.status !== "found") return { query: match.query, status: "not_found" as const };
+    const hit = match.status === "found"
+      ? { key: match.doc.key, flavor: match.doc.flavor, indexedAt: match.doc.indexedAt, data: match.doc.data, matchedBy: match.matchedBy as string }
+      : (() => {
+        const doc = remote.get(match.query);
+        return doc ? { key: doc.key, flavor: doc.flavor, indexedAt: doc.indexedAt, data: doc.data, matchedBy: "remote" } : null;
+      })();
+    if (!hit) return { query: match.query, status: "not_found" as const };
     found += 1;
     const item = {
       query: match.query,
       status: "found" as const,
-      key: match.doc.key,
-      flavor: match.doc.flavor,
-      matched_by: match.matchedBy,
-      indexed_at: match.doc.indexedAt,
-      availability: availabilityOf(match.doc.flavor),
+      key: hit.key,
+      flavor: hit.flavor,
+      matched_by: hit.matchedBy,
+      indexed_at: hit.indexedAt,
+      availability: availabilityOf(hit.flavor),
     };
     if (format === "json") {
-      const data = match.doc.data;
+      const data = hit.data;
       const record = body.select
         ? Object.fromEntries(
           body.select
@@ -951,7 +971,7 @@ v3Routes.openapi(batchRoute, async (c) => {
         : data;
       return { ...item, record };
     }
-    const content = format === "yaml" ? yamlOf(match.doc.data) : renderExport(match.doc.data, format);
+    const content = format === "yaml" ? yamlOf(hit.data) : renderExport(hit.data, format);
     return { ...item, content };
   });
   return c.json({

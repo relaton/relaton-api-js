@@ -1,27 +1,28 @@
 // The remote cache's flags and per-namespace TTL policy (relaton-api-js#308).
 //
-// Three Worker vars gate the whole surface, all of them off until an
-// operator sets them (rollout step 1 of the issue ships the code dark):
+// Three Worker vars gate the whole surface:
 //
 //   REMOTE_CACHE_NAMESPACES  the namespace allowlist, comma-separated
-//                            (`doi`). Absent or empty = the feature is off:
-//                            every key answers from the dataset alone, as
-//                            before this cache existed.
+//                            (`doi,isbn`). Absent or empty = the feature is
+//                            off: every key answers from the dataset alone,
+//                            as before this cache existed. The deployed
+//                            configuration enables the namespaces it serves
+//                            in wrangler.jsonc.
 //   REMOTE_CACHE_DISABLED    the kill switch. Any truthy value turns the
 //                            cache off — reads and writes — without touching
 //                            the allowlist, so an upstream outage or an
 //                            unexpected D1/R2 growth is one deploy away.
 //   REMOTE_CACHE_READ_ONLY   serve-only mode (`1`): cached entries answer,
 //                            nothing is fetched and nothing is written. The
-//                            middle state between "off" and "write on miss"
-//                            (rollout step 2), and the way to drain upstream
-//                            traffic while keeping the fleet's cache warm.
+//                            way to drain upstream traffic while keeping the
+//                            fleet's cache warm.
 //
 // The TTL policy is per namespace because the namespaces age differently:
 // DOI metadata is mutable (a correction, a relation, a withdrawal) but not
 // minute-to-minute, so a positive entry is fresh for hours and servable
 // with a warning for far longer; a negative entry is much shorter, because a
-// DOI that answers 404 today may be registered tomorrow.
+// DOI that answers 404 today may be registered tomorrow. ISBN bibliographic
+// metadata is far more stable, so its positive window is a week.
 
 import type { Env } from "../env";
 
@@ -46,9 +47,17 @@ export const DOI_TTL_POLICY: RemoteTtlPolicy = {
   maxUpstreamMaxAgeMs: 7 * DAY,
 };
 
+export const ISBN_TTL_POLICY: RemoteTtlPolicy = {
+  positiveMs: 7 * DAY,
+  staleWindowMs: 30 * DAY,
+  negativeMs: 6 * HOUR,
+  maxUpstreamMaxAgeMs: 7 * DAY,
+};
+
 /** Every namespace this build can serve, with its TTL policy. */
 export const REMOTE_TTL_POLICIES: Readonly<Record<string, RemoteTtlPolicy>> = {
   doi: DOI_TTL_POLICY,
+  isbn: ISBN_TTL_POLICY,
 };
 
 export interface RemoteCachePolicy {

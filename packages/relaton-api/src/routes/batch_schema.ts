@@ -16,8 +16,10 @@ export const BatchDocumentsRequestSchema = z.object({
       "Document keys or identifier strings (1–100). Each query walks the identity lanes of `GET /v3/documents/{key}`: " +
       "the stored key, a unique publisher-qualified realization docid, the normalised lookup keys (case, spacing and " +
       "hyphen forms), the record's identifiers, the pubid slug form (`iso/is/9001/year-2015`), then the undated lane " +
-      "(`ISO 9001` → its newest edition in the most-recent-reference form). Remote-cache DOIs, all-parts aggregates and " +
-      "publication-date ranges stay GET-only.",
+      "(`ISO 9001` → its newest edition in the most-recent-reference form). A query that names a remote-cache identity " +
+      "(a DOI, an ISBN) the dataset misses is answered from the remote cache: stored entries answer freely, and the " +
+      "first 8 cold remote queries of a request are fetched from the upstream (as `GET /v3/documents/{key}` would). " +
+      "All-parts aggregates and publication-date ranges stay GET-only.",
     example: ["ISO 9001:2015", "IEC 60068-1:2013", "RFC 8446"],
   }),
   format: z.enum(["json", "yaml", "bibtex", "ris", "csl-json"]).optional().openapi({
@@ -32,11 +34,12 @@ export const BatchDocumentsRequestSchema = z.object({
   }),
 }).openapi("BatchDocumentsRequest");
 
-export const BatchMatchKindSchema = z.enum(["key", "lookup", "slug", "docid", "undated"]).openapi({
+export const BatchMatchKindSchema = z.enum(["key", "lookup", "slug", "docid", "undated", "remote"]).openapi({
   description:
     "How the query was answered: key (stored key), lookup (normalised doc_keys token), slug (pubid slug render), " +
     "docid (record identifier or unique realization docid), undated (an undated identifier — no edition year of its own — " +
-    "answered with the newest edition in the most-recent-reference form, as GET /v3/documents/{key} does).",
+    "answered with the newest edition in the most-recent-reference form, as GET /v3/documents/{key} does), " +
+    "remote (a DOI or ISBN the dataset does not hold, answered from the remote cache as `GET /v3/documents/{key}` does).",
 });
 
 export const BatchDocumentResultSchema = z.object({

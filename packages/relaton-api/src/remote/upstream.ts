@@ -72,6 +72,9 @@ interface HostLimit {
 const HOST_LIMITS: Readonly<Record<string, HostLimit>> = {
   "api.crossref.org": { concurrency: 3, gapMs: 100 },
   "doi.org": { concurrency: 2, gapMs: 100 },
+  // OpenLibrary is a volunteer-run service: one request per record, paced
+  // like Crossref's.
+  "openlibrary.org": { concurrency: 2, gapMs: 200 },
 };
 const DEFAULT_HOST_LIMIT: HostLimit = { concurrency: 2, gapMs: 200 };
 

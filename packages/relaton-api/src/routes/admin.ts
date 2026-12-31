@@ -16,6 +16,7 @@ import { isSecondaryRealization } from "../lib/realizations";
 import { WARM_MAX_IDENTIFIERS, remoteCacheStatus, warmRemoteEntries } from "../remote/warm";
 import { FRESHNESS_SLA, freshnessProblems } from "../lib/freshness";
 import {
+  doctypeOf,
   projectClassifications,
   projectContributors,
   projectIdentifiers,
@@ -523,6 +524,65 @@ adminRoutes.post("/admin/offload-bodies", async (c) => {
     after: lastKey,
     next,
   });
+});
+
+// Doctype projection fill (relaton-api-js#368): deriveSearchRow read a
+// top-level data.doctype that live records do not carry (the value lives in
+// ext.doctype.content), so the rows ingested before the fix have doctype
+// NULL. This walks documents_v2 in key order, resolves each body through the
+// bucket (the bodies live in R2), and writes only the rows whose doctype
+// differs. The UPDATE names doctype alone: the FTS and trigram sync triggers
+// fire on UPDATE OF docid, title, abstract / norm, so the full-text entries
+// are not rewritten. Paged by `after` (last key) and bounded by `before`;
+// idempotent — a row whose doctype already matches is not written.
+adminRoutes.post("/admin/fill-doctype", async (c) => {
+  if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
+    return c.text("Forbidden.", 403);
+  }
+  const limit = Math.min(900, Math.max(1, Number(c.req.query("limit") ?? "500") || 500));
+  const after = c.req.query("after") ?? "";
+  const before = c.req.query("before") ?? "";
+  const { results } = await c.env.DB.prepare(
+    `SELECT d.key, d.data, d.digest, s.doctype AS stored_doctype
+     FROM documents_v2 AS d JOIN documents_search AS s ON s.key = d.key
+     WHERE d.key > ?1 AND (?3 = '' OR d.key < ?3) ORDER BY d.key LIMIT ?2`,
+  ).bind(after, limit, before).all<{ key: string; data: string | null; digest: string | null; stored_doctype: string | null }>();
+  const rows = results ?? [];
+
+  const changed: Record<string, string | null> = {};
+  for (let i = 0; i < rows.length; i += 50) {
+    const group = rows.slice(i, i + 50);
+    const computed = await Promise.all(group.map(async (row) => {
+      const data = parseRecord((await docBodyOf(c.env.BUCKET, row)) ?? "");
+      return data === null ? null : [row.key, doctypeOf(data), row.stored_doctype] as const;
+    }));
+    for (const entry of computed) {
+      if (entry === null) continue; // an unreadable body leaves its row alone
+      const [key, doctype, stored] = entry;
+      if (doctype !== stored) changed[key] = doctype;
+    }
+  }
+  const keys = Object.keys(changed);
+  if (keys.length) {
+    await c.env.DB.prepare(
+      `UPDATE documents_search SET doctype = filled.value
+         FROM json_each(?1) AS filled
+        WHERE documents_search.key = filled.key
+          AND documents_search.doctype IS NOT filled.value`,
+    ).bind(JSON.stringify(changed)).run();
+  }
+  const lastKey = rows.length ? rows[rows.length - 1]!.key : after;
+  let next: string | null = null;
+  if (rows.length === limit && (before === "" || lastKey < before)) {
+    next = lastKey;
+  } else if (rows.length) {
+    // Confirm the end of the range before answering null (relaton-api-js#335).
+    const rest = await c.env.DB.prepare(
+      "SELECT d.key FROM documents_v2 AS d WHERE d.key > ?1 AND (?2 = '' OR d.key < ?2) ORDER BY d.key LIMIT 1",
+    ).bind(lastKey, before).first<{ key: string }>();
+    if (rest) next = lastKey;
+  }
+  return c.json({ scanned: rows.length, updated: keys.length, after: lastKey, next });
 });
 
 adminRoutes.post("/admin/store-generation/bump", async (c) => {

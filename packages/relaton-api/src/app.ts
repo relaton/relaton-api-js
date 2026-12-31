@@ -3,6 +3,7 @@ import { cors } from "hono/cors";
 import { parseConfig, type RelatonApiConfig } from "./config";
 import type { AppEnv } from "./env";
 import { RETRY_AFTER_SECONDS, retryableReadProblem, isRetryableReadError } from "./lib/import_status";
+import { retryingReadDb } from "./lib/d1_retry";
 import { adminRoutes } from "./routes/admin";
 import { storeRoutes } from "./routes/store";
 import { contributionRoutes } from "./routes/contributions";
@@ -115,7 +116,10 @@ export function createApp(configInput: unknown = {}) {
       // A derived env per request — c.env is the shared bindings object, and
       // the prototype chain still resolves every other binding.
       c.env = Object.create(c.env, {
-        DB: { value: db.withSession("first-unconstrained"), enumerable: true },
+        // A retryable read failure (D1 burst overload, relaton-api-js#387)
+        // is retried twice with a short jittered delay before the error
+        // path turns it into the 503 + Retry-After.
+        DB: { value: retryingReadDb(db.withSession("first-unconstrained")), enumerable: true },
       }) as typeof c.env;
     }
     await next();

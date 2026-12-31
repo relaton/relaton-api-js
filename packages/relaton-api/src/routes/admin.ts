@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, type SqlStatement } from "../lib/ingest_sql";
+import { bumpFlavorEpoch } from "../lib/edge_doc_alias";
 import {
   isSearchRowChanged,
   STORED_SEARCH_SELECT,
@@ -84,6 +85,10 @@ adminRoutes.post("/admin/ingest-v2/:flavor", async (c) => {
   }
 
   await putBlobs(c.env.BUCKET, chunk.blobs);
+  // A re-ingest changes the records' indexed_at: bump the flavour epoch so
+  // edge-cache document aliases minted before it no longer answer
+  // (relaton-api-js#388).
+  await bumpFlavorEpoch(flavor);
 
   return c.json({ ok: true, rows: chunk.rows.length, blobs: Object.keys(chunk.blobs).length });
 });

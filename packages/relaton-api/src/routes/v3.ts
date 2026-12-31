@@ -30,6 +30,7 @@ import {
   isExportFormat,
   renderExport,
 } from "../lib/export_formats";
+import { DOC_ALIAS_CACHE, currentFlavorEpoch, docAliasCacheKey, readDocAliasPointer } from "../lib/edge_doc_alias";
 import { timingsFor, type PhaseTimings } from "../lib/timing";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { diffRecords, previousEdition, relationBetween, type DiffSide } from "../lib/edition_diff";
@@ -485,6 +486,7 @@ function edgeCacheKey(url: string, version?: string): Request {
   return new Request(canonical.toString(), { method: "GET" });
 }
 
+
 const resolveRoute = createRoute({
   method: "get",
   path: "/v3/resolve",
@@ -565,8 +567,28 @@ v3Routes.openapi(
   },
 );
 
+const FACETS_CACHE = "public, max-age=120";
+
 v3Routes.openapi(facetsRoute, async (c) => {
   const q = c.req.valid("query");
+  // A `q`-less facet answer changes only on ingest: a short edge window
+  // serves repeats without touching D1 (relaton-api-js#384). A `q` answer
+  // keeps its uncached path.
+  const cacheable = q.q === undefined;
+  const edge = (caches as unknown as { default: Cache }).default;
+  const cacheKey = edgeCacheKey(c.req.url);
+  if (cacheable) {
+    try {
+      const hit = await edge.match(cacheKey);
+      if (hit) {
+        const headers: Record<string, string> = {};
+        hit.headers.forEach((value, name) => { headers[name] = value; });
+        headers["X-Relaton-Cache"] = "hit";
+        headers["Server-Timing"] = EDGE_HIT_TIMING;
+        return c.json(await hit.json(), 200, headers);
+      }
+    } catch { /* cache unavailable in this runtime — answer from D1 */ }
+  }
   const conditions: string[] = [];
   const binds: (string | number)[] = [];
   const bind = (v: string | number): string => `?${binds.push(v)}`;
@@ -576,22 +598,26 @@ v3Routes.openapi(facetsRoute, async (c) => {
   if (q.q) conditions.push(textCondition(q.q, bind, "documents_search"));
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
   const withWhere = conditions.length ? `${where} AND` : "WHERE";
-  const facetOf = async (column: string) =>
-    (await c.env.DB.prepare(
-      `SELECT ${column} AS value, COUNT(*) AS n FROM documents_search ${withWhere} ${column} IS NOT NULL GROUP BY +${column} ORDER BY n DESC LIMIT 15`,
-    ).bind(...binds).all<{ value: string | number; n: number }>()).results ?? [];
+  const facetStmt = (column: string) => c.env.DB.prepare(
+    `SELECT ${column} AS value, COUNT(*) AS n FROM documents_search ${withWhere} ${column} IS NOT NULL GROUP BY +${column} ORDER BY n DESC LIMIT 15`,
+  ).bind(...binds);
   // The flavor facet is cut to 15, but the availability facet is a fold of
   // every flavour present (a flavour class, lib/availability) — one group-by
-  // answers both.
-  const flavorCounts = (await c.env.DB.prepare(
-    `SELECT flavor AS value, COUNT(*) AS n FROM documents_search ${withWhere} flavor IS NOT NULL GROUP BY +flavor ORDER BY n DESC`,
-  ).bind(...binds).all<{ value: string; n: number }>()).results ?? [];
-  const [publisher, doctype, years] = await Promise.all([
-    facetOf("publisher"),
-    facetOf("doctype"),
-    facetOf("year"),
+  // answers both. All four group-bys run in one D1 batch (relaton-api-js#384).
+  const [publisherRes, doctypeRes, yearsRes, flavorRes] = await c.env.DB.batch<{ value: string | number; n: number }>([
+    facetStmt("publisher"),
+    facetStmt("doctype"),
+    facetStmt("year"),
+    c.env.DB.prepare(
+      `SELECT flavor AS value, COUNT(*) AS n FROM documents_search ${withWhere} flavor IS NOT NULL GROUP BY +flavor ORDER BY n DESC`,
+    ).bind(...binds),
   ]);
-  return c.json({
+  const publisher = publisherRes?.results ?? [];
+  const doctype = doctypeRes?.results ?? [];
+  const years = yearsRes?.results ?? [];
+  const flavorCounts = (flavorRes?.results ?? []) as { value: string; n: number }[];
+  const headers: Record<string, string> = cacheable ? { "Cache-Control": FACETS_CACHE, "X-Relaton-Cache": "miss" } : {};
+  const res = c.json({
     facets: {
       publisher,
       doctype,
@@ -599,7 +625,13 @@ v3Routes.openapi(facetsRoute, async (c) => {
       year: years,
       availability: availabilityFacet(flavorCounts),
     },
-  });
+  }, 200, headers);
+  if (cacheable) {
+    try {
+      c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
+    } catch { /* no execution context — skip caching */ }
+  }
+  return res;
 });
 
 v3Routes.openapi(
@@ -674,6 +706,39 @@ v3Routes.openapi(keyRoute, async (c) => {
     range = { before, after };
   }
 
+  // The edge alias (relaton-api-js#388): the version-stamped cache key needs
+  // the record's indexedAt, so a cache hit used to cost a D1 lookup (and an
+  // R2 body read) before the cache was consulted. The pointer keyed by the
+  // request URL and the negotiated representation holds the version-stamped
+  // key, so a warm GET/HEAD answers with zero D1 queries; it expires after
+  // DOC_ALIAS_CACHE, the version stamp handling re-ingests.
+  const edge = (caches as unknown as { default: Cache }).default;
+  const aliasedType = negotiate(c.req.header("Accept"), format);
+  const aliasKey = aliasedType ? docAliasCacheKey(c.req.url, aliasedType) : null;
+  if (aliasKey && (c.req.method === "GET" || c.req.method === "HEAD")) {
+    try {
+      const pointer = await readDocAliasPointer(edge, aliasKey);
+      // The pointer is valid only while its flavour epoch still matches: an
+      // ingest bumps the epoch, so a pointer minted before it falls through
+      // to the D1 path and the fresh record.
+      const fresh = pointer !== null && pointer.epoch === await currentFlavorEpoch(pointer.flavor, edge);
+      const hit = fresh ? await edge.match(new Request(pointer.target, { method: "GET" })) : null;
+      if (hit) {
+        const etag = hit.headers.get("ETag")!;
+        const caching: Record<string, string> = { ETag: etag, "Cache-Control": IMMUTABLE, "X-Relaton-Cache": "hit" };
+        for (const name of ["X-Relaton-Flavor", "X-Relaton-Realizations", "Link", "Vary"]) {
+          const value = hit.headers.get(name);
+          if (value) caching[name] = value;
+        }
+        if (ifNoneMatchSatisfied(c.req.header("If-None-Match"), etag)) return c.body(null, 304, caching);
+        if (c.req.method === "HEAD") return c.body(null, 200, caching);
+        const served = new Response(hit.body, hit);
+        served.headers.set("X-Relaton-Cache", "hit");
+        return served;
+      }
+    } catch { /* cache unavailable in this runtime — resolve through D1 */ }
+  }
+
   const variants: string[] = [];
   let xmlAvailable = true;
   let doc: StorageV2Doc | null = null;
@@ -734,13 +799,30 @@ v3Routes.openapi(keyRoute, async (c) => {
           doc = direct;
         }
       } else {
-        if (!requestedFlavor) {
-          const qualified = await getRealizationByDocid(c.env.DB, keyText, c.env.BUCKET);
-          if (qualified) doc = qualified;
-        }
         if (!doc) {
-          const work = await resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText), c.env.BUCKET);
-          if (work) {
+          // The miss path's independent lanes run together (relaton-api-js#382):
+          // the qualified-realization docid, the key fallbacks, the undated
+          // lane and the all-parts aggregate each cost their own D1 round
+          // trip, and an unknown key paid for all of them one after another
+          // (~412 ms cold). Precedence is unchanged: realization docid, key
+          // fallbacks, undated, all-parts.
+          const [qualified, work, undatedDoc, aggregate] = await Promise.all([
+            requestedFlavor ? Promise.resolve(null) : getRealizationByDocid(c.env.DB, keyText, c.env.BUCKET),
+            resolveDocumentByKey(c.env.DB, keyText, normKey(keyText), parseSlugRender(keyText), c.env.BUCKET),
+            // A bare (undated) key whose editions sit in the undated lane —
+            // a flavour whose records carry no undated identifier (GB) —
+            // answers as its newest edition (relaton-api-js#349); the
+            // undated transformation below serves the most-recent-reference
+            // form.
+            resolveUndatedDocument(c.env.DB, keyText, requestedFlavor ?? null, c.env.BUCKET),
+            // A bare code of a multi-part family whose records are all parts
+            // (GB/T 15843) answers as the family's all-parts aggregate
+            // (relaton-api-js#349).
+            resolveAllPartsDocument(c.env.DB, keyText, c.env.BUCKET, { flavorHint: requestedFlavor ?? null }),
+          ]);
+          if (qualified) {
+            doc = qualified;
+          } else if (work) {
             primaryFlavor = work.flavor;
             if (requestedFlavor) {
               doc = requestedFlavor === work.flavor ? work : await getRealization(c.env.DB, work.key, requestedFlavor, c.env.BUCKET);
@@ -748,35 +830,18 @@ v3Routes.openapi(keyRoute, async (c) => {
             } else {
               doc = work;
             }
-          } else {
-            // A bare (undated) key whose editions sit in the undated lane —
-            // a flavour whose records carry no undated identifier (GB) —
-            // answers as its newest edition (relaton-api-js#349); the
-            // undated transformation below serves the most-recent-reference
-            // form.
-            const undatedDoc = await resolveUndatedDocument(c.env.DB, keyText, requestedFlavor ?? null, c.env.BUCKET);
-            if (undatedDoc) {
-              primaryFlavor = undatedDoc.flavor;
-              doc = requestedFlavor && requestedFlavor !== undatedDoc.flavor
-                ? await getRealization(c.env.DB, undatedDoc.key, requestedFlavor, c.env.BUCKET)
-                : undatedDoc;
-              if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${undatedDoc.key}`);
-            }
-          }
-          if (!doc) {
-            // A bare code of a multi-part family whose records are all parts
-            // (GB/T 15843) answers as the family's all-parts aggregate
-            // (relaton-api-js#349).
-            const aggregate = await resolveAllPartsDocument(c.env.DB, keyText, c.env.BUCKET, {
-              flavorHint: requestedFlavor ?? null,
-            });
-            if (aggregate) {
-              doc = aggregate;
-              primaryFlavor = aggregate.flavor;
-              prefetchedExact = [];
-              variants.push("allparts");
-              xmlAvailable = false;
-            }
+          } else if (undatedDoc) {
+            primaryFlavor = undatedDoc.flavor;
+            doc = requestedFlavor && requestedFlavor !== undatedDoc.flavor
+              ? await getRealization(c.env.DB, undatedDoc.key, requestedFlavor, c.env.BUCKET)
+              : undatedDoc;
+            if (!doc) return problem(c, 404, "Not Found", `no ${requestedFlavor} realization for ${undatedDoc.key}`);
+          } else if (aggregate) {
+            doc = aggregate;
+            primaryFlavor = aggregate.flavor;
+            prefetchedExact = [];
+            variants.push("allparts");
+            xmlAvailable = false;
           }
           if (!doc) {
             // No dataset document: the remote cache may hold this identity
@@ -834,7 +899,6 @@ v3Routes.openapi(keyRoute, async (c) => {
     return problem(c, 406, "Not Acceptable", `cannot serve Accept: ${c.req.header("Accept")}`);
   }
 
-  const edge = (caches as unknown as { default: Cache }).default;
   const cacheKeyOf = (doc_: StorageV2Doc, type_: string, variant_: string | null): Request => {
     const url = new URL(c.req.url);
     url.pathname = `/v3/documents/${encodeURIComponent(doc_.key)}`;
@@ -903,17 +967,47 @@ v3Routes.openapi(keyRoute, async (c) => {
   }
   if (c.req.method === "HEAD") {
     try {
-      c.executionCtx.waitUntil(edge.put(cacheKeyOf(doc, type, variant), new Response(body, {
+      const versionedKey = cacheKeyOf(doc, type, variant);
+      c.executionCtx.waitUntil(edge.put(versionedKey, new Response(body, {
         headers: { "Content-Type": type, ETag: etag, "Cache-Control": IMMUTABLE, ...realizationHeaders },
       })));
+      if (aliasKey) {
+        const pointerKey = aliasKey;
+        const pointerFlavor = doc.flavor;
+        c.executionCtx.waitUntil((async () => {
+          const pointer = {
+            target: versionedKey.url,
+            flavor: pointerFlavor,
+            epoch: await currentFlavorEpoch(pointerFlavor, edge),
+          };
+          await edge.put(pointerKey, new Response(JSON.stringify(pointer), {
+            headers: { "Content-Type": "application/json", "Cache-Control": DOC_ALIAS_CACHE },
+          }));
+        })());
+      }
     } catch { /* no execution context — skip caching */ }
     return c.body(null, 200, caching);
   }
   const served = c.body(body, 200, { "Content-Type": type, ...caching });
   try {
-    c.executionCtx.waitUntil(edge.put(cacheKeyOf(doc, type, variant), new Response(body, {
+    const versionedKey = cacheKeyOf(doc, type, variant);
+    c.executionCtx.waitUntil(edge.put(versionedKey, new Response(body, {
       headers: served.headers,
     })));
+    if (aliasKey) {
+      const pointerKey = aliasKey;
+      const pointerFlavor = doc.flavor;
+      c.executionCtx.waitUntil((async () => {
+        const pointer = {
+          target: versionedKey.url,
+          flavor: pointerFlavor,
+          epoch: await currentFlavorEpoch(pointerFlavor, edge),
+        };
+        await edge.put(pointerKey, new Response(JSON.stringify(pointer), {
+          headers: { "Content-Type": "application/json", "Cache-Control": DOC_ALIAS_CACHE },
+        }));
+      })());
+    }
   } catch { /* no execution context — skip caching */ }
   return served;
 }, (result, c) => {

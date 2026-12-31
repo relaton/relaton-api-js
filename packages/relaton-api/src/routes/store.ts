@@ -2,9 +2,8 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import type { AppEnv } from "../env";
 import { tokenMatches } from "../lib/admin_auth";
 import { decodeCursor, encodeCursor } from "../lib/cursor";
-import { buildIngestStatements, losingRealizationStatements } from "../lib/ingest_sql";
+import { buildIngestStatements } from "../lib/ingest_sql";
 import { docBodyOf, putDocBody } from "../lib/doc_bodies";
-import { isSecondaryRealization } from "../lib/realizations";
 import {
   DEFAULT_GENERATION,
   STORE_GENERATION_KEY,
@@ -316,9 +315,6 @@ storeRoutes.openapi(
         await putDocBody(c.env.BUCKET, digest, data);
       },
     });
-    if (!isSecondaryRealization(keyText, flavor)) {
-      stmts.push(...await losingRealizationStatements(c.env.DB, c.env.BUCKET, flavor, [keyText]));
-    }
 
     try {
       const prepared = stmts.map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));

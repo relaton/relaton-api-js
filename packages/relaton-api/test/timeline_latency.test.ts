@@ -9,6 +9,7 @@ import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import relationsTargetSql from "../migrations/0014_relations_target_index.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { createApp } from "../src/app";
 import { splitSqlStatements } from "./split-sql";
@@ -93,7 +94,7 @@ function rowsRead(res: Response): number {
 
 beforeAll(async () => {
   for (const sql of [
-    schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, docKeysIndexSql, trigramSql, relationsTargetSql, latencySql, realizationsSql, storeProtocolSql,
+    schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, docKeysIndexSql, trigramSql, relationsTargetSql, latencySql, realizationsSql, realizationsDigestSql, storeProtocolSql,
   ]) {
     await env.DB.batch(splitSqlStatements(sql).map((statement) => env.DB.prepare(statement)));
   }

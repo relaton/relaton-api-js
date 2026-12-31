@@ -8,6 +8,7 @@ import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { docBodyOf } from "../src/lib/doc_bodies";
@@ -86,7 +87,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 describe("secondary realization in a full wave", () => {
   beforeAll(async () => {
-    for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, latencySql, realizationsSql, storeProtocolSql]) {
+    for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, latencySql, realizationsSql, realizationsDigestSql, storeProtocolSql]) {
       await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
     }
     await ingest("iec", [document("IEC 62000", "IEC edition")]);

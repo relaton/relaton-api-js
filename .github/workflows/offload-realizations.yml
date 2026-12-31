@@ -1,0 +1,84 @@
+name: offload-realizations
+
+# Moves secondary realization bodies from document_realizations.data to the
+# R2 bucket, content-addressed by the record digest (relaton-api-js#370).
+# Drives the worker's /admin/offload-realizations route: the R2 puts go
+# through the worker's bucket binding. The read path resolves both shapes, so
+# the corpus keeps serving while it runs.
+#
+# Resumable: pass `after` with the last rowid of an interrupted run.
+# Idempotent: a row already offloaded (data = '') is never selected again.
+
+on:
+  workflow_dispatch:
+    inputs:
+      after:
+        description: "Start after this rowid (from an interrupted run)"
+        type: string
+        required: false
+        default: ""
+      limit:
+        description: "Scan at most N rows (empty = all)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  # The ingest lane: never interleave with an ingest wave's writes.
+  group: ingest-d1
+  cancel-in-progress: false
+
+jobs:
+  offload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Record the Time Travel bookmark to restore to
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eo pipefail
+          LIVE=$(node --experimental-strip-types scripts/d1_flip.ts status | jq -r .live_name)
+          npx wrangler d1 time-travel info "$LIVE" | tee time-travel.txt
+          {
+            echo "## Time Travel bookmark of $LIVE before the realization body offload"
+            echo '```'
+            cat time-travel.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Offload secondary realization bodies to R2
+        env:
+          ADMIN_TOKEN: ${{ secrets.CLOUDFLARE_ADMIN_TOKEN }}
+          AFTER: ${{ inputs.after }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          set -eo pipefail
+          node --experimental-strip-types scripts/offload_realizations.ts \
+            --worker https://api.relaton.org --rows 900 \
+            ${LIMIT:+--limit "$LIMIT"} ${AFTER:+--after "$AFTER"} | tee offload.jsonl
+          {
+            echo "## Realization body offload"
+            echo '```json'
+            tail -1 offload.jsonl
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report the database size
+        if: ${{ !cancelled() }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -e
+          curl -sf -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?per_page=50" \
+            | jq -r '.result[] | select(.name | test("api-relaton-org")) | "\(.name): \(.file_size) bytes"' \
+            | tee -a "$GITHUB_STEP_SUMMARY"

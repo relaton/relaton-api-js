@@ -22,7 +22,7 @@ import {
 } from "./storage2.ts";
 import { isSecondaryRealization, PRIMARY_REALIZATION_DATA } from "./realizations.ts";
 import { digestOf } from "./store_protocol.ts";
-import { digestHex, docBodyOf } from "./doc_bodies.ts";
+import { digestHex } from "./doc_bodies.ts";
 
 export interface IngestRow {
   key: string;
@@ -247,7 +247,8 @@ function restoreLosingRealizationData(flavor: string, keys: string[]): SqlStatem
     const list = group.map((_, j) => `?${j + 2}`).join(", ");
     out.push({
       sql: `UPDATE document_realizations
-       SET data = (SELECT d.data FROM documents_v2 AS d WHERE ${owner})
+       SET data = (SELECT d.data FROM documents_v2 AS d WHERE ${owner}),
+           digest = (SELECT d.digest FROM documents_v2 AS d WHERE ${owner})
        WHERE data = '${PRIMARY_REALIZATION_DATA}' AND flavor <> ?1 AND key IN (${list})
          AND EXISTS (SELECT 1 FROM documents_v2 AS d WHERE ${owner})`,
       binds: [flavor, ...group],
@@ -302,42 +303,6 @@ async function eachLimited<T>(items: T[], limit: number, fn: (item: T) => Promis
     }
   });
   await Promise.all(workers);
-}
-
-/**
- * Realization rows of another flavor whose documents_v2 row this ingest's
- * primary rows take over. restoreLosingRealizationData copies d.data into
- * them in SQL; once the body lives in R2 (relaton-api-js#320) d.data is the
- * empty offloaded marker, so the body is read from the bucket here and
- * written into the realization row inline.
- */
-export async function losingRealizationStatements(
-  db: D1Database,
-  bucket: R2Bucket,
-  flavor: string,
-  keys: string[],
-): Promise<SqlStatement[]> {
-  const out: SqlStatement[] = [];
-  for (let i = 0; i < keys.length; i += BIND_CAP - 1) {
-    const group = keys.slice(i, i + BIND_CAP - 1);
-    const list = group.map((_, j) => `?${j + 3}`).join(", ");
-    const { results } = await db.prepare(
-      `SELECT r.key, r.flavor, d.data, d.digest FROM document_realizations AS r
-       JOIN documents_v2 AS d ON d.key = r.key AND d.flavor = r.flavor
-       WHERE r.data = ?1 AND r.flavor <> ?2 AND r.key IN (${list})`,
-    ).bind(PRIMARY_REALIZATION_DATA, flavor, ...group)
-      .all<{ key: string; flavor: string; data: string | null; digest: string | null }>();
-    for (const row of results ?? []) {
-      if (row.data !== PRIMARY_REALIZATION_DATA) continue; // inline body: the SQL copy carries it
-      const body = await docBodyOf(bucket, row);
-      if (body === null) continue;
-      out.push({
-        sql: "UPDATE document_realizations SET data = ?1 WHERE key = ?2 AND flavor = ?3",
-        binds: [body, row.key, row.flavor],
-      });
-    }
-  }
-  return out;
 }
 
 export async function buildIngestStatements(
@@ -440,24 +405,28 @@ export async function buildIngestStatements(
 
   // 3b. Every row (primary or secondary) is stored as a manifestation in
   //    document_realizations(key, flavor). A primary row stores the
-  //    PRIMARY_REALIZATION_DATA marker: documents_v2 holds its data. This
-  //    comes after the documents_v2 writes, so a chunk that stops between
-  //    two statements never leaves a marker without its documents_v2 row.
+  //    PRIMARY_REALIZATION_DATA marker: documents_v2 holds its data. A
+  //    secondary row's body lives in the BUCKET under its digest, like
+  //    documents_v2 (relaton-api-js#370): data = '' marks the offloaded body
+  //    and digest addresses it; a row the body sink did not write keeps its
+  //    inline body. Every row carries its digest. This comes after the
+  //    documents_v2 writes, so a chunk that stops between two statements
+  //    never leaves a marker without its documents_v2 row.
   {
-    const columns = ["key", "flavor", "file", "data", "docid", "indexed_at"];
+    const columns = ["key", "flavor", "file", "data", "digest", "docid", "indexed_at"];
     const maxRows = Math.max(1, Math.floor(BIND_CAP / columns.length));
     const rowSql = `(${columns.map(() => "?").join(", ")})`;
     const primaryKeySet = new Set(primaryKeys);
     const tuples = chunk.rows.map((r) => [
-      r.key, flavor, r.file, primaryKeySet.has(r.key) ? PRIMARY_REALIZATION_DATA : JSON.stringify(r.data),
-      primaryDocidOf(r.data) ?? r.key, ingestedAt,
+      r.key, flavor, r.file, primaryKeySet.has(r.key) ? PRIMARY_REALIZATION_DATA : bodyText(r),
+      digests.get(r.key)!, primaryDocidOf(r.data) ?? r.key, ingestedAt,
     ]);
     for (const group of groupTuples(tuples, maxRows)) {
       stmts.push({
         sql: `INSERT INTO document_realizations (${columns.join(", ")})
            VALUES ${group.map(() => rowSql).join(", ")}
            ON CONFLICT (key, flavor) DO UPDATE SET
-             file = excluded.file, data = excluded.data,
+             file = excluded.file, data = excluded.data, digest = excluded.digest,
              docid = excluded.docid, indexed_at = excluded.indexed_at`,
         binds: group.flat(),
       });

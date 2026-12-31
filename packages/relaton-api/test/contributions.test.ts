@@ -8,6 +8,7 @@ import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import storeJournalSnapshotSql from "../migrations/0021_store_journal_snapshot.sql?raw";
 import contributionsSql from "../migrations/0022_contributions.sql?raw";
@@ -148,7 +149,7 @@ async function moderationCall(id: string, action: string, body: unknown = {}) {
 
 beforeAll(async () => {
   for (const sql of [
-    schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, realizationsSql,
+    schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, realizationsSql, realizationsDigestSql,
     storeProtocolSql, storeJournalSnapshotSql, contributionsSql,
   ]) {
     const statements = splitSqlStatements(sql);

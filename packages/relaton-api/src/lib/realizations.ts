@@ -185,9 +185,14 @@ export interface RealizationSummary {
  */
 export const PRIMARY_REALIZATION_DATA = "";
 
+// A primary realization row stores the PRIMARY_REALIZATION_DATA marker:
+// documents_v2 holds its data. A secondary row's body lives in the BUCKET
+// under its digest (relaton-api-js#370): the row's own digest, or the
+// documents_v2 digest for a row written before the column existed (a row
+// that still carries an inline body resolves through that body instead).
 const REALIZATION_SELECT = `SELECT r.key, r.flavor, r.file,
     CASE WHEN r.data = '${PRIMARY_REALIZATION_DATA}' THEN d.data ELSE r.data END AS data,
-    d.digest AS digest, r.docid, r.indexed_at
+    COALESCE(r.digest, d.digest) AS digest, r.docid, r.indexed_at
   FROM document_realizations AS r
   LEFT JOIN documents_v2 AS d
     ON r.data = '${PRIMARY_REALIZATION_DATA}' AND d.key = r.key AND d.flavor = r.flavor`;

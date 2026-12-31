@@ -8,6 +8,7 @@ import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
 import { splitSqlStatements } from "./split-sql";
@@ -157,7 +158,7 @@ beforeAll(async () => {
     dropV1Sql,
     trigramSql,
     latencySql,
-    realizationsSql,
+    realizationsSql, realizationsDigestSql,
     storeProtocolSql,
     otherTitlesSql,
   ]) {

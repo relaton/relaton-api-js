@@ -7,11 +7,12 @@ import dv2FlavorKeySql from "../migrations/0015_documents_v2_flavor_idx.sql?raw"
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import { collectionFuzzyQuery, collectionScanQuery, collectionTextQuery } from "../src/lib/collection_search";
 import { splitSqlStatements } from "./split-sql";
 
 beforeAll(async () => {
-  for (const sql of [storageV2Sql, searchV2Sql, otherTitlesSql, trigramSql, dv2FlavorKeySql, latencySql, realizationsSql]) {
+  for (const sql of [storageV2Sql, searchV2Sql, otherTitlesSql, trigramSql, dv2FlavorKeySql, latencySql, realizationsSql, realizationsDigestSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
   }
 });

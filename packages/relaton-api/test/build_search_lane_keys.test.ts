@@ -6,6 +6,7 @@ import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 
@@ -70,6 +71,7 @@ beforeAll(async () => {
   await applySchema(otherTitlesSql);
   await applySchema(dropV1Sql);
   await applySchema(realizationsSql);
+  await applySchema(realizationsDigestSql);
   await applySchema(storeProtocolSql);
   await ingest("iso", [record("ISO 19115:2003", "ISO 19115:2003")]);
   await ingest("3gpp", [record("3GPP TR 21.905:REL-10/10.0.0", "3GPP TR 21.905:REL-10/10.0.0")]);

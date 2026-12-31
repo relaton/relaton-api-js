@@ -8,6 +8,7 @@ import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { buildIngestStatements, type IngestChunkLike, type SqlStatement } from "../src/lib/ingest_sql";
@@ -129,7 +130,7 @@ function withRecord(docid: string, change: (r: RecordSpec) => RecordSpec): Recor
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql]) await applySchema(sql);
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, realizationsSql, realizationsDigestSql, storeProtocolSql]) await applySchema(sql);
   await wave("iso", BASE_RECORDS);
   await applySchema(WRITE_LOG_SQL);
 });

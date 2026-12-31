@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import type { RunQuery } from "../src/lib/db_sizes";
 import { slimRealizations } from "../src/lib/realization_slim";
 import { splitSqlStatements } from "./split-sql";
@@ -20,7 +21,7 @@ beforeEach(async () => {
       "DROP TABLE IF EXISTS relations", "DROP TABLE IF EXISTS classifications", "DROP TABLE IF EXISTS flavors_v2",
       "DROP TABLE IF EXISTS documents_v2"].map((s) => env.DB.prepare(s)),
   );
-  for (const sql of [storageV2Sql, realizationsSql]) {
+  for (const sql of [storageV2Sql, realizationsSql, realizationsDigestSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
   }
   const inserts = [];

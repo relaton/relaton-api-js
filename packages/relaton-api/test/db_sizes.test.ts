@@ -6,6 +6,7 @@ import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import { backfillHeadroom, D1_SIZE_GATE_BYTES, measureDatabase, sizeGate, sizeReport, type RunQuery } from "../src/lib/db_sizes";
 import { splitSqlStatements } from "./split-sql";
 
@@ -20,7 +21,7 @@ const failingOn = (pattern: RegExp): RunQuery => async (sql, params) => {
 };
 
 beforeAll(async () => {
-  for (const sql of [storageV2Sql, searchV2Sql, otherTitlesSql, trigramSql, latencySql, realizationsSql]) {
+  for (const sql of [storageV2Sql, searchV2Sql, otherTitlesSql, trigramSql, latencySql, realizationsSql, realizationsDigestSql]) {
     await env.DB.batch(splitSqlStatements(sql).map((s) => env.DB.prepare(s)));
   }
   const data = JSON.stringify({ title: "x".repeat(2000) });

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../env";
-import { buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, losingRealizationStatements, type SqlStatement } from "../lib/ingest_sql";
+import { buildIngestStatements, buildReconcileStatements, EMBED_FRESHNESS_SET, type SqlStatement } from "../lib/ingest_sql";
 import {
   isSearchRowChanged,
   STORED_SEARCH_SELECT,
@@ -11,8 +11,7 @@ import { emptyTally, tallyRow, type StoredLaneKeys } from "../lib/lane_key_chang
 import { workerLaneKeys } from "../pubid/lanes";
 import { tokenMatches } from "../lib/admin_auth";
 import { digestOf } from "../lib/store_protocol";
-import { docBodyOf, putDocBody } from "../lib/doc_bodies";
-import { isSecondaryRealization } from "../lib/realizations";
+import { docBodyOf, digestHex, putDocBody } from "../lib/doc_bodies";
 import { WARM_MAX_IDENTIFIERS, remoteCacheStatus, warmRemoteEntries } from "../remote/warm";
 import { FRESHNESS_SLA, freshnessProblems } from "../lib/freshness";
 import {
@@ -73,8 +72,6 @@ adminRoutes.post("/admin/ingest-v2/:flavor", async (c) => {
       await putDocBody(c.env.BUCKET, digest, data);
     },
   });
-  const primaryKeys = chunk.rows.filter((r) => !isSecondaryRealization(r.key, flavor)).map((r) => r.key);
-  stmts.push(...await losingRealizationStatements(c.env.DB, c.env.BUCKET, flavor, primaryKeys));
   const d1Stmts = stmts.map((st) => c.env.DB.prepare(st.sql).bind(...st.binds));
 
   try {
@@ -522,6 +519,81 @@ adminRoutes.post("/admin/offload-bodies", async (c) => {
     offloaded: offloaded.length,
     bytes,
     after: lastKey,
+    next,
+  });
+});
+
+// Secondary realization bodies (relaton-api-js#370): a secondary row of
+// document_realizations keeps its body in the BUCKET at
+// docs/<digest hex[0:2]>/<digest hex>.json — the same content address as
+// documents_v2 (#320) — with data = '' as the offloaded marker and digest
+// naming the object. Rows written before the digest column hold their body
+// inline; this route puts each such body under its store-protocol digest
+// and clears the inline copy. Paged by `after` (last rowid); idempotent — a
+// row already offloaded (data = '') is never selected. One invocation
+// handles at most 900 rows: the R2 puts are its subrequests.
+adminRoutes.post("/admin/offload-realizations", async (c) => {
+  if (!c.env.ADMIN_TOKEN || !tokenMatches(c.req.header("Authorization"), c.env.ADMIN_TOKEN)) {
+    return c.text("Forbidden.", 403);
+  }
+  const limit = Math.min(900, Math.max(1, Number(c.req.query("limit") ?? "500") || 500));
+  const after = c.req.query("after") ?? "";
+  const afterRowid = /^\d+$/.test(after) ? Number(after) : 0;
+  const { results } = await c.env.DB.prepare(
+    "SELECT rowid, key, flavor, data FROM document_realizations WHERE data <> '' AND rowid > ?1 ORDER BY rowid LIMIT ?2",
+  ).bind(afterRowid, limit).all<{ rowid: number; key: string; flavor: string; data: string }>();
+  const rows = results ?? [];
+
+  const pending: { rowid: number; digest: string; bytes: number }[] = [];
+  for (let i = 0; i < rows.length; i += 50) {
+    const group = rows.slice(i, i + 50);
+    const stored = await Promise.all(group.map(async (row) => {
+      let digest: string;
+      try {
+        digest = await digestOf(JSON.parse(row.data));
+      } catch {
+        return null;
+      }
+      if (!digestHex(digest)) return null;
+      return (await putDocBody(c.env.BUCKET, digest, row.data))
+        ? { rowid: row.rowid, digest, bytes: row.data.length }
+        : null;
+    }));
+    for (const item of stored) if (item) pending.push(item);
+  }
+
+  // One UPDATE per 45 rows: a CTE carries the digests by rowid (2 binds each).
+  const stmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < pending.length; i += 45) {
+    const group = pending.slice(i, i + 45);
+    const values = group.map((_, j) => `(?${j * 2 + 1}, ?${j * 2 + 2})`).join(", ");
+    stmts.push(
+      c.env.DB.prepare(
+        `WITH incoming(rowid, digest) AS (VALUES ${values})
+         UPDATE document_realizations
+            SET data = '', digest = (SELECT digest FROM incoming WHERE incoming.rowid = document_realizations.rowid)
+          WHERE rowid IN (SELECT rowid FROM incoming)`,
+      ).bind(...group.flatMap((p) => [p.rowid, p.digest])),
+    );
+  }
+  for (let i = 0; i < stmts.length; i += 90) await c.env.DB.batch(stmts.slice(i, i + 90));
+
+  const lastRowid = rows.length ? String(rows[rows.length - 1]!.rowid) : after;
+  let next: string | null = null;
+  if (rows.length === limit) {
+    next = lastRowid;
+  } else if (rows.length) {
+    // Confirm the end of the range before answering null (relaton-api-js#335).
+    const rest = await c.env.DB.prepare(
+      "SELECT rowid FROM document_realizations WHERE data <> '' AND rowid > ?1 ORDER BY rowid LIMIT 1",
+    ).bind(rows[rows.length - 1]!.rowid).first<{ rowid: number }>();
+    if (rest) next = lastRowid;
+  }
+  return c.json({
+    scanned: rows.length,
+    offloaded: pending.length,
+    bytes: pending.reduce((n, p) => n + p.bytes, 0),
+    after: lastRowid,
     next,
   });
 });

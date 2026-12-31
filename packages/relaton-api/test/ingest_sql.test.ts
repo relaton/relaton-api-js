@@ -171,6 +171,31 @@ describe("the body sink (relaton-api-js#335)", () => {
     expect(stored[0]![4]).toMatch(/^sha256:[0-9a-f]{64}$/);
   });
 
+  it("writes a secondary realization's body to the sink: data = '' with its digest in the row (relaton-api-js#370)", async () => {
+    // IEC 60000 ingested by iso is a secondary realization (its publisher is iec).
+    const rows = [row("IEC 60000")];
+    const puts: { digest: string; data: string }[] = [];
+    const stmts = await buildIngestStatements(chunk(rows), "2026-11-12T00:00:00Z", typedLaneKeys, {
+      put: (digest, data) => {
+        puts.push({ digest, data });
+      },
+    });
+    const digest = await digestOf(rows[0]!.data);
+    expect(puts).toEqual([{ digest, data: JSON.stringify(rows[0]!.data) }]);
+    const ins = stmts.find((s) => s.sql.includes("INSERT INTO document_realizations"))!;
+    // columns: key, flavor, file, data, digest, docid, indexed_at
+    expect(ins.binds.slice(0, 7)).toEqual([
+      "IEC 60000", "iso", "data/IEC 60000.yaml", "", digest, "IEC 60000", "2026-11-12T00:00:00Z",
+    ]);
+  });
+
+  it("keeps a secondary realization's inline body when no sink is given, with its digest in the row", async () => {
+    const rows = [row("IEC 60001")];
+    const ins = (await build(rows)).find((s) => s.sql.includes("INSERT INTO document_realizations"))!;
+    expect(ins.binds[3]).toBe(JSON.stringify(rows[0]!.data));
+    expect(ins.binds[4]).toBe(await digestOf(rows[0]!.data));
+  });
+
   it("puts every row of a chunk larger than the pool", async () => {
     const rows = Array.from({ length: 100 }, (_, i) => row(`ISO ${i}`));
     const puts: string[] = [];

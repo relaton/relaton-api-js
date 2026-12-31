@@ -9,6 +9,7 @@ import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import remoteCacheSql from "../migrations/0023_remote_cache.sql?raw";
 import { splitSqlStatements } from "./split-sql";
@@ -136,7 +137,7 @@ async function get(path = DOCUMENT, init: RequestInit = {}, vars: Record<string,
 const text = async (res: Response) => await res.text();
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, realizationsSql, storeProtocolSql, remoteCacheSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, trigramSql, realizationsSql, realizationsDigestSql, storeProtocolSql, remoteCacheSql]) {
     const statements = splitSqlStatements(sql);
     await env.DB.batch(statements.map((s) => env.DB.prepare(s)));
   }

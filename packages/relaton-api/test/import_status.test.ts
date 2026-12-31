@@ -7,6 +7,7 @@ import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
+import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { IMPORT_PROBLEM_TYPE, IMPORT_RETRY_AFTER_SECONDS, isImportError, isOverloadError, isRetryableReadError, overloadProblem, retryableReadProblem } from "../src/lib/import_status";
 
@@ -26,7 +27,7 @@ beforeAll(async () => {
     otherTitlesSql,
     dropV1Sql,
     trigramSql,
-    realizationsSql,
+    realizationsSql, realizationsDigestSql,
   ].flatMap((sql) => splitSqlStatements(sql));
   await env.DB.batch(statements.map((sql) => env.DB.prepare(sql)));
 });

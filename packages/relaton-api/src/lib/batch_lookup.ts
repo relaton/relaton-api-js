@@ -200,7 +200,7 @@ export async function lookupDocumentsBatch(
     db.prepare(
       `SELECT r.docid AS lookup, r.key, r.flavor, r.file,
               CASE WHEN r.data = ? THEN d.data ELSE r.data END AS data,
-              d.digest AS digest, r.indexed_at
+              COALESCE(r.digest, d.digest) AS digest, r.indexed_at
        FROM document_realizations r
        LEFT JOIN documents_v2 d ON r.data = ? AND d.key = r.key AND d.flavor = r.flavor
        WHERE r.docid IN (${marks(chunk.length)})`,

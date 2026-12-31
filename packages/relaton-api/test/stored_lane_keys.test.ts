@@ -180,3 +180,22 @@ describe("searchRowOf", { timeout: 60_000 }, () => {
     expect(row.undated_norm).toBe("ISO19105");
   });
 });
+
+describe("doctypeOf (relaton-api-js#368)", () => {
+  const laneKeys = { dated: "X", undated: "X", all_parts: "X" };
+  const rowDoctype = (data: Record<string, unknown>) =>
+    deriveSearchRow("k", "iso", "data/x.yaml", data, laneKeys).doctype;
+
+  it("reads ext.doctype.content, the live record's place", () => {
+    expect(rowDoctype({ ext: { doctype: { content: "international-standard" }, flavor: "iso" } })).toBe("international-standard");
+    expect(rowDoctype({ type: "standard", ext: { doctype: { content: "rfc" } } })).toBe("rfc");
+    expect(rowDoctype({ ext: { doctype: "basic-publication" } })).toBe("basic-publication");
+  });
+
+  it("falls back to a top-level doctype and answers null when neither is present", () => {
+    expect(rowDoctype({ doctype: "standard" })).toBe("standard");
+    expect(rowDoctype({ ext: { doctype: { content: "rfc" } }, doctype: "standard" })).toBe("rfc");
+    expect(rowDoctype({ type: "standard", ext: { flavor: "w3c" } })).toBeNull();
+    expect(rowDoctype({ ext: ["unexpected"] })).toBeNull();
+  });
+});

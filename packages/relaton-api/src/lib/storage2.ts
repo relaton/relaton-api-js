@@ -472,6 +472,19 @@ export function primaryDocidOf(data: Record<string, unknown>): string | null {
   return (ids.find((i) => i.isPrimary === 1) ?? ids[0])?.raw ?? null;
 }
 
+/**
+ * The document type (relaton-api-js#368): the live records carry it in
+ * `ext.doctype.content` (`international-standard`, `rfc`,
+ * `basic-publication`, …); a top-level `doctype` is the older dialect's place.
+ */
+export function doctypeOf(data: Record<string, unknown>): string | null {
+  const ext = data.ext;
+  const extDoctype = ext !== null && typeof ext === "object" && !Array.isArray(ext)
+    ? scalarText((ext as { doctype?: unknown }).doctype)
+    : null;
+  return extDoctype ?? scalarText(data.doctype);
+}
+
 export function deriveSearchRow(
   key: string,
   flavor: string,
@@ -502,7 +515,7 @@ export function deriveSearchRow(
     title: main?.text ?? null,
     other_titles: otherTitlesOf(titles, main?.text ?? null),
     year: year ? Number(year) : null,
-    doctype: scalarText(data.doctype),
+    doctype: doctypeOf(data),
     status: status ?? null,
     abstract,
     norm: laneKeys.dated,

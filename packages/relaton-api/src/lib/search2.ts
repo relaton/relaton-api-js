@@ -9,23 +9,20 @@ import { fuseLanes, RANK_CONTRACT, type RankedLanes } from "./rank";
 import { identifierCandidateRows } from "./resolve";
 import { multiRealizationFlavorsByKey } from "./realizations";
 import { availabilityCounts, availabilityOf, availabilityWhere, type Availability } from "./availability";
-import { ftsPhrase } from "./collection_search";
+import { ftsPhrase, ftsTokenExpression } from "./collection_search";
 import { supplementRows } from "./supplement_match";
 import type { PhaseTimings } from "./timing";
-
-const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
 // Build an FTS5 MATCH string from free text: alphanumeric tokens, prefix
 // matched, ANDed ("ISO 9001" → `iso* AND 9001*`). Returns "" when the
 // query has no usable tokens, or when abstract-only mode needs the LIKE
 // fallback (column-filtered prefixes match too narrowly here). An
-// unpopulated index yields zero rows, so ftsReady gates this path.
+// unpopulated index yields zero rows, so ftsReady gates this path. The
+// expression is not column-filtered: it matches docid, title, abstract and
+// other_titles (migration 0027, relaton-api-js#369).
 export function ftsMatch(q: string, abstractOnly = false): string {
-  if (UNSPACED_SCRIPT.test(q)) return "";
-  const tokens = q.match(/[\p{L}\p{N}]+/gu) ?? [];
-  const usable = tokens.filter((w) => [...w].length >= 2 || /\d/.test(w)).slice(0, 8);
-  if (!usable.length) return "";
-  const expr = usable.map((w) => `${w.toLowerCase()}*`).join(" AND ");
+  const expr = ftsTokenExpression(q);
+  if (!expr) return "";
   return abstractOnly ? `{abstract}: (${expr})` : expr;
 }
 
@@ -129,8 +126,8 @@ function buildWhere(
       push("rowid IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ?)", match);
     } else {
       const like = `%${p.q}%`;
-      if (p.inAbstract) push("(docid LIKE ? OR title LIKE ? OR norm LIKE ? OR undated_norm LIKE ? OR abstract LIKE ?)", like, like, like, like, like);
-      else push("(docid LIKE ? OR title LIKE ? OR norm LIKE ? OR undated_norm LIKE ?)", like, like, like, like);
+      if (p.inAbstract) push("(docid LIKE ? OR title LIKE ? OR other_titles LIKE ? OR norm LIKE ? OR undated_norm LIKE ? OR abstract LIKE ?)", like, like, like, like, like, like);
+      else push("(docid LIKE ? OR title LIKE ? OR other_titles LIKE ? OR norm LIKE ? OR undated_norm LIKE ?)", like, like, like, like, like);
     }
   }
 
@@ -255,6 +252,8 @@ const HYDRATE_CHUNK = 80;
 interface KeywordRow extends HydratedRow {
   doctype: string | null;
   status: string | null;
+  /** The other_titles snippet of the keyword lane (a `<mark>` when it matched there). */
+  hl_other?: string | null;
 }
 
 function filterClause(p: RankedParams, alias: string): { sql: string; bind: unknown[] } {
@@ -296,15 +295,18 @@ export async function rankedSearch(
           // read the output columns: joining the whole match set reads every
           // matched documents_search row (relaton-api-js#249). A filter must
           // apply before the lane's limit, so a filtered query keeps the
-          // plain join.
+          // plain join. The snippet of column 3 (other_titles) is the
+          // highlight when the match is in another-language title (#369).
           filter.sql
-            ? `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status
+            ? `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status,
+                      snippet(documents_search_fts, 3, '<mark>', '</mark>', '…', 12) AS hl_other
                FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
                WHERE documents_search_fts MATCH ?${filter.sql}
                ORDER BY bm25(documents_search_fts) LIMIT ${depth}`
-            : `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status
+            : `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status, f.hl_other
                FROM (
-                 SELECT rowid, bm25(documents_search_fts) AS score
+                 SELECT rowid, bm25(documents_search_fts) AS score,
+                        snippet(documents_search_fts, 3, '<mark>', '</mark>', '…', 12) AS hl_other
                  FROM documents_search_fts
                  WHERE documents_search_fts MATCH ?
                  ORDER BY score LIMIT ${depth}
@@ -395,15 +397,16 @@ export async function rankedSearch(
 
   const rows = new Map<string, HydratedRow>();
   const keyword: string[] = [];
+  const highlights = new Map<string, string>();
   if (kwIdx >= 0) {
     for (const r of (batchRes[kwIdx]?.results ?? []) as KeywordRow[]) {
       keyword.push(r.key);
       rows.set(r.key, r);
+      if (r.hl_other && r.hl_other.includes("<mark>")) highlights.set(r.key, r.hl_other);
     }
   }
 
   const trigram: string[] = [];
-  const highlights = new Map<string, string>();
   if (triIdx >= 0) {
     type TriRow = HydratedRow & { hl_docid: string | null; hl_title: string | null };
     for (const r of (batchRes[triIdx]?.results ?? []) as TriRow[]) {
@@ -412,7 +415,7 @@ export async function rankedSearch(
         rows.set(r.key, { key: r.key, flavor: r.flavor, docid: r.docid, title: r.title, year: r.year });
       }
       const highlight = [r.hl_docid, r.hl_title].find((h) => h?.includes("<mark>"));
-      if (highlight) highlights.set(r.key, highlight);
+      if (highlight && !highlights.has(r.key)) highlights.set(r.key, highlight);
     }
   }
 

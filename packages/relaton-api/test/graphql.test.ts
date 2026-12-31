@@ -4,6 +4,7 @@ import schemaSql from "../migrations/0001_init.sql?raw";
 import storageV2Sql from "../migrations/0007_storage_v2.sql?raw";
 import searchV2Sql from "../migrations/0009_documents_search.sql?raw";
 import otherTitlesSql from "../migrations/0025_documents_search_other_titles.sql?raw";
+import otherTitlesFtsSql from "../migrations/0027_documents_search_other_titles_fts.sql?raw";
 import dropV1Sql from "../migrations/0010_drop_v1_tables.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
@@ -97,7 +98,7 @@ async function gql(query: string, variables?: Record<string, unknown>) {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, dropV1Sql, realizationsSql, realizationsDigestSql, storeProtocolSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, otherTitlesFtsSql, dropV1Sql, realizationsSql, realizationsDigestSql, storeProtocolSql]) {
     const statements = splitSqlStatements(sql);
     await env.DB.batch(statements.map((s) => env.DB.prepare(s)));
   }

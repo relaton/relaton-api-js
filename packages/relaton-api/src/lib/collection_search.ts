@@ -31,6 +31,33 @@ export function trigramPhrase(q: string): string {
   return `{docid title}: ${ftsPhrase(q)}`;
 }
 
+const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+
+/**
+ * The FTS5 MATCH expression of free text: alphanumeric tokens, prefix
+ * matched, ANDed ("ISO 9001" → `iso* AND 9001*`). "" when the text has no
+ * usable token, or is written in an unspaced script (a word boundary is not
+ * there to find; those match by trigram).
+ */
+export function ftsTokenExpression(q: string): string {
+  if (UNSPACED_SCRIPT.test(q)) return "";
+  const tokens = q.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const usable = tokens.filter((w) => [...w].length >= 2 || /\d/.test(w)).slice(0, 8);
+  if (!usable.length) return "";
+  return usable.map((w) => `${w.toLowerCase()}*`).join(" AND ");
+}
+
+/**
+ * The keyword-lane expression for the titles in other languages
+ * (relaton-api-js#369): the free-text tokens, restricted to the
+ * `other_titles` column of documents_search_fts. Null when the text has no
+ * keyword tokens (then no other-language lane runs).
+ */
+export function otherTitlesMatch(q: string): string | null {
+  const expr = ftsTokenExpression(q);
+  return expr ? `{other_titles}: (${expr})` : null;
+}
+
 function isAscii(text: string): boolean {
   return !/[^\x00-\x7F]/.test(text);
 }
@@ -71,18 +98,24 @@ export function canFuzzyLaneAddRecords(q: string, cursor: string | null): boolea
 export function textCondition(rawQuery: string, bind: (value: string | number) => string, alias = "s"): string {
   const q = withoutControlCharacters(rawQuery);
   if ([...q].length >= TRIGRAM_LENGTH) {
-    return `+${alias}.rowid IN (SELECT rowid FROM documents_search_trigram WHERE documents_search_trigram MATCH ${bind(trigramPhrase(q))})`;
+    const trigram = `+${alias}.rowid IN (SELECT rowid FROM documents_search_trigram WHERE documents_search_trigram MATCH ${bind(trigramPhrase(q))})`;
+    const other = otherTitlesMatch(q);
+    return other
+      ? `(${trigram} OR +${alias}.rowid IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)}))`
+      : trigram;
   }
   const like = bind(`%${q}%`);
-  return `(${alias}.docid LIKE ${like} OR ${alias}.title LIKE ${like})`;
+  return `(${alias}.docid LIKE ${like} OR ${alias}.title LIKE ${like} OR ${alias}.other_titles LIKE ${like})`;
 }
 
 /**
  * The key-ordered collection query for `/v3/documents?q=`. A `q` of three or
  * more characters goes through the trigram index on the primary docid and the
- * main title. The `+` keeps the plan in key order: SQLite collects the
- * matching rowids once, walks the key index, and stops at the page limit,
- * so neither a rare term nor a common term fetches and sorts every row.
+ * main title, and the keyword index on the titles in other languages
+ * (other_titles, matched by words; relaton-api-js#369). The `+` keeps the
+ * plan in key order: SQLite collects the matching rowids once, walks the key
+ * index, and stops at the page limit, so neither a rare term nor a common
+ * term fetches and sorts every row.
  */
 export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery {
   const conditions: string[] = [];
@@ -93,10 +126,21 @@ export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery 
     conditions.push(textCondition(filters.q, bind));
   } else {
     const match = textMatchOf(filters.q);
-    conditions.push(
-      `+s.rowid IN (SELECT rowid FROM documents_search_trigram WHERE documents_search_trigram MATCH ${bind(match.expression)})`,
-    );
-    if (match.verifiedText !== null) conditions.push(containsText("s", bind(match.verifiedText)));
+    const trigram = `+s.rowid IN (SELECT rowid FROM documents_search_trigram WHERE documents_search_trigram MATCH ${bind(match.expression)})`;
+    const other = otherTitlesMatch(filters.q);
+    const otherLane = other
+      ? `+s.rowid IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)})`
+      : null;
+    conditions.push(otherLane ? `(${trigram} OR ${otherLane})` : trigram);
+    if (match.verifiedText !== null) {
+      const text = containsText("s", bind(match.verifiedText));
+      // The rarest-trigram expression can match other rows: verify the text,
+      // or accept a row the other-language keyword lane matched.
+      const recheck = other
+        ? `+s.rowid IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)})`
+        : null;
+      conditions.push(recheck ? `(${text} OR ${recheck})` : text);
+    }
   }
   if (filters.cursor) conditions.push(`s.key > ${bind(filters.cursor)}`);
   if (filters.flavor) conditions.push(`s.flavor = ${bind(filters.flavor)}`);
@@ -203,7 +247,13 @@ export function collectionRowidFetchQuery(rowids: number[], filters: CollectionT
   const idPlaceholders = rowids.map((id) => bind(id)).join(", ");
   const conditions = [`s.rowid IN (${idPlaceholders})`, ...unindexedFilterConditions(filters, bind)];
   const { verifiedText } = textMatchOf(filters.q);
-  if (verifiedText !== null) conditions.push(containsText("s", bind(verifiedText)));
+  if (verifiedText !== null) {
+    const text = containsText("s", bind(verifiedText));
+    const other = otherTitlesMatch(filters.q);
+    conditions.push(other
+      ? `(${text} OR +s.rowid IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)}))`
+      : text);
+  }
   return {
     sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM documents_search s
       WHERE ${conditions.join(" AND ")} ORDER BY +s.key LIMIT ${bind(filters.limit + 1)}`,
@@ -212,18 +262,56 @@ export function collectionRowidFetchQuery(rowids: number[], filters: CollectionT
 }
 
 /**
- * Adaptive collection search (relaton-api-js#246, #295):
- * - Short (<3 chars): LIKE fallback through collectionTextQuery.
- * - ASCII queries without filters batch a bounded key-order scan with
- *   the trigram rowid probe: a dense term fills the page in key order without
- *   walking the trigram index; a short page falls through to the lanes below.
- *   Non-ASCII queries and filtered queries keep the trigram lanes only (lower()
- *   folds ASCII only; filters need the projection columns).
- * - Rare/normal terms (<= 2000 trigram hits): fetch the probe's rowids in
- *   chunks (one D1 batch), key-sorted per chunk and merged; no second trigram
- *   MATCH runs.
+ * The snippet of the other-language title that matched `q` (with `<mark>`
+ * around the matched words), for the page's keys: what lets a reader see why
+ * a result is in the list when its shown title is not the one that matched
+ * (relaton-api-js#369). Keys whose `other_titles` does not match `q` are
+ * absent from the map.
+ */
+export async function otherTitlesHighlights(
+  db: D1Database,
+  q: string,
+  keys: string[],
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const expr = otherTitlesMatch(q);
+  if (!expr || !keys.length) return out;
+  for (let i = 0; i < keys.length; i += ROWID_CHUNK) {
+    const group = keys.slice(i, i + ROWID_CHUNK);
+    try {
+      const { results } = await db.prepare(
+        `SELECT s.key AS key, snippet(documents_search_fts, 3, '<mark>', '</mark>', '…', 12) AS hl
+         FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
+         WHERE documents_search_fts MATCH ?1 AND s.key IN (${group.map((_, j) => `?${j + 2}`).join(", ")})`,
+      ).bind(expr, ...group).all<{ key: string; hl: string | null }>();
+      for (const row of results ?? []) {
+        if (row.hl && row.hl.includes("<mark>")) out.set(row.key, row.hl);
+      }
+    } catch {
+      // The keyword index may be empty during a rebuild, or absent in a
+      // minimal schema: no highlight then.
+    }
+  }
+  return out;
+}
+
+/**
+ * Adaptive collection search (relaton-api-js#246, #295, #369):
+ * - Short (<3 chars): LIKE fallback through collectionTextQuery (docid, shown
+ *   title or other-language titles).
+ * - ASCII queries without filters batch a bounded key-order scan with the
+ *   trigram rowid probe (and the other-language keyword probe): a dense term
+ *   fills the page in key order without walking the trigram index; a short
+ *   page falls through to the lanes below. When the scan fills the page, the
+ *   other-language lane's bounded rowids are merged in key order so a title
+ *   in another language inside the same range is not lost. Non-ASCII queries
+ *   and filtered queries keep the index lanes only (lower() folds ASCII only;
+ *   filters need the projection columns).
+ * - Rare/normal terms (<= 2000 hits across both probes): fetch the probes'
+ *   rowids in chunks (one D1 batch), key-sorted per chunk and merged; no
+ *   second MATCH runs.
  * - Very common terms (>=2001 hits, e.g. "ISO"): fall back to
- *   collectionTextQuery's +s.rowid key-order walk.
+ *   collectionTextQuery's +s.rowid key-order walk over both indexes.
  */
 export async function searchCollectionByText(
   db: D1Database,
@@ -242,34 +330,15 @@ export async function searchCollectionByText(
   }
 
   const { expression } = textMatchOf(q);
+  const otherExpr = otherTitlesMatch(q);
   const probeSql = `SELECT rowid FROM documents_search_trigram
        WHERE documents_search_trigram MATCH ?1 LIMIT ?2`;
   const probeOf = (statement: D1PreparedStatement) => statement.bind(expression, ADAPTIVE_FETCH_MAX + 1);
+  const otherProbeSql = `SELECT rowid FROM documents_search_fts
+       WHERE documents_search_fts MATCH ?1 LIMIT ?2`;
+  const otherProbeOf = (statement: D1PreparedStatement) => statement.bind(otherExpr, ADAPTIVE_FETCH_MAX + 1);
 
-  let probe: D1Result<{ rowid: number }> | undefined;
-  const hasFilters = Boolean(filters.flavor || filters.year || filters.doctype || filters.status);
-  if (!hasFilters && isAscii(q)) {
-    const scan = collectionScanQuery({ q, cursor: filters.cursor, limit: filters.limit }, KEY_SCAN_ROWS);
-    const batchRes = await db.batch([
-      db.prepare(scan.sql).bind(...scan.binds),
-      probeOf(db.prepare(probeSql)),
-    ]);
-    timings?.d1(batchRes);
-    const scanRes = batchRes[0];
-    const probeRes = batchRes[1];
-    const rows = (scanRes?.results ?? []) as SearchRow[];
-    // limit+1 rows in key order is the whole page (and the hasMore signal):
-    // the bounded scan stopped early, so no fallback is needed.
-    if (rows.length > filters.limit) return rows;
-    probe = probeRes as D1Result<{ rowid: number }> | undefined;
-  } else {
-    probe = await probeOf(db.prepare(probeSql)).all<{ rowid: number }>();
-    timings?.d1(probe);
-  }
-  const rowids = (probe?.results ?? []).map((r) => r.rowid);
-  if (rowids.length === 0) return [];
-
-  if (rowids.length <= ADAPTIVE_FETCH_MAX) {
+  const fetchRowids = async (rowids: number[]): Promise<SearchRow[]> => {
     const stmts: D1PreparedStatement[] = [];
     for (let i = 0; i < rowids.length; i += ROWID_CHUNK) {
       const query = collectionRowidFetchQuery(rowids.slice(i, i + ROWID_CHUNK), filters);
@@ -283,7 +352,57 @@ export async function searchCollectionByText(
     // chunk's top has limit+1 smaller keys in that chunk, so it cannot be in
     // the global top; the merged top limit+1 is exact.
     rows.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-    return rows.slice(0, filters.limit + 1);
+    return rows;
+  };
+
+  let probe: D1Result<{ rowid: number }> | undefined;
+  let otherProbe: D1Result<{ rowid: number }> | undefined;
+  const hasFilters = Boolean(filters.flavor || filters.year || filters.doctype || filters.status);
+  if (!hasFilters && isAscii(q)) {
+    const scan = collectionScanQuery({ q, cursor: filters.cursor, limit: filters.limit }, KEY_SCAN_ROWS);
+    const stmts = [db.prepare(scan.sql).bind(...scan.binds), probeOf(db.prepare(probeSql))];
+    if (otherExpr) stmts.push(otherProbeOf(db.prepare(otherProbeSql)));
+    const batchRes = await db.batch(stmts);
+    timings?.d1(batchRes);
+    const rows = (batchRes[0]?.results ?? []) as SearchRow[];
+    probe = batchRes[1] as D1Result<{ rowid: number }> | undefined;
+    otherProbe = otherExpr ? (batchRes[2] as D1Result<{ rowid: number }> | undefined) : undefined;
+    // limit+1 rows in key order is the whole page (and the hasMore signal):
+    // the bounded scan stopped early, so no fallback is needed — except for
+    // the other-language lane, whose bounded hits inside the same range are
+    // merged in key order (a dense other-language lane falls to the text
+    // query's key-order walk over both indexes).
+    if (rows.length > filters.limit) {
+      const otherRowids = (otherProbe?.results ?? []).map((r) => r.rowid);
+      if (!otherRowids.length) return rows;
+      if (otherRowids.length > ADAPTIVE_FETCH_MAX) {
+        const query = collectionTextQuery(filters);
+        return rowsOf(db.prepare(query.sql).bind(...query.binds));
+      }
+      const otherRows = await fetchRowids(otherRowids);
+      if (!otherRows.length) return rows;
+      const merged = new Map<string, SearchRow>();
+      for (const row of [...rows, ...otherRows]) if (!merged.has(row.key)) merged.set(row.key, row);
+      return [...merged.values()]
+        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+        .slice(0, filters.limit + 1);
+    }
+  } else {
+    const stmts = [probeOf(db.prepare(probeSql))];
+    if (otherExpr) stmts.push(otherProbeOf(db.prepare(otherProbeSql)));
+    const batchRes = await db.batch(stmts);
+    timings?.d1(batchRes);
+    probe = batchRes[0] as D1Result<{ rowid: number }> | undefined;
+    otherProbe = otherExpr ? (batchRes[1] as D1Result<{ rowid: number }> | undefined) : undefined;
+  }
+  const rowids = [...new Set([
+    ...(probe?.results ?? []).map((r) => r.rowid),
+    ...(otherProbe?.results ?? []).map((r) => r.rowid),
+  ])];
+  if (rowids.length === 0) return [];
+
+  if (rowids.length <= ADAPTIVE_FETCH_MAX) {
+    return (await fetchRowids(rowids)).slice(0, filters.limit + 1);
   }
 
   const query = collectionTextQuery(filters);

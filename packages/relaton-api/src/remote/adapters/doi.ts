@@ -45,7 +45,7 @@ import {
 export type { AdapterContext, AdapterResult, RemoteAdapter } from "./types";
 
 /** Bump when the Crossref → Relaton mapping changes: it invalidates every entry. */
-export const DOI_GRAMMAR_VERSION = "crossref-1";
+export const DOI_GRAMMAR_VERSION = "crossref-2";
 
 const DOI_ORG_RA_URL = "https://doi.org/ra/";
 const CROSSREF_WORKS_URL = "https://api.crossref.org/works";

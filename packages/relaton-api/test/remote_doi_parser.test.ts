@@ -12,6 +12,7 @@ import {
   parentAuthorsNeeded,
   normalizeMarkup,
   parentQueryOf,
+  relationDoiOf,
   relationDoisOf,
   relatonTypeOf,
   placesOf,
@@ -164,6 +165,26 @@ describe("the enrichment queries", () => {
       "10.1002/custom",
     ]);
   });
+
+  it("normalises URL-form and doi: relation ids as the gem's relation_doi does", () => {
+    expect(relationDoisOf({
+      relation: {
+        "is-part-of": [
+          { id: "https://doi.org/10.1002/0470841559", "id-type": "doi" },
+          { id: "http://dx.doi.org/10.1002/0470841559", "id-type": "doi" },
+          { id: "doi:10.1002/0470841559.CH1", "id-type": "doi" },
+          { id: "10.1002/0470841559", "id-type": "doi" },
+          { id: "10.1002/0470841559.ch2" },
+          { id: "ISBN 978-0-306-40615-7" },
+        ],
+      },
+    })).toEqual(["10.1002/0470841559", "10.1002/0470841559.ch1", "10.1002/0470841559.ch2"]);
+    // A non-DOI target without id-type: doi is not a DOI.
+    expect(relationDoiOf({ id: "not a doi" })).toBeNull();
+    expect(relationDoiOf({ id: "https://example.org/x" })).toBeNull();
+    // id-type: doi is the caller's assertion, as the gem takes it.
+    expect(relationDoiOf({ id: "https://doi.org/10.1002/x", "id-type": "doi" })).toBe("10.1002/x");
+  });
 });
 
 describe("placesOf", () => {
@@ -272,6 +293,40 @@ describe("crossrefItemOf", () => {
       description: { content: "custom" },
       bibitem: { docidentifier: [{ content: "10.1002/custom", type: "DOI" }] },
     });
+  });
+
+  it("titles a relation whose id is a doi.org URL or doi: scheme (relaton-api-js#399)", () => {
+    const item5 = crossrefItemOf(
+      {
+        DOI: "10.1002/0470841559.ch1",
+        type: "book-chapter",
+        title: ["A Chapter"],
+        relation: {
+          "is-part-of": [{ id: "https://doi.org/10.1002/0470841559", "id-type": "doi" }],
+          "has-part": [{ id: "doi:10.1002/0470841559.CH2", "id-type": "doi" }],
+        },
+      },
+      {
+        relationTitles: new Map<string, string[]>([
+          ["10.1002/0470841559", ["The Parent Book"]],
+          ["10.1002/0470841559.ch2", ["Second Chapter"]],
+        ]),
+        parentItem: null,
+        location: null,
+      },
+      { fetchedOn: FETCHED },
+    );
+    const relations = item5.relation as {
+      type: string;
+      bibitem: { title?: { content: string }[]; docidentifier: { content: string }[] };
+    }[];
+    const partOf = relations.find((r) => r.type === "partOf")!;
+    expect(partOf.bibitem.title).toEqual([{ type: "main", content: "The Parent Book", script: "Latn" }]);
+    // The bibitem keeps the relation id as Crossref printed it, as the gem does.
+    expect(partOf.bibitem.docidentifier).toEqual([{ content: "https://doi.org/10.1002/0470841559", type: "DOI" }]);
+    const hasPart = relations.find((r) => r.type === "hasPart")!;
+    expect(hasPart.bibitem.title).toEqual([{ type: "main", content: "Second Chapter", script: "Latn" }]);
+    expect(hasPart.bibitem.docidentifier).toEqual([{ content: "doi:10.1002/0470841559.CH2", type: "DOI" }]);
   });
 
   it("keeps markup in the abstract and decodes plain entities", () => {

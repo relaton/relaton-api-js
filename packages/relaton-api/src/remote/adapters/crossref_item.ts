@@ -212,14 +212,36 @@ export function doiOf(work: CrossrefWork): string | null {
   return typeof work.DOI === "string" && work.DOI.length > 0 ? work.DOI : null;
 }
 
-/** The DOIs of every relation target, in Crossref order, deduplicated. */
+// `Parser#relation_doi`: the scheme and URL prefixes a relation id may carry.
+const RELATION_DOI_PREFIX_RE = /^(?:doi:|https?:\/\/(?:dx\.)?doi\.org\/)/i;
+// A relation id shaped like a DOI when it carries no `id-type: doi`
+// (`Parser#relation_doi` accepts the bare form with or without a prefix).
+const RELATION_DOI_SHAPE_RE = /^(?:doi:|https?:\/\/(?:dx\.)?doi\.org\/)?10\.\d{4,9}\//i;
+
+/**
+ * The bare lower-case DOI of a Crossref relation target, as the gem's
+ * `Parser#relation_doi`: the `doi:` scheme and doi.org URL prefixes stripped
+ * and the id lower-cased; a target that is neither `id-type: doi` nor a
+ * DOI-shaped id is not a DOI (null). This is the lookup key only — the
+ * bibitem keeps the relation id as Crossref printed it.
+ */
+export function relationDoiOf(target: { id?: unknown; "id-type"?: unknown } | null | undefined): string | null {
+  if (!target || typeof target !== "object") return null;
+  const id = typeof target.id === "string" ? target.id : "";
+  if (!id.length) return null;
+  const idType = typeof target["id-type"] === "string" ? target["id-type"].toLowerCase() : "";
+  if (idType !== "doi" && !RELATION_DOI_SHAPE_RE.test(id)) return null;
+  return id.replace(RELATION_DOI_PREFIX_RE, "").toLowerCase();
+}
+
+/** The bare DOIs of every relation target, in Crossref order, deduplicated (`Parser#relation_doi`). */
 export function relationDoisOf(work: CrossrefWork): string[] {
   const out: string[] = [];
-  const relation = (work.relation ?? {}) as Record<string, { id?: string }[]>;
+  const relation = (work.relation ?? {}) as Record<string, { id?: string; "id-type"?: string }[]>;
   for (const targets of Object.values(relation)) {
     for (const target of arrayify(targets)) {
-      const id = target?.id;
-      if (typeof id === "string" && id.length > 0 && !out.includes(id)) out.push(id);
+      const doi = relationDoiOf(target);
+      if (doi && !out.includes(doi)) out.push(doi);
     }
   }
   return out;
@@ -417,7 +439,7 @@ function relationsOf(work: CrossrefWork, ctx: CrossrefParseContext): Record<stri
   }
 
   // Crossref leaves the key out of some records (SAE standards).
-  const relation = (work.relation ?? {}) as Record<string, { id?: string }[]>;
+  const relation = (work.relation ?? {}) as Record<string, { id?: string; "id-type"?: string }[]>;
   for (const [crossrefType, targets] of Object.entries(relation)) {
     const mapped = CROSSREF_RELATION_TYPES[crossrefType];
     const type = mapped ?? "related";
@@ -426,7 +448,10 @@ function relationsOf(work: CrossrefWork, ctx: CrossrefParseContext): Record<stri
     for (const target of arrayify(targets)) {
       const id = target?.id;
       if (typeof id !== "string" || !id.length) continue;
-      const titles = ctx.relationTitles.get(id.toLowerCase()) ?? [];
+      // The batched lookup keys are bare DOIs; a URL-form or doi: id
+      // (`https://doi.org/…`) is normalised before the lookup (relaton-api-js#399).
+      const doi = relationDoiOf(target);
+      const titles = (doi ? ctx.relationTitles.get(doi) : undefined) ?? [];
       out.push({
         type,
         ...(description ? { description } : {}),

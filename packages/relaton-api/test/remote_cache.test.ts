@@ -210,6 +210,35 @@ describe("a cold GET of a DOI key", () => {
     expect(upstreamCalls[2]).toContain(`doi:${encodeURIComponent(DOI)}.ch1,doi:`);
   });
 
+  it("normalises a URL-form relation id for the batched relation-title lookup (relaton-api-js#399)", async () => {
+    const TARGET = "10.1002/0470841559";
+    const URL_FORM = {
+      ...WORK,
+      relation: { "is-part-of": [{ id: `https://doi.org/${TARGET}`, "id-type": "doi" }] },
+    };
+    responder = (url) => {
+      if (url.startsWith("https://doi.org/ra/")) return json([{ RA: "Crossref" }]);
+      if (url.includes("/works?")) {
+        return json({ status: "ok", message: { items: [{ DOI: TARGET, title: ["The Parent Book"] }] } });
+      }
+      return json({ status: "ok", message: URL_FORM });
+    };
+    const { res } = await get();
+    expect(res.status).toBe(200);
+    const body = JSON.parse(await text(res)) as {
+      relation: { type: string; bibitem: { title?: { content: string }[]; docidentifier: { content: string }[] } }[];
+    };
+    expect(body.relation).toHaveLength(1);
+    expect(body.relation[0]!.type).toBe("partOf");
+    // The bibitem keeps the id as Crossref printed it; the title came from the bare-DOI lookup.
+    expect(body.relation[0]!.bibitem.docidentifier).toEqual([{ content: `https://doi.org/${TARGET}`, type: "DOI" }]);
+    expect(body.relation[0]!.bibitem.title).toEqual([{ type: "main", content: "The Parent Book", script: "Latn" }]);
+    const batch = upstreamCalls.find((u) => u.includes("/works?"));
+    expect(batch).toContain(`filter=doi:${encodeURIComponent(TARGET)}`);
+    expect(batch).not.toContain("https");
+    expect(upstreamCalls).toHaveLength(3);
+  });
+
   it("stores the metadata row and both representations", async () => {
     await get();
     const entry = await storedEntry();

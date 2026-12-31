@@ -22,6 +22,7 @@
 // (`flavors_v2.last_modified`), never `indexed_at`: re-indexing an old
 // dataset says nothing about the source today.
 import { editionYearOf, parseId } from "../pubid/engine.ts";
+import type { PhaseTimings } from "./timing";
 
 export interface NegativeHorizon {
   flavor: string;
@@ -56,13 +57,16 @@ export async function datasetHorizon(
   db: D1Database,
   keyText: string,
   requestedFlavor: string | null,
+  timings?: PhaseTimings,
 ): Promise<NegativeHorizon | null> {
   const parsed = await parseId(keyText, requestedFlavor ?? null);
   const flavor = requestedFlavor ?? (parsed.ok ? parsed.flavor : null);
   if (!flavor) return null;
-  const row = await db.prepare(
+  const res = await db.prepare(
     "SELECT last_modified, indexed_at FROM flavors_v2 WHERE flavor = ?1",
-  ).bind(flavor).first<{ last_modified: string | null; indexed_at: string }>();
+  ).bind(flavor).all<{ last_modified: string | null; indexed_at: string }>();
+  timings?.d1(res);
+  const row = res.results?.[0];
   if (!row) return null;
   const year = parsed.ok ? editionYearOf(parsed.id) : null;
   return {

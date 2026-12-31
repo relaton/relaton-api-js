@@ -310,12 +310,15 @@ export async function getDocumentWithExactRealizations(
   db: D1Database,
   key: string,
   bucket: R2Bucket,
+  timings?: PhaseTimings,
 ): Promise<{ doc: StorageV2Doc | null; exactRows: SummaryRow[] | null }> {
   try {
-    const [docRes, realRes] = await db.batch([
+    const results = await db.batch([
       db.prepare("SELECT key, flavor, file, data, digest, indexed_at FROM documents_v2 WHERE key = ?1").bind(key),
       db.prepare("SELECT key, flavor, file, docid, indexed_at FROM document_realizations WHERE key = ?1").bind(key),
     ]);
+    timings?.d1(results);
+    const [docRes, realRes] = results;
     const raw = (docRes?.results?.[0] ?? null) as RawRealization | null;
     const exactRows = (realRes?.results ?? []) as SummaryRow[];
     return { doc: raw ? await toDoc(bucket, raw) : null, exactRows };
@@ -336,14 +339,17 @@ export async function getRealizationByDocid(
   db: D1Database,
   docid: string,
   bucket: R2Bucket,
+  timings?: PhaseTimings,
 ): Promise<StorageV2Doc | null> {
   try {
-    const { results } = await db
+    const res = await db
       .prepare(
         `${REALIZATION_SELECT} WHERE r.docid = ?1 LIMIT 2`,
       )
       .bind(docid)
       .all<RawRealization>();
+    timings?.d1(res);
+    const results = res.results;
     // Only pin to a specific realization when the docid uniquely identifies one
     // manifestation (e.g. "ISO/IEC DIR 1 (IEC)"), not when multiple share the same docid.
     if (results?.length === 1) {

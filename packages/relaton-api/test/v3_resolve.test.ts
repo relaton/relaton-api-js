@@ -13,7 +13,7 @@ import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import { insertLaneRow } from "./lane-rows";
 import { laneKeysOf } from "@pubid/pubid/dist/lane-keys.js";
-import { parseId } from "../src/pubid/engine";
+import { emptyParseStats, grammarHint, parseId } from "../src/pubid/engine";
 import { recordGrammarMiss } from "../src/lib/obs";
 import { ftsTextLaneSql, resolveId } from "../src/lib/resolve";
 import { LANE_CANDIDATES } from "../src/lib/rank";
@@ -227,6 +227,54 @@ describe("parseId (worker entries of @pubid/pubid)", { timeout: 120_000 }, () =>
     const r = await parseId("IEEE Std 144-1971 (ANSI C37.24-1971)", "ieee");
     expect(r.ok).toBe(true);
     if (r.ok) expect(laneKeysOf(r.id)).toMatchObject({ undated: "IEEESTD144(ANSIC37.24)" });
+  });
+});
+
+describe("grammarHint: prefix-based grammar selection (relaton-api-js#359)", () => {
+  it("names the grammar of the input's leading publisher token", () => {
+    expect(grammarHint("IEEE 802.11-2020")).toBe("ieee");
+    expect(grammarHint("IEEE802.11")).toBe("ieee");
+    expect(grammarHint("IEEE Std 144-1971")).toBe("ieee");
+    expect(grammarHint("ITU-T X.509")).toBe("itu");
+    expect(grammarHint("EVS-EN ISO 9001:2015")).toBe("evs");
+    expect(grammarHint("GB/T 20223-2006")).toBe("gb");
+    expect(grammarHint("3GPP TR 21.905")).toBe("tgpp");
+    expect(grammarHint("BS EN ISO 9001:2015")).toBe("bsi");
+    expect(grammarHint("ASTM D4175 - 20a")).toBe("astm");
+    expect(grammarHint("ISBN 978-3-16-148410-0")).toBe("isbn");
+    expect(grammarHint("RFC 8446")).toBe("ietf");
+  });
+
+  it("gives no hint to an adoption prefix that names several flavours or a bare number", () => {
+    // ANSI/NEMA parses as nema, ANSI/UL as ansi: the try order must decide.
+    expect(grammarHint("ANSI NEMA C119.5-2024")).toBeNull();
+    expect(grammarHint("ANSI/UL 4600")).toBeNull();
+    expect(grammarHint("978-3-16-148410-0")).toBeNull();
+    expect(grammarHint("ECE/TRANS/WP.29/2019/1")).toBeNull();
+    expect(grammarHint("nonsense id 123")).toBeNull();
+  });
+
+  it("tries the hinted grammar first and keeps the flavour for a fresh ieee id", async () => {
+    const stats = emptyParseStats();
+    const r = await parseId("IEEE 802.16-2017", undefined, stats);
+    expect(r).toMatchObject({ ok: true, flavor: "ieee" });
+    expect(stats.grammarsTried).toBeLessThanOrEqual(2);
+  });
+
+  it("keeps the flavours of the unhinted grammar-miss ids", async () => {
+    for (const [q, flavor] of [
+      ["SAE J3016", "sae"],
+      ["ANSI/NEMA C119.5-2024", "nema"],
+      ["ANSI/UL 4600", "ansi"],
+      ["ANSI/IEEE C63.4", "ieee"],
+      ["ASTM D4175-20a", "astm"],
+      ["AAMI TIR30:2011", "aami"],
+      ["UL 62368-1", "ul"],
+      ["CC 18011", "calconnect"],
+      ["GOST R ISO 9001-2015", "gost"],
+    ] as const) {
+      expect(await parseId(q), q).toMatchObject({ ok: true, flavor });
+    }
   });
 });
 
@@ -573,14 +621,21 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     expect(Number(metrics.get("grammars")!.desc)).toBeGreaterThanOrEqual(1);
   });
 
-  it("counts more grammars for an id late in the try order than for an iso id", async () => {
+  it("counts one grammar for a prefixed id: the prefix's grammar is tried first", async () => {
     const iso = await SELF.fetch("http://localhost/v3/resolve?q=ISO%209002%3A2016");
     const ieee = await SELF.fetch("http://localhost/v3/resolve?q=IEEE%20802.3-2018");
     await iso.text();
     await ieee.text();
     const grammars = (res: Response) => Number(serverTimingMetrics(res.headers.get("Server-Timing")).get("grammars")!.desc);
     expect(grammars(iso)).toBe(1);
-    expect(grammars(ieee)).toBeGreaterThan(grammars(iso));
+    expect(grammars(ieee)).toBe(1);
+  });
+
+  it("counts the full try order for an unhinted id", async () => {
+    const res = await SELF.fetch("http://localhost/v3/resolve?q=ANSI%2FNEMA%20C119.5-2025");
+    await res.text();
+    const grammars = Number(serverTimingMetrics(res.headers.get("Server-Timing")).get("grammars")!.desc);
+    expect(grammars).toBeGreaterThan(1);
   });
 
   it("times the text lanes of an input that no grammar reads", async () => {

@@ -142,6 +142,86 @@ const ENGINE_FACTORIES: [string, () => Promise<unknown>][] = [
 
 const LAST_RESORT_FLAVOR = "ansi";
 
+// The grammar a leading publisher token names: "IEEE 802.11" reads with the
+// ieee grammar first instead of trying the whole order up to it
+// (relaton-api-js#359). Only tokens that unambiguously name one grammar are
+// listed — an adoption prefix such as "ANSI" names several flavours
+// (ANSI/NEMA reads as nema, ANSI/UL as ansi) and keeps the full order. A
+// hinted grammar that does not read the input falls through to the rest of
+// the order unchanged.
+const GRAMMAR_PREFIXES: Record<string, string> = {
+  ISO: "iso",
+  IEC: "iec",
+  CISPR: "iec",
+  AAMI: "aami",
+  BS: "bsi",
+  BSI: "bsi",
+  BIPM: "bipm",
+  JIS: "jis",
+  WES: "jis",
+  GOST: "gost",
+  UN: "un",
+  AMCA: "amca",
+  CSA: "csa",
+  EVS: "evs",
+  ISBN: "isbn",
+  EN: "cen_cenelec",
+  CEN: "cen_cenelec",
+  CENELEC: "cen_cenelec",
+  CLC: "cen_cenelec",
+  CWA: "cen_cenelec",
+  HD: "cen_cenelec",
+  OIML: "oiml",
+  IETF: "ietf",
+  RFC: "ietf",
+  BCP: "ietf",
+  STD: "ietf",
+  FYI: "ietf",
+  ITU: "itu",
+  JCGM: "jcgm",
+  OGC: "ogc",
+  W3C: "w3c",
+  OASIS: "oasis",
+  "3GPP": "tgpp",
+  ECMA: "ecma",
+  IANA: "iana",
+  CIE: "cie",
+  CALCONNECT: "calconnect",
+  CC: "calconnect",
+  GB: "gb",
+  EASC: "easc",
+  IALA: "iala",
+  IHO: "iho",
+  PLATEAU: "plateau",
+  XSF: "xsf",
+  API: "api",
+  ASHRAE: "ashrae",
+  ASME: "asme",
+  ASTM: "astm",
+  IDF: "idf",
+  OMG: "omg",
+  NIST: "nist",
+  FIPS: "nist",
+  ETSI: "etsi",
+  CCSDS: "ccsds",
+  IEEE: "ieee",
+  SAE: "sae",
+  NEMA: "nema",
+  UL: "ul",
+};
+
+const ENGINE_FLAVORS = new Set(ENGINE_FACTORIES.map(([f]) => f));
+
+/** The grammar the input's leading publisher token names, or null when it names none. */
+export function grammarHint(input: string): string | null {
+  // The leading letter run ("ITU-T" -> ITU, "EVS-EN" -> EVS, "IEEE802.11"
+  // -> IEEE), or a leading number-and-letters token ("3GPP").
+  const token = /^\s*([A-Za-z]+|[0-9]+[A-Za-z]*)/.exec(input)?.[1];
+  if (!token) return null;
+  const flavor = GRAMMAR_PREFIXES[token.toUpperCase()];
+  return flavor && ENGINE_FLAVORS.has(flavor) ? flavor : null;
+}
+
 const readyEngines = new Map<string, GrammarImpl>();
 const loadingEngines = new Map<string, Promise<GrammarImpl | undefined>>();
 
@@ -246,16 +326,33 @@ function renderAgreement(input: string) {
   const inputKey = normKey(input);
   const lead = leadingToken(inputKey);
   let fallback: Accepted | null = null;
+  const agreement = (flavor: string, impl: GrammarImpl): { exact: Accepted | null; prefixed: Accepted | null } => {
+    const id = tryParse(impl, input);
+    if (!id) return { exact: null, prefixed: null };
+    const keys = renderKeys(id);
+    if (keys.includes(inputKey)) return { exact: { ok: true as const, flavor, id }, prefixed: null };
+    const prefixed = keys.some((key) => startsWithPublisher(key, lead) || equalsWithoutSlashes(key, inputKey))
+      ? { ok: true as const, flavor, id }
+      : null;
+    return { exact: null, prefixed };
+  };
   return {
     accepted(flavor: string, impl: GrammarImpl): Accepted | null {
-      const id = tryParse(impl, input);
-      if (!id) return null;
-      const keys = renderKeys(id);
-      if (keys.includes(inputKey)) return { ok: true, flavor, id };
-      if (!fallback && keys.some((key) => startsWithPublisher(key, lead) || equalsWithoutSlashes(key, inputKey))) {
-        fallback = { ok: true, flavor, id };
-      }
+      const { exact, prefixed } = agreement(flavor, impl);
+      if (exact) return exact;
+      if (!fallback && prefixed) fallback = prefixed;
       return null;
+    },
+    /**
+     * The hinted grammar's reading, accepted on a publisher-prefix agreement
+     * too: the input's leading token names this grammar, so its own render
+     * ("IEEE Std 802.11-2020" for "IEEE 802.11-2020") is the reading the full
+     * try order settles on — without trying the rest of the order
+     * (relaton-api-js#359).
+     */
+    acceptedHinted(flavor: string, impl: GrammarImpl): Accepted | null {
+      const { exact, prefixed } = agreement(flavor, impl);
+      return exact ?? prefixed;
     },
     result(): ParseResult {
       return fallback ?? { ok: false, reason: "no_grammar" };
@@ -299,7 +396,19 @@ export async function parseId(input: string, flavor?: string | null, stats?: Par
   }
   const gate = renderAgreement(input);
   let anyEngineFailed = false;
+  const hint = grammarHint(input);
+  if (hint) {
+    const engine = await engineFor(hint, stats);
+    if (engine.impl) {
+      if (stats) stats.grammarsTried++;
+      const r = gate.acceptedHinted(hint, engine.impl);
+      if (r) return cacheParseId(cacheKey, r);
+    } else {
+      anyEngineFailed ||= engine.failed;
+    }
+  }
   for (const [f] of ENGINE_FACTORIES) {
+    if (f === hint) continue;
     if (f === LAST_RESORT_FLAVOR && gate.result().ok) continue;
     const engine = await engineFor(f, stats);
     if (!engine.impl) {

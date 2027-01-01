@@ -11,7 +11,7 @@ import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import {
   collectionFilteredScanQuery,
-  collectionFlavorWindowQuery,
+  collectionScanWindowQuery,
   collectionFuzzyQuery,
   collectionMatchQuery,
   collectionScanQuery,
@@ -93,9 +93,25 @@ describe("rows-read budget: hot query plans (relaton-api-js#357)", () => {
   });
 
   it("the flavor window check seeks the covering flavor index", async () => {
-    const q = collectionFlavorWindowQuery({ flavor: "ietf", cursor: null }, 8000);
+    const q = collectionScanWindowQuery({ flavor: "ietf", cursor: null }, 8000);
     const text = (await plan(q.sql, q.binds)).join("\n");
     expect(text).toMatch(/SEARCH documents_search USING COVERING INDEX idx_ds_flavor_key \(flavor=\?\)/);
+  });
+
+  it("the doctype-filtered text window walks the key order in a bounded window", async () => {
+    const q = collectionFilteredScanQuery({ q: "standard", cursor: null, limit: 20, doctype: "standard" }, 8000);
+    const text = (await plan(q.sql, q.binds)).join("\n");
+    // The whole-key-order window is a LIMIT 8000 walk of the key index; ASCII
+    // text is tested with instr, so no trigram subquery runs (relaton-api-js#359).
+    expect(text).toMatch(/SCAN documents_search USING INDEX sqlite_autoindex_documents_search_1/);
+    expect(text).not.toMatch(/documents_search_trigram/);
+    expect(text).not.toMatch(/TEMP B-TREE/);
+  });
+
+  it("the key-order window check for a filter without a flavor walks the key index", async () => {
+    const q = collectionScanWindowQuery({ cursor: null }, 8000);
+    const text = (await plan(q.sql, q.binds)).join("\n");
+    expect(text).toMatch(/SCAN documents_search USING (?:COVERING )?INDEX sqlite_autoindex_documents_search_1/);
   });
 
   it("the match-driven filtered query drives from the match set, not a slice walk", async () => {

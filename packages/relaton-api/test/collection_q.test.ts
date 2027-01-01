@@ -16,7 +16,6 @@ import {
   canFuzzyLaneAddRecords,
   collectionFilteredScanQuery,
   collectionFuzzyQuery,
-  collectionFlavorWindowQuery,
   collectionMatchQuery,
   collectionRowidFetchQuery,
   collectionScanQuery,
@@ -459,6 +458,23 @@ describe("GET /v3/documents?q= with a term sparse in a flavor slice (relaton-api
     expect(second.items.map((i) => i.key)).toEqual(["XFT 08300"]);
     expect(second.next_cursor).toBeNull();
   });
+
+  it("fills the page of a common term by walking the key order with instr, not the trigram match set", async () => {
+    // "narwhal" matches all 8,500 rows in the trigram index: the walk tests
+    // the substring in key order and stops at the page (relaton-api-js#359).
+    const flavorWalk = collectionFilteredScanQuery({ q: "narwhal", cursor: null, limit: 3, flavor: "xft" }, 8000);
+    expect(flavorWalk.sql).toContain("instr(lower(s.title)");
+    expect(flavorWalk.sql).not.toContain("documents_search_trigram");
+    const byFlavor = await collection("q=narwhal&flavor=xft&limit=3");
+    expect(byFlavor.items.map((i) => i.key)).toEqual(["XFT 00001", "XFT 00002", "XFT 00003"]);
+
+    // A filter without a flavor walks the whole key order bounded too.
+    const yearWalk = collectionFilteredScanQuery({ q: "narwhal", cursor: null, limit: 3, year: 2021 }, 8000);
+    expect(yearWalk.sql).toContain("instr(lower(s.title)");
+    expect(yearWalk.sql).not.toContain("documents_search_trigram");
+    const byYear = await collection("q=narwhal&year=2021&limit=3");
+    expect(byYear.items.map((i) => i.key)).toEqual(["XFT 00001", "XFT 00002", "XFT 00003"]);
+  });
 });
 
 describe("collectionRowidFetchQuery", () => {
@@ -613,5 +629,31 @@ describe("searching the titles in other languages", () => {
     expect(hit!.title).toBe("Standard representation of geographic point location by coordinates");
     expect(hit!.lanes?.keyword).toBeGreaterThanOrEqual(1);
     expect(hit!.highlight).toContain("<mark>géographique</mark>");
+  });
+});
+
+describe("walkTextConditions: ASCII text is tested with instr (relaton-api-js#359)", () => {
+  it("builds every key-order walk with instr and no trigram match set", () => {
+    for (const query of [
+      collectionTextQuery({ q: "standard", cursor: null, limit: 25 }),
+      collectionTextQuery({ q: "standard", cursor: null, limit: 25, flavor: "iso" }),
+      collectionFilteredScanQuery({ q: "standard", cursor: null, limit: 25, flavor: "iso" }, 8000),
+      collectionFilteredScanQuery({ q: "standard", cursor: null, limit: 25, doctype: "standard" }, 8000),
+      collectionFilteredScanQuery({ q: "standard", cursor: null, limit: 25, year: 2020, status: "published" }, 8000),
+    ]) {
+      expect(query.sql).toContain("instr(lower(s.docid)");
+      expect(query.sql).toContain("instr(lower(s.title)");
+      expect(query.sql).not.toContain("documents_search_trigram");
+    }
+  });
+
+  it("keeps the other-language keyword lane as a subquery and the triggers' phrase lanes for non-ASCII", () => {
+    const ascii = collectionTextQuery({ q: "standard", cursor: null, limit: 25 });
+    expect(ascii.binds.some((b) => typeof b === "string" && b.includes("{other_titles}"))).toBe(true);
+    expect(ascii.sql).toContain("documents_search_fts");
+    const cyrillic = collectionTextQuery({ q: "ГОСТ", cursor: null, limit: 25 });
+    expect(cyrillic.sql).toContain("documents_search_trigram");
+    const cyrillicFiltered = collectionFilteredScanQuery({ q: "ГОСТ", cursor: null, limit: 25, flavor: "gost" }, 8000);
+    expect(cyrillicFiltered.sql).toContain("documents_search_trigram");
   });
 });

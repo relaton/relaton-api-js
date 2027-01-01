@@ -16,7 +16,9 @@ W3C, 3GPP, …).
   `/v3/documents`
   (key-ordered cursor paging with filters), `POST /v3/documents/batch` (up to
   100 identifiers or keys resolved in one request, one result per query in
-  order, optional `format` and JSON `select` projection),
+  order, per-query `flavor` / `publication_date_before` / `publication_date_after` /
+  `all_parts` options matching `GET /v3/documents/{key}`, optional `format` and
+  JSON `select` projection),
   `/v3/documents/keys` (every key
   of a flavor in large pages, with its `doc_count`), `/v3/resolve` (identifier string
   → pubid parse + ranked candidate keys; types `ResolveResponse` /

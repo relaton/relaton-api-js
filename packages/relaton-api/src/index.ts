@@ -36,16 +36,21 @@ export type { ResolveCandidate, ResolveQuery, ResolveResponse } from "./routes/r
 // POST /v3/documents/batch wire types, inferred from the route's zod schemas.
 export {
   BATCH_MAX_QUERIES,
+  BatchAccessLinkSchema,
   BatchDocumentResultSchema,
   BatchDocumentsRequestSchema,
   BatchDocumentsResponseSchema,
   BatchMatchKindSchema,
+  BatchQueryItemSchema,
+  BatchQueryOptionsSchema,
+  BatchQuerySchema,
 } from "./routes/batch_schema.ts";
 export type {
   BatchDocumentResult,
   BatchDocumentsRequest,
   BatchDocumentsResponse,
   BatchMatchKind,
+  BatchQueryOptions,
 } from "./routes/batch_schema.ts";
 // The remote cache's key contract (relaton-api-js#308): a consumer that keeps
 // its own cache derives the same canonical key the API stores an entry under,

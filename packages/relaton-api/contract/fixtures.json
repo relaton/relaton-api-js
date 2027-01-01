@@ -1,6 +1,6 @@
 {
  "name": "relaton-api contract fixtures",
- "version": "2.4.1",
+ "version": "2.4.2",
  "description": "Executable contract (TODO.api/12), v3-only since the /api/v1 cutover: every fixture is a GET against a base URL, unless it names a `method` (a `body` is sent as JSON). Assertions are the stable contract surface only \u2014 status, headers, and pinned identifiers \u2014 never titles or dates, which drift with the datasets.",
  "baseUrlEnv": "RELATON_API_BASE_URL",
  "fixtures": [
@@ -462,6 +462,73 @@
    "expect": {
     "status": 404,
     "contentType": "application/problem+json"
+   }
+  },
+  {
+   "name": "batch: a bare family code answers its all-parts aggregate",
+   "path": "/v3/documents/batch",
+   "method": "POST",
+   "body": {
+    "queries": [
+     "GB/T 15843"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "json": {
+     "results.0.status": "found",
+     "results.0.matched_by": "all_parts",
+     "results.0.key": "GB/T 15843 (all parts)",
+     "summary.found": "1",
+     "summary.errors": "0"
+    }
+   }
+  },
+  {
+   "name": "batch: per-query options carry the GET selections (range, all-parts, flavor) and per-query errors",
+   "path": "/v3/documents/batch",
+   "method": "POST",
+   "body": {
+    "queries": [
+     "ISO 9001:2015",
+     {
+      "query": "ISO 9001",
+      "publication_date_before": "2010-01-01"
+     },
+     {
+      "query": "ISO 19115",
+      "all_parts": true
+     },
+     {
+      "query": "ISO/IEC DIR 1",
+      "flavor": "iec"
+     },
+     {
+      "query": "ISO 9001:2015",
+      "publication_date_before": "bad"
+     }
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "json": {
+     "results.0.status": "found",
+     "results.0.key": "ISO 9001:2015",
+     "results.1.status": "found",
+     "results.1.matched_by": "range",
+     "results.2.status": "found",
+     "results.2.matched_by": "all_parts",
+     "results.2.key": "ISO 19115 (all parts)",
+     "results.3.status": "found",
+     "results.3.flavor": "iec",
+     "results.4.status": "error",
+     "summary.total": "5",
+     "summary.found": "4",
+     "summary.not_found": "0",
+     "summary.errors": "1"
+    }
    }
   }
  ]

@@ -32,6 +32,10 @@ const ISO_9001_2015 = {
   contributor: [
     { organization: { name: "International Organization for Standardization", abbreviation: "ISO" }, role: [{ type: "publisher" }] },
   ],
+  source: [
+    { type: "src", content: "https://www.iso.org/standard/62085.html" },
+    { type: "obp", content: "https://preview.example.org/iso-9001" },
+  ],
 };
 
 const ISO_9001_2008 = {
@@ -58,6 +62,7 @@ const ISO_IEC_DIR_1_ISO = {
   docidentifier: [{ content: "ISO/IEC DIR 1 (ISO)", type: "ISO", primary: true }],
   title: [{ content: "ISO/IEC Directives, Part 1 (ISO Supplement)", type: "main", language: ["en"] }],
   date: [{ type: "published", on: "2024-05-01" }],
+  source: [{ type: "src", content: "https://www.iso.org/dir1-iso" }],
 };
 
 const ISO_IEC_DIR_1_IEC = {
@@ -65,6 +70,33 @@ const ISO_IEC_DIR_1_IEC = {
   docidentifier: [{ content: "ISO/IEC DIR 1 (IEC)", type: "IEC", primary: true }],
   title: [{ content: "ISO/IEC Directives, Part 1 (IEC Supplement)", type: "main", language: ["en"] }],
   date: [{ type: "published", on: "2024-05-01" }],
+  source: [{ type: "src", content: "https://www.iec.ch/dir1-iec" }],
+};
+
+// The ISO 19115 multi-part family: a base record and three part members. No
+// partless row, so the bare family code resolves through the all-parts
+// fallback (as GET /v3/documents/{key} does).
+const PART_MEMBER = (docid: string, year: string) => ({
+  doctype: "standard",
+  docidentifier: [{ content: docid, type: "ISO", primary: true }],
+  title: [{ content: `Metadata part ${docid}`, type: "main", language: ["en"] }],
+  docnumber: "19115",
+  date: [{ type: "published", on: `${year}-06-01` }],
+  language: ["en"],
+});
+
+const ISO_19115_1_2014 = {
+  doctype: "standard",
+  docidentifier: [{ content: "ISO 19115-1:2014", type: "ISO", primary: true }],
+  title: [
+    { content: "Geographic information - Metadata - Part 1: Fundamentals", type: "main", language: ["en"] },
+    { content: "Part 1: Fundamentals", type: "title-part", language: ["en"] },
+    { content: "Metadata", type: "title-main", language: ["en"] },
+  ],
+  docnumber: "19115",
+  date: [{ type: "published", on: "2014-03-19" }],
+  language: ["en"],
+  source: [{ type: "src", content: "https://www.iso.org/standard/53798.html" }],
 };
 
 const RFC_8446 = {
@@ -74,21 +106,30 @@ const RFC_8446 = {
   date: [{ type: "published", on: "2018-08-01" }],
 };
 
+interface BatchAccessLink {
+  role: "publisher" | "reseller" | "preview";
+  url: string;
+  flavor: string;
+  key: string;
+}
+
 interface BatchResult {
   query: string;
-  status: "found" | "not_found";
+  status: "found" | "not_found" | "error";
+  error?: string;
   key?: string;
   flavor?: string;
   matched_by?: string;
   indexed_at?: string;
   availability?: string;
+  access?: BatchAccessLink[];
   record?: Record<string, unknown>;
   content?: string;
 }
 
 interface BatchBody {
   results: BatchResult[];
-  summary: { total: number; found: number; not_found: number };
+  summary: { total: number; found: number; not_found: number; errors: number };
 }
 
 function auth(init: RequestInit = {}): RequestInit {
@@ -172,6 +213,15 @@ beforeAll(async () => {
     { key: "ISO 19011", file: "data/iso-19011.yaml", data: ISO_19011, keys: ["ISO19011:2018"] },
     { key: "ISO/IEC DIR 1", file: "static/iso-iec-dir-1.yaml", data: ISO_IEC_DIR_1_ISO, keys: ["ISO/IECDIR1", "ISO/IECDIR1(ISO)"] },
     {
+      key: "ISO 19115-1:2014",
+      file: "data/iso-19115-1-2014.yaml",
+      data: ISO_19115_1_2014,
+      keys: ["ISO19115-1:2014", "ISO19115-1"],
+    },
+    { key: "ISO 19115-2:2019", file: "data/iso-19115-2-2019.yaml", data: PART_MEMBER("ISO 19115-2:2019", "2019"), keys: ["ISO19115-2:2019"] },
+    { key: "ISO 19115-2:2009", file: "data/iso-19115-2-2009.yaml", data: PART_MEMBER("ISO 19115-2:2009", "2009"), keys: ["ISO19115-2:2009"] },
+    { key: "ISO 19115-3:2023", file: "data/iso-19115-3-2023.yaml", data: PART_MEMBER("ISO 19115-3:2023", "2023"), keys: ["ISO19115-3:2023"] },
+    {
       key: "ISO/IEC 27001:2013",
       file: "data/iso-iec-27001-2013.yaml",
       data: {
@@ -221,7 +271,7 @@ describe("POST /v3/documents/batch", () => {
     const body = await batchOk({ queries });
 
     expect(body.results.map((r) => r.query)).toEqual(queries);
-    expect(body.summary).toEqual({ total: 11, found: 10, not_found: 1 });
+    expect(body.summary).toEqual({ total: 11, found: 10, not_found: 1, errors: 0 });
 
     const slot = (i: number) => body.results[i]!;
     expect([slot(0).status, slot(0).key, slot(0).flavor, slot(0).matched_by]).toEqual(["found", "ISO 9001:2015", "iso", "key"]);
@@ -326,7 +376,7 @@ describe("POST /v3/documents/batch", () => {
   it("accepts the full 100-query batch and resolves a hit behind the first parameter chunk", async () => {
     const queries = [...Array.from({ length: 99 }, (_, i) => `NOPE ${i}`), "ISO 9001:2015"];
     const body = await batchOk({ queries });
-    expect(body.summary).toEqual({ total: 100, found: 1, not_found: 99 });
+    expect(body.summary).toEqual({ total: 100, found: 1, not_found: 99, errors: 0 });
     expect(body.results[99]).toMatchObject({ query: "ISO 9001:2015", status: "found", key: "ISO 9001:2015", matched_by: "key" });
   });
 
@@ -335,5 +385,202 @@ describe("POST /v3/documents/batch", () => {
     expect(res.status).toBe(200);
     const spec = await res.json<{ paths: Record<string, Record<string, unknown>> }>();
     expect(spec.paths["/v3/documents/batch"]?.post).toBeDefined();
+  });
+});
+
+
+describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () => {
+  /** The full GET answer of a document path (body + flavor header). */
+  async function singleFull(path: string): Promise<{
+    body: Record<string, unknown>;
+    access: BatchAccessLink[];
+    availability: string;
+    flavor: string | null;
+  }> {
+    const res = await SELF.fetch(`http://localhost${path}`);
+    expect(res.status, await res.clone().text()).toBe(200);
+    const body = await res.json<Record<string, unknown>>();
+    const access = (body.access ?? []) as BatchAccessLink[];
+    const availability = body.availability as string;
+    delete body.access;
+    delete body.availability;
+    return { body, access, availability, flavor: res.headers.get("X-Relaton-Flavor") };
+  }
+
+  /** A batch result equals what GET /v3/documents/{key} serves for the same query/options. */
+  async function expectParity(result: BatchResult, getPath: string): Promise<void> {
+    const single = await singleFull(getPath);
+    expect(result.status, result.query).toBe("found");
+    expect(result.record, result.query).toEqual(single.body);
+    expect(result.availability, result.query).toBe(single.availability);
+    expect(result.flavor, result.query).toBe(single.flavor);
+    expect(result.access, result.query).toEqual(single.access);
+  }
+
+  it("answers publication-date ranges exactly as GET does", async () => {
+    const body = await batchOk({
+      queries: [
+        { query: "ISO 9001", publication_date_before: "2010-01-01" },
+        { query: "ISO 9001", publication_date_after: "2010-01-01" },
+        { query: "ISO 9001", publication_date_after: "2014-01-01", publication_date_before: "2016-01-01" },
+        { query: "ISO 9001:2015", publication_date_before: "2020-01-01" },
+        { query: "ISO 9001", publication_date_before: "1950-01-01" },
+      ],
+    });
+    expect(body.summary).toEqual({ total: 5, found: 4, not_found: 1, errors: 0 });
+    const [before, after, both, dated, none] = body.results;
+    expect([before!.key, before!.flavor, before!.matched_by]).toEqual(["ISO 9001:2008", "iso", "range"]);
+    expect(after!.key).toBe("ISO 9001:2015");
+    expect(both!.key).toBe("ISO 9001:2015");
+    expect(dated!.key).toBe("ISO 9001:2015");
+    expect(none).toEqual({ query: "ISO 9001", status: "not_found" });
+    await expectParity(before!, "/v3/documents/ISO%209001?publication_date_before=2010-01-01");
+    await expectParity(after!, "/v3/documents/ISO%209001?publication_date_after=2010-01-01");
+    await expectParity(both!, "/v3/documents/ISO%209001?publication_date_after=2014-01-01&publication_date_before=2016-01-01");
+    await expectParity(dated!, "/v3/documents/ISO%209001%3A2015?publication_date_before=2020-01-01");
+  });
+
+  it("resolves all-parts aggregates exactly as GET does", async () => {
+    const body = await batchOk({
+      queries: [
+        { query: "ISO 19115", all_parts: true },
+        "ISO 19115 (all parts)",
+        "ISO 19115",
+        { query: "ISO 19115", all_parts: true, flavor: "iso" },
+        { query: "ISO 19115", all_parts: true, flavor: "iec" },
+        { query: "ISO 99999", all_parts: true },
+      ],
+    });
+    expect(body.summary).toEqual({ total: 6, found: 4, not_found: 2, errors: 0 });
+    const [option, suffix, bare, flavored, wrongFlavor, unknown] = body.results;
+    for (const result of [option!, suffix!, bare!, flavored!]) {
+      expect(result.status).toBe("found");
+      expect(result.matched_by).toBe("all_parts");
+      expect(result.key).toBe("ISO 19115 (all parts)");
+      expect(result.flavor).toBe("iso");
+    }
+    expect(wrongFlavor).toEqual({ query: "ISO 19115", status: "not_found" });
+    expect(unknown).toEqual({ query: "ISO 99999", status: "not_found" });
+    await expectParity(option!, "/v3/documents/ISO%2019115%20(all%20parts)");
+    await expectParity(suffix!, "/v3/documents/ISO%2019115%20(all%20parts)");
+    await expectParity(bare!, "/v3/documents/ISO%2019115");
+    await expectParity(flavored!, "/v3/documents/ISO%2019115%20(all%20parts)?flavor=iso");
+  });
+
+  it("selects a publisher realization with flavor exactly as GET does", async () => {
+    const body = await batchOk({
+      queries: [
+        { query: "ISO/IEC DIR 1", flavor: "iec" },
+        { query: "ISO/IEC DIR 1", flavor: "iso" },
+        { query: "ISO/IEC 27001:2013", flavor: "iec" },
+        { query: "ISO/IEC 27001:2013", flavor: "iso" },
+        { query: "ISO/IEC DIR 1", flavor: "bsi" },
+      ],
+    });
+    expect(body.summary).toEqual({ total: 5, found: 4, not_found: 1, errors: 0 });
+    const [iec, iso, m27001Iec, m27001Iso, missing] = body.results;
+    expect([iec!.key, iec!.flavor, iec!.matched_by]).toEqual(["ISO/IEC DIR 1", "iec", "key"]);
+    expect(iso!.flavor).toBe("iso");
+    expect(m27001Iec!.flavor).toBe("iec");
+    expect(m27001Iso!.flavor).toBe("iso");
+    expect(missing).toEqual({ query: "ISO/IEC DIR 1", status: "not_found" });
+    await expectParity(iec!, "/v3/documents/ISO%2FIEC%20DIR%201?flavor=iec");
+    await expectParity(iso!, "/v3/documents/ISO%2FIEC%20DIR%201?flavor=iso");
+    await expectParity(m27001Iec!, "/v3/documents/ISO%2FIEC%2027001%3A2013?flavor=iec");
+    await expectParity(m27001Iso!, "/v3/documents/ISO%2FIEC%2027001%3A2013?flavor=iso");
+  });
+
+  it("returns the access links GET returns", async () => {
+    const body = await batchOk({ queries: ["ISO 9001:2015", { query: "ISO/IEC DIR 1", flavor: "iec" }] });
+    const [plain, shared] = body.results;
+    expect(plain!.access).toEqual([
+      { role: "publisher", url: "https://www.iso.org/standard/62085.html", flavor: "iso", key: "ISO 9001:2015" },
+      { role: "preview", url: "https://preview.example.org/iso-9001", flavor: "iso", key: "ISO 9001:2015" },
+    ]);
+    expect(shared!.access?.map((link) => [link.role, link.flavor, link.url])).toEqual([
+      ["publisher", "iec", "https://www.iec.ch/dir1-iec"],
+      ["publisher", "iso", "https://www.iso.org/dir1-iso"],
+    ]);
+    await expectParity(plain!, "/v3/documents/ISO%209001%3A2015");
+    await expectParity(shared!, "/v3/documents/ISO%2FIEC%20DIR%201?flavor=iec");
+  });
+
+  it("surfaces invalid query options per item without failing the batch", async () => {
+    const body = await batchOk({
+      queries: [
+        "ISO 9001:2015",
+        { query: "ISO 9001:2015", publication_date_before: "2020-13-01" },
+        { query: "ISO 9001:2015", publication_date_after: "not-a-date" },
+        "NOPE 999",
+      ],
+    });
+    expect(body.summary).toEqual({ total: 4, found: 1, not_found: 1, errors: 2 });
+    expect(body.results[0]!.status).toBe("found");
+    expect(body.results[1]).toEqual({
+      query: "ISO 9001:2015",
+      status: "error",
+      error: "publication_date_before is not a valid YYYY-MM-DD date: 2020-13-01",
+    });
+    expect(body.results[2]).toEqual({
+      query: "ISO 9001:2015",
+      status: "error",
+      error: "publication_date_after is not a valid YYYY-MM-DD date: not-a-date",
+    });
+    expect(body.results[3]).toEqual({ query: "NOPE 999", status: "not_found" });
+    // The per-query error detail is the one GET's 400 problem carries.
+    const single = await SELF.fetch("http://localhost/v3/documents/ISO%209001%3A2015?publication_date_before=2020-13-01");
+    expect(single.status).toBe(400);
+    expect((await single.json<{ detail: string }>()).detail).toBe(body.results[1]!.error);
+  });
+
+  it("runs a 100-query mixed batch in one request, in input order", async () => {
+    const fixed: unknown[] = [
+      "ISO 9001:2015",
+      { query: "ISO 9001", publication_date_before: "2010-01-01" },
+      { query: "ISO 19115", all_parts: true },
+      { query: "ISO/IEC DIR 1", flavor: "iec" },
+      { query: "ISO 9001:2015", publication_date_before: "bad" },
+      "NOPE 999",
+      "RFC 8446",
+    ];
+    const queries: unknown[] = [
+      ...fixed,
+      ...Array.from({ length: 100 - fixed.length }, (_, i) => (i % 3 === 0
+        ? { query: `NOPE ${i}`, flavor: "iso" }
+        : `NOPE ${i}`)),
+    ];
+    const body = await batchOk({ queries });
+    const expectedQueries = queries.map((item) => (typeof item === "string" ? item : (item as { query: string }).query));
+    expect(body.results.map((r) => r.query)).toEqual(expectedQueries);
+    expect(body.results.slice(0, 7).map((r) => r.status)).toEqual([
+      "found", "found", "found", "found", "error", "not_found", "found",
+    ]);
+    expect(body.results.slice(0, 7).map((r) => r.key ?? null)).toEqual([
+      "ISO 9001:2015", "ISO 9001:2008", "ISO 19115 (all parts)", "ISO/IEC DIR 1", null, null, "RFC 8446",
+    ]);
+    expect(body.summary.total).toBe(100);
+    expect(body.summary.found + body.summary.not_found + body.summary.errors).toBe(100);
+    expect(body.summary).toEqual({ total: 100, found: 5, not_found: 94, errors: 1 });
+  });
+
+  it("advertises the query options and result fields in the OpenAPI document", async () => {
+    const res = await SELF.fetch("http://localhost/openapi.json");
+    expect(res.status).toBe(200);
+    const spec = await res.json<{
+      components: { schemas: Record<string, { properties?: Record<string, unknown>; enum?: string[] }> };
+    }>();
+    const schemas = spec.components.schemas;
+    expect(Object.keys(schemas.BatchQueryOptions?.properties ?? {}).sort()).toEqual([
+      "all_parts", "flavor", "publication_date_after", "publication_date_before", "query",
+    ]);
+    // The match-kind enum is inline in the result schema (no named component).
+    const resultSchema = JSON.stringify(schemas.BatchDocumentResult ?? {});
+    for (const kind of ["key", "lookup", "slug", "docid", "undated", "all_parts", "range", "remote"]) {
+      expect(resultSchema, kind).toContain(`"${kind}"`);
+    }
+    expect(Object.keys(schemas.BatchDocumentResult?.properties ?? {})).toEqual(expect.arrayContaining(["error", "access", "status"]));
+    expect(Object.keys(schemas.BatchDocumentsResponse?.properties ?? {})).toContain("summary");
+    expect(Object.keys(schemas.BatchAccessLink?.properties ?? {}).sort()).toEqual(["flavor", "key", "role", "url"]);
+    expect(JSON.stringify(schemas.BatchDocumentsResponse)).toContain("errors");
   });
 });

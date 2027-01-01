@@ -3,7 +3,7 @@ import { dump as dumpYaml } from "js-yaml";
 import type { AppEnv } from "../env";
 import { getDocument, listFlavorKeys, resolveDocumentByKey, resolveDocumentByKeyFallback, resolveDocumentKey, resolveFallbackDocumentKey, searchCollectionPages, type StorageV2Doc } from "../lib/storage2";
 import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid, listRealizations } from "../lib/realizations";
-import { lookupDocumentsBatch } from "../lib/batch_lookup";
+import { batchQueryOf, lookupDocumentsBatch, mapPool } from "../lib/batch_lookup";
 import { BatchDocumentsRequestSchema, BatchDocumentsResponseSchema } from "./batch_schema";
 import { AVAILABILITY_VALUES, accessLinksFor, availabilityFacet, availabilityOf } from "../lib/availability";
 import {
@@ -314,10 +314,10 @@ const batchRoute = createRoute({
   responses: {
     200: {
       description:
-        "One result per query, in request order: the found record (its stored model JSON in `record`, or the rendered text in `content` for the yaml and citation-export formats) with its key, flavor, availability, generation and matching lane, or `not_found`. Many lookups in one request share one D1 batch of index probes and parallel body reads instead of one round trip per key.",
+        "One result per query, in request order: the found record (its stored model JSON in `record`, or the rendered text in `content` for the yaml and citation-export formats) with its key, flavor, availability, access links (JSON), generation and matching lane; `not_found`; or `error` for a query whose options are invalid (the other queries still answer). A query carries GET /v3/documents/{key} parity options: `flavor`, `publication_date_before`/`after` and `all_parts`. Many lookups in one request share one D1 batch of index probes and parallel body reads instead of one round trip per key.",
       content: { "application/json": { schema: BatchDocumentsResponseSchema } },
     },
-    400: { description: "Malformed body: queries missing, empty or over the 100-query limit", content: { "application/problem+json": { schema: z.any() } } },
+    400: { description: "Malformed body: queries missing, empty, malformed or over the 100-query limit", content: { "application/problem+json": { schema: z.any() } } },
     422: { description: "`select` given with a format other than json", content: { "application/problem+json": { schema: z.any() } } },
   },
 });
@@ -1106,6 +1106,8 @@ v3Routes.openapi(batchRoute, async (c) => {
   // A query the dataset missed that names a remote identity (a DOI, an ISBN)
   // is answered from the remote cache: stored entries answer freely, the
   // first cold keys of the request fetch from the upstream (lib/remote/lookup).
+  // Option-selected misses (all-parts, date ranges) and invalid queries never
+  // reach the remote cache, as on GET.
   let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
   try {
     const execution = c.executionCtx;
@@ -1113,18 +1115,47 @@ v3Routes.openapi(batchRoute, async (c) => {
   } catch { /* no execution context — skip background work */ }
   const remote = await lookupRemoteDocuments(
     c.env,
-    matches.filter((match) => match.status !== "found").map((match) => match.query),
+    matches.filter((match) => match.status === "not_found" && match.remoteEligible !== false).map((match) => match.query),
     waitUntil ? { waitUntil } : {},
   );
   let found = 0;
-  const results = matches.map((match) => {
-    const hit = match.status === "found"
-      ? { key: match.doc.key, flavor: match.doc.flavor, indexedAt: match.doc.indexedAt, data: match.doc.data, matchedBy: match.matchedBy as string }
-      : (() => {
-        const doc = remote.get(match.query);
-        return doc ? { key: doc.key, flavor: doc.flavor, indexedAt: doc.indexedAt, data: doc.data, matchedBy: "remote" } : null;
-      })();
-    if (!hit) return { query: match.query, status: "not_found" as const };
+  let notFound = 0;
+  let errors = 0;
+  // Access links read the realization rows and sibling bodies of each found
+  // Work; bounded in flight so a 100-query batch does not fan out all at once.
+  const ACCESS_CONCURRENCY = 16;
+  const results = await mapPool(matches, ACCESS_CONCURRENCY, async (match, index) => {
+    if (match.status === "error") {
+      errors += 1;
+      return { query: match.query, status: "error" as const, error: match.error };
+    }
+    let hit: {
+      key: string;
+      flavor: string;
+      indexedAt: string;
+      data: Record<string, unknown>;
+      matchedBy: string;
+      primaryFlavor?: string;
+      allParts?: boolean;
+    } | null = null;
+    if (match.status === "found") {
+      hit = {
+        key: match.doc.key, flavor: match.doc.flavor, indexedAt: match.doc.indexedAt,
+        data: match.doc.data, matchedBy: match.matchedBy,
+        ...(match.primaryFlavor ? { primaryFlavor: match.primaryFlavor } : {}),
+        ...(match.allParts ? { allParts: true } : {}),
+      };
+    } else if (match.remoteEligible !== false) {
+      const doc = remote.get(match.query);
+      const options = batchQueryOf(body.queries[index]!);
+      if (doc && (!options.flavor || options.flavor === doc.flavor)) {
+        hit = { key: doc.key, flavor: doc.flavor, indexedAt: doc.indexedAt, data: doc.data, matchedBy: "remote" };
+      }
+    }
+    if (!hit) {
+      notFound += 1;
+      return { query: match.query, status: "not_found" as const };
+    }
     found += 1;
     const item = {
       query: match.query,
@@ -1144,14 +1175,19 @@ v3Routes.openapi(batchRoute, async (c) => {
             .map((field) => [field, data[field]]),
         )
         : data;
-      return { ...item, record };
+      const docForAccess: StorageV2Doc = { key: hit.key, flavor: hit.flavor, file: "", data, indexedAt: hit.indexedAt };
+      const realizations = hit.allParts
+        ? []
+        : await listRealizations(c.env.DB, hit.key, hit.primaryFlavor ?? hit.flavor);
+      const access = await accessLinksFor(c.env.DB, c.env.BUCKET, docForAccess, realizations);
+      return { ...item, access, record };
     }
     const content = format === "yaml" ? yamlOf(hit.data) : renderExport(hit.data, format);
     return { ...item, content };
   });
   return c.json({
     results,
-    summary: { total: results.length, found, not_found: results.length - found },
+    summary: { total: results.length, found, not_found: notFound, errors },
   }, 200);
 }, (result, c) => {
   if (!result.success) {

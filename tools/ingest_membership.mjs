@@ -67,11 +67,18 @@ export function ingestMarkerSql(configsYaml) {
   const rows = fleetRows(configsYaml)
     .map((row) => [row.repo, isIngestMember(row) ? "true" : "false"])
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return rows
+  const sql = rows
     .map(([flavor, value]) =>
       `INSERT INTO meta (key, value) VALUES ('${INGEST_PREFIX}${literals(flavor)}', '${value}') ` +
       "ON CONFLICT (key) DO UPDATE SET value = excluded.value;")
     .join("\n") + (rows.length ? "\n" : "");
+  // wrangler d1 execute --remote --file truncates its import stream at a raw
+  // NUL byte and exits 0, dropping every statement after it (relaton-api-js#155).
+  if (sql.includes("\u0000")) {
+    throw new Error("ingest-markers SQL contains a raw NUL byte: wrangler d1 execute --remote --file would " +
+      "silently drop every statement after it (relaton-api-js#155)");
+  }
+  return sql;
 }
 
 /**

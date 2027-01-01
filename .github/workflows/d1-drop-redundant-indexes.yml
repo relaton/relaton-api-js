@@ -72,7 +72,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Drop the redundant indexes
         if: ${{ inputs.apply }}
-        run: npx wrangler d1 execute "$DATABASE" --remote --file="$DROP_FILE" --yes
+        run: |
+          set -e
+          # A raw NUL byte truncates wrangler's D1 import stream and exits 0
+          # (relaton-api-js#155); refuse the file before importing it.
+          node tools/sql_file_guard.mjs "$DROP_FILE"
+          npx wrangler d1 execute "$DATABASE" --remote --file="$DROP_FILE" --yes
       - name: Report the database size
         if: ${{ !cancelled() }}
         run: |

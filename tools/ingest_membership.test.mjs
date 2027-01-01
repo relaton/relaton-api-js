@@ -135,6 +135,14 @@ test("ingestMarkerSql clears a marker when a repo is a member again, and quotes 
   assert.equal(ingestMarkerSql("repos: []\n"), "");
 });
 
+test("ingestMarkerSql refuses a repo name carrying a raw NUL byte (relaton-api-js#155)", () => {
+  // The YAML double-quoted \0 escape reads as a raw NUL character.
+  assert.throws(
+    () => ingestMarkerSql("repos:\n  - { repo: \"a\\0b\", ingest: true }\n"),
+    /raw NUL byte.*relaton-api-js#155/s,
+  );
+});
+
 test("the CLI ingest-markers command prints the marker SQL", () => {
   const result = spawnSync(process.execPath, [cliPath, "ingest-markers"], { input: configsYaml, encoding: "utf8" });
   assert.equal(result.status, 0);

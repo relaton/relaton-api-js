@@ -1810,7 +1810,7 @@ v3Routes.openapi(searchRoute, async (c) => {
     : await timings.measure("search", () => rankedSearch(c.env.DB, semanticEnv, {
       q: text, flavor: q.flavor, doctype: q.doctype, status: q.status, year: q.year ?? null,
       availability: q.availability,
-      semantic: q.semantic === undefined ? true : q.semantic === "1" || q.semantic === "true",
+      semantic: q.semantic === "1" || q.semantic === "true",
       limit, offset,
     }, timings));
 

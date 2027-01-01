@@ -9,7 +9,7 @@ import type { ResolveTier } from "./resolve";
 export type FusedLane = "keyword" | "trigram" | "semantic";
 
 export const RANK_CONTRACT = {
-  version: "1.0.0",
+  version: "1.1.0",
   /** RRF damping constant: score += weight / (k + rank), rank 1-based. */
   k: 60,
   /** Per-lane weight in the fusion. Ranks fuse, raw scores never do —
@@ -17,6 +17,10 @@ export const RANK_CONTRACT = {
   weights: { keyword: 1.0, trigram: 0.6, semantic: 0.8 } as Record<FusedLane, number>,
   /** How many candidates each lane contributes. */
   depth: 100,
+  /** How many raw FTS matches a lane takes before it scores or orders
+   * anything (keyword bm25 / trigram match order); see search2's
+   * LANE_CANDIDATES. Bounds the lane cost for common terms (relaton-api-js#402). */
+  laneCandidates: 4000,
   /** The fused list is cut here; paging never goes past it. */
   window: 200,
   /** Identifier tiers that pin a hit above the fused body, best first. */

@@ -234,7 +234,7 @@ describe("embedding freshness", () => {
 describe("rankedSearch hybrid mode", () => {
   it("adds semantic-only neighbours and marks the semantic lane", async () => {
     const stub = await stubSemanticEnv();
-    const res = await rankedSearch(env.DB, stub, { q: "encryption", limit: 10, offset: 0 });
+    const res = await rankedSearch(env.DB, stub, { q: "encryption", limit: 10, offset: 0, semantic: true });
     expect(res.semantic).toBe(true);
     const hit = res.items.find((h) => h.key === "ISO/IEC 18033-3:2010");
     expect(hit?.lanes.semantic).toBeGreaterThan(0);
@@ -242,8 +242,15 @@ describe("rankedSearch hybrid mode", () => {
 
   it("filters semantic neighbours like the other lanes", async () => {
     const stub = await stubSemanticEnv();
-    const res = await rankedSearch(env.DB, stub, { q: "encryption", flavor: "ietf", limit: 10, offset: 0 });
+    const res = await rankedSearch(env.DB, stub, { q: "encryption", flavor: "ietf", limit: 10, offset: 0, semantic: true });
     expect(res.items.every((h) => h.flavor === "ietf")).toBe(true);
+  });
+
+  it("is opt-in: the default query runs no semantic lane", async () => {
+    const stub = await stubSemanticEnv();
+    const res = await rankedSearch(env.DB, stub, { q: "encryption", limit: 10, offset: 0 });
+    expect(res.semantic).toBe(false);
+    expect(stub.queries).toBe(0);
   });
 
   it("skips the semantic lane when asked to", async () => {
@@ -258,7 +265,7 @@ describe("rankedSearch hybrid mode", () => {
       AI: { run: async () => { throw new Error("AI down"); } } as unknown as Ai,
       VECTORIZE: {} as VectorizeIndex,
     };
-    const res = await rankedSearch(env.DB, broken, { q: "quality", limit: 10, offset: 0 });
+    const res = await rankedSearch(env.DB, broken, { q: "quality", limit: 10, offset: 0, semantic: true });
     expect(res.semantic).toBe(false);
     expect(res.items.length).toBeGreaterThan(0);
   });
@@ -272,7 +279,7 @@ describe("rankedSearch hybrid mode", () => {
         query: async () => { throw new Error("an empty index must not be queried"); },
       } as unknown as VectorizeIndex,
     };
-    const res = await rankedSearch(env.DB, empty, { q: "emptyindexprobe", limit: 10, offset: 0 });
+    const res = await rankedSearch(env.DB, empty, { q: "emptyindexprobe", limit: 10, offset: 0, semantic: true });
     expect(res.semantic).toBe(false);
     expect(aiCalls).toBe(0);
   });
@@ -284,7 +291,7 @@ describe("rankedSearch hybrid mode", () => {
       described += 1;
       return { vectorCount: 7 };
     };
-    const res = await rankedSearch(env.DB, stub, { q: "ciphers", limit: 10, offset: 0 });
+    const res = await rankedSearch(env.DB, stub, { q: "ciphers", limit: 10, offset: 0, semantic: true });
     expect(described).toBe(1);
     expect(res.semantic).toBe(true);
   });

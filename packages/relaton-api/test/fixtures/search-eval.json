@@ -1,5 +1,5 @@
 {
-  "rank_contract": "1.0.0",
+  "rank_contract": "1.1.0",
   "description": "Rank-contract evaluation set (issue #179). Each case names the keys that must appear in the top k of the ranked search over the corpus in test/search_corpus.ts. Mode 'any' must pass keyword-only and hybrid; mode 'hybrid' needs the semantic lane, and keyword_misses asserts that the keyword-only run does not find it.",
   "cases": [
     { "q": "ISO 9001:2015", "k": 1, "expect": ["ISO 9001:2015"], "mode": "any" },

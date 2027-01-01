@@ -9,7 +9,14 @@ import latencySql from "../migrations/0017_query_latency_indexes.sql?raw";
 import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
-import { collectionFuzzyQuery, collectionScanQuery, collectionTextQuery } from "../src/lib/collection_search";
+import {
+  collectionFilteredScanQuery,
+  collectionFlavorWindowQuery,
+  collectionFuzzyQuery,
+  collectionMatchQuery,
+  collectionScanQuery,
+  collectionTextQuery,
+} from "../src/lib/collection_search";
 import { splitSqlStatements } from "./split-sql";
 
 beforeAll(async () => {
@@ -74,5 +81,31 @@ describe("rows-read budget: hot query plans (relaton-api-js#357)", () => {
     const lines = await plan(q.sql, q.binds);
     expect(lines.join("\n")).toMatch(/SEARCH s USING INTEGER PRIMARY KEY \(rowid=\?\)/);
     expect(lines.join("\n")).not.toMatch(/SCAN s\b/);
+  });
+
+  it("the filtered text window walks the flavor index in a bounded window", async () => {
+    const q = collectionFilteredScanQuery({ q: "corrosion", cursor: null, limit: 20, flavor: "ietf" }, 8000);
+    const text = (await plan(q.sql, q.binds)).join("\n");
+    // The window is a LIMIT 8000 key-order scan of the flavor slice; the
+    // trigram subquery is the FTS match, never a table scan.
+    expect(text).toMatch(/SEARCH documents_search USING INDEX idx_ds_flavor_key \(flavor=\?\)/);
+    expect(text).not.toMatch(/SCAN documents_search(?!_)/);
+  });
+
+  it("the flavor window check seeks the covering flavor index", async () => {
+    const q = collectionFlavorWindowQuery({ flavor: "ietf", cursor: null }, 8000);
+    const text = (await plan(q.sql, q.binds)).join("\n");
+    expect(text).toMatch(/SEARCH documents_search USING COVERING INDEX idx_ds_flavor_key \(flavor=\?\)/);
+  });
+
+  it("the match-driven filtered query drives from the match set, not a slice walk", async () => {
+    const q = collectionMatchQuery({ q: "corrosion", cursor: null, limit: 20, flavor: "ietf" });
+    const text = (await plan(q.sql, q.binds)).join("\n");
+    // The UNION of both lanes is materialized, each row is a primary-key
+    // seek, and the flavor index is not walked.
+    expect(text).toMatch(/SEARCH s USING INTEGER PRIMARY KEY \(rowid=\?\)/);
+    expect(text).toMatch(/USE TEMP B-TREE FOR ORDER BY/);
+    expect(text).not.toMatch(/idx_ds_flavor_key/);
+    expect(text).not.toMatch(/SCAN s\b/);
   });
 });

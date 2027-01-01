@@ -109,6 +109,38 @@ export function textCondition(rawQuery: string, bind: (value: string | number) =
 }
 
 /**
+ * The match conditions of a text search: the trigram lane on the primary
+ * docid and the main title, the keyword lane on the titles in other languages
+ * (relaton-api-js#369), and — for a long ASCII query whose trigram expression
+ * is the AND of its rarest trigrams — the text verification that discards
+ * other rows the expression matched. `rid` names the rowid expression the
+ * lanes test (a table rowid or a subquery column that carries it).
+ */
+function textMatchConditions(
+  filters: CollectionTextFilters,
+  bind: (value: string | number) => string,
+  rid: string,
+): string[] {
+  const match = textMatchOf(filters.q);
+  const trigram = `+${rid} IN (SELECT rowid FROM documents_search_trigram WHERE documents_search_trigram MATCH ${bind(match.expression)})`;
+  const other = otherTitlesMatch(filters.q);
+  const otherLane = other
+    ? `+${rid} IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)})`
+    : null;
+  const conditions = [otherLane ? `(${trigram} OR ${otherLane})` : trigram];
+  if (match.verifiedText !== null) {
+    const text = containsText("s", bind(match.verifiedText));
+    // The rarest-trigram expression can match other rows: verify the text,
+    // or accept a row the other-language keyword lane matched.
+    const recheck = other
+      ? `+${rid} IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)})`
+      : null;
+    conditions.push(recheck ? `(${text} OR ${recheck})` : text);
+  }
+  return conditions;
+}
+
+/**
  * The key-ordered collection query for `/v3/documents?q=`. A `q` of three or
  * more characters goes through the trigram index on the primary docid and the
  * main title, and the keyword index on the titles in other languages
@@ -125,22 +157,7 @@ export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery 
   if ([...withoutControlCharacters(filters.q)].length < TRIGRAM_LENGTH) {
     conditions.push(textCondition(filters.q, bind));
   } else {
-    const match = textMatchOf(filters.q);
-    const trigram = `+s.rowid IN (SELECT rowid FROM documents_search_trigram WHERE documents_search_trigram MATCH ${bind(match.expression)})`;
-    const other = otherTitlesMatch(filters.q);
-    const otherLane = other
-      ? `+s.rowid IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)})`
-      : null;
-    conditions.push(otherLane ? `(${trigram} OR ${otherLane})` : trigram);
-    if (match.verifiedText !== null) {
-      const text = containsText("s", bind(match.verifiedText));
-      // The rarest-trigram expression can match other rows: verify the text,
-      // or accept a row the other-language keyword lane matched.
-      const recheck = other
-        ? `+s.rowid IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)})`
-        : null;
-      conditions.push(recheck ? `(${text} OR ${recheck})` : text);
-    }
+    conditions.push(...textMatchConditions(filters, bind, "s.rowid"));
   }
   if (filters.cursor) conditions.push(`s.key > ${bind(filters.cursor)}`);
   if (filters.flavor) conditions.push(`s.flavor = ${bind(filters.flavor)}`);
@@ -163,6 +180,15 @@ const ADAPTIVE_FETCH_MAX = 2000;
 // page well inside it; a sparse term reads at most this many rows and
 // falls through to the trigram lanes.
 const KEY_SCAN_ROWS = 4000;
+// The bounded flavor-slice window of a filtered text query (relaton-api-js#295).
+// A term that occurs in the flavor fills the page well inside it: measured
+// on the production corpus, "quality" in iso at 1,821 rows and even the
+// most common terms in the largest flavors ("test" in eu, "standard" in iso)
+// inside 8,000. A term sparse in the flavor would otherwise read the whole
+// slice (184,860 rows for "corrosion" in ietf, 0 hits; 195,720 for "quality"
+// with doctype international-standard) — it stops at this window and answers
+// through collectionMatchQuery instead.
+const FILTERED_SCAN_ROWS = 8000;
 
 function unindexedFilterConditions(
   filters: CollectionTextFilters,
@@ -262,6 +288,104 @@ export function collectionRowidFetchQuery(rowids: number[], filters: CollectionT
 }
 
 /**
+ * The bounded flavor-slice walk of a filtered text query (relaton-api-js#295):
+ * the first `maxRows` rows of the flavor (after the cursor) in key order, with
+ * the text conditions and the other filters applied to that window.
+ *
+ * While the term occurs in the flavor this walks a few thousand rows and
+ * fills the page (the trigram match set is materialized once, as the
+ * unfiltered key-order walk does); a term that is sparse or absent in the
+ * flavor stops at the window. The caller checks whether the window held the
+ * whole remaining slice (collectionFlavorWindowQuery): when it did, the short
+ * page is exact; when it did not, collectionMatchQuery answers exactly from
+ * the matches instead of reading the rest of the slice (the flavor-slice walk
+ * read 184,860 rows for "corrosion" in ietf, which has no such document).
+ */
+export function collectionFilteredScanQuery(filters: CollectionTextFilters, maxRows: number): BoundQuery {
+  const flavor = filters.flavor;
+  if (!flavor) throw new Error("collectionFilteredScanQuery needs a flavor filter");
+  const binds: (string | number)[] = [];
+  const bind = (value: string | number): string => `?${binds.push(value)}`;
+  const inner = [`flavor = ${bind(flavor)}`];
+  if (filters.cursor) inner.push(`key > ${bind(filters.cursor)}`);
+  const maxRowsBind = bind(maxRows);
+  const conditions = textMatchConditions(filters, bind, "s.rid");
+  if (filters.year) conditions.push(`s.year = ${bind(filters.year)}`);
+  if (filters.doctype) conditions.push(`s.doctype = ${bind(filters.doctype)}`);
+  if (filters.status) conditions.push(`s.status = ${bind(filters.status)}`);
+  return {
+    sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM (
+       SELECT key, flavor, file, docid, title, year, doctype, status, rowid AS rid FROM documents_search
+       WHERE ${inner.join(" AND ")} ORDER BY key LIMIT ${maxRowsBind}
+     ) s
+     WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`,
+    binds,
+  };
+}
+
+/**
+ * Whether the flavor slice still has a row after the bounded window: the
+ * (maxRows + 1)th row after the cursor. A covering index seek over
+ * idx_ds_flavor_key; true means collectionFilteredScanQuery saw only a prefix
+ * of the slice. Bound parameters: flavor, optional cursor, maxRows.
+ */
+export function collectionFlavorWindowQuery(
+  filters: Pick<CollectionTextFilters, "flavor" | "cursor">,
+  maxRows: number,
+): BoundQuery {
+  const flavor = filters.flavor;
+  if (!flavor) throw new Error("collectionFlavorWindowQuery needs a flavor filter");
+  const binds: (string | number)[] = [flavor];
+  let where = "flavor = ?1";
+  if (filters.cursor) {
+    binds.push(filters.cursor);
+    where += ` AND key > ?${binds.length}`;
+  }
+  binds.push(maxRows);
+  return {
+    sql: `SELECT 1 AS more FROM documents_search WHERE ${where} ORDER BY key LIMIT 1 OFFSET ?${binds.length}`,
+    binds,
+  };
+}
+
+/**
+ * The match-driven filtered text query (relaton-api-js#295): the matches of
+ * the trigram expression and of the other-language keyword lane (the UNION of
+ * the two probes), joined back to their rows by rowid, filtered, verified and
+ * key-ordered. The cost is the match set itself, independent of how large the
+ * filter's slice is — the fallback for a term sparse or absent in a flavor,
+ * and the answer for the year/doctype/status filters, whose indexes do not
+ * carry the key order and so cannot stop a slice walk at the page.
+ *
+ * `CROSS JOIN` pins the join order: the match set drives, each row is a
+ * primary-key seek, and `+s.key` sorts only the filtered survivors.
+ */
+export function collectionMatchQuery(filters: CollectionTextFilters): BoundQuery {
+  const binds: (string | number)[] = [];
+  const bind = (value: string | number): string => `?${binds.push(value)}`;
+  const match = textMatchOf(filters.q);
+  const other = otherTitlesMatch(filters.q);
+  const branches = [
+    `SELECT rowid AS rid FROM documents_search_trigram WHERE documents_search_trigram MATCH ${bind(match.expression)}`,
+  ];
+  if (other) {
+    branches.push(`SELECT rowid AS rid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)}`);
+  }
+  const conditions = ["s.rowid = m.rid", ...unindexedFilterConditions(filters, bind)];
+  if (match.verifiedText !== null) {
+    const text = containsText("s", bind(match.verifiedText));
+    conditions.push(other
+      ? `(${text} OR +s.rowid IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)}))`
+      : text);
+  }
+  return {
+    sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM (${branches.join(" UNION ")}) m
+      CROSS JOIN documents_search s WHERE ${conditions.join(" AND ")} ORDER BY +s.key LIMIT ${bind(filters.limit + 1)}`,
+    binds,
+  };
+}
+
+/**
  * The snippet of the other-language title that matched `q` (with `<mark>`
  * around the matched words), for the page's keys: what lets a reader see why
  * a result is in the list when its shown title is not the one that matched
@@ -312,6 +436,12 @@ export async function otherTitlesHighlights(
  *   second MATCH runs.
  * - Very common terms (>=2001 hits, e.g. "ISO"): fall back to
  *   collectionTextQuery's +s.rowid key-order walk over both indexes.
+ * - Very common terms with a flavor filter: a bounded walk of the flavor
+ *   slice (collectionFilteredScanQuery, FILTERED_SCAN_ROWS) answers when the
+ *   term occurs in the flavor; when the window does not fill the page and the
+ *   slice continues, collectionMatchQuery reads the match set instead of the
+ *   rest of the slice. Filters without a flavor (year, doctype, status) have
+ *   no key-ordered index and go straight to collectionMatchQuery.
  */
 export async function searchCollectionByText(
   db: D1Database,
@@ -403,6 +533,22 @@ export async function searchCollectionByText(
 
   if (rowids.length <= ADAPTIVE_FETCH_MAX) {
     return (await fetchRowids(rowids)).slice(0, filters.limit + 1);
+  }
+
+  if (hasFilters) {
+    if (filters.flavor) {
+      const walk = collectionFilteredScanQuery(filters, FILTERED_SCAN_ROWS);
+      const found = await rowsOf(db.prepare(walk.sql).bind(...walk.binds));
+      if (found.length > filters.limit) return found;
+      // A short page is exact only when the window saw the whole remaining
+      // slice; otherwise the rest of the slice is read through the matches.
+      const window = collectionFlavorWindowQuery(filters, FILTERED_SCAN_ROWS);
+      const beyond = await db.prepare(window.sql).bind(...window.binds).all<{ more?: number }>();
+      timings?.d1(beyond);
+      if (!(beyond.results ?? []).length) return found;
+    }
+    const query = collectionMatchQuery(filters);
+    return rowsOf(db.prepare(query.sql).bind(...query.binds));
   }
 
   const query = collectionTextQuery(filters);

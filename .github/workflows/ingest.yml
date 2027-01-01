@@ -166,6 +166,10 @@ jobs:
             exit 0
           fi
           node tools/ingest_membership.mjs ingest-markers < ingest-configs.yml > ingest-markers.sql
+          if ! node tools/sql_file_guard.mjs ingest-markers.sql; then
+            echo "::warning::ingest-markers.sql contains a raw NUL byte - not importing the markers"
+            exit 0
+          fi
           # Both lanes, by the names the lane reports: after a reclaim
           # promotion the live member is the former shadow, and the old
           # api-relaton-org is the dark side.
@@ -328,6 +332,9 @@ jobs:
           flavor="${{ matrix.flavor }}"
           import_one() {
             f="$1"
+            # A raw NUL byte truncates wrangler's D1 import stream and exits 0
+            # (relaton-api-js#155); refuse the file before importing it.
+            node tools/sql_file_guard.mjs "$f" || return 1
             for attempt in 1 2 3; do
               echo "importing $f (attempt $attempt)"
               if npx wrangler d1 execute "$TARGET" --remote --file="$f" --yes; then
@@ -377,6 +384,7 @@ jobs:
         run: |
           set -e
           rec="bulk-sql/${{ matrix.flavor }}-reconcile.sql"
+          node tools/sql_file_guard.mjs "$rec"
           for attempt in 1 2 3; do
             echo "importing $rec (attempt $attempt)"
             if npx wrangler d1 execute "$TARGET" --remote --file="$rec" --yes; then
@@ -447,6 +455,9 @@ jobs:
           ok=1
           import_one() {
             f="$1"
+            # A raw NUL byte truncates wrangler's D1 import stream and exits 0
+            # (relaton-api-js#155); refuse the file before importing it.
+            node tools/sql_file_guard.mjs "$f" || return 1
             for attempt in 1 2 3; do
               echo "catch-up: importing $f into $prev (attempt $attempt)"
               if npx wrangler d1 execute "$prev" --remote --file="$f" --yes; then
@@ -649,6 +660,9 @@ jobs:
           flavor="$FLAVOR"
           import_one() {
             f="$1"
+            # A raw NUL byte truncates wrangler's D1 import stream and exits 0
+            # (relaton-api-js#155); refuse the file before importing it.
+            node tools/sql_file_guard.mjs "$f" || return 1
             for attempt in 1 2 3; do
               echo "importing $f (attempt $attempt)"
               if npx wrangler d1 execute "$TARGET" --remote --file="$f" --yes; then
@@ -697,6 +711,7 @@ jobs:
         run: |
           set -e
           rec="bulk-sql/$FLAVOR-reconcile.sql"
+          node tools/sql_file_guard.mjs "$rec"
           for attempt in 1 2 3; do
             echo "importing $rec (attempt $attempt)"
             if npx wrangler d1 execute "$TARGET" --remote --file="$rec" --yes; then
@@ -765,6 +780,9 @@ jobs:
           ok=1
           import_one() {
             f="$1"
+            # A raw NUL byte truncates wrangler's D1 import stream and exits 0
+            # (relaton-api-js#155); refuse the file before importing it.
+            node tools/sql_file_guard.mjs "$f" || return 1
             for attempt in 1 2 3; do
               echo "catch-up: importing $f into $prev (attempt $attempt)"
               if npx wrangler d1 execute "$prev" --remote --file="$f" --yes; then

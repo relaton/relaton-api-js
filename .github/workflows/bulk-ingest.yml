@@ -86,6 +86,9 @@ jobs:
           # file had landed.
           import_one() {
             f="$1"
+            # A raw NUL byte truncates wrangler's D1 import stream and exits 0
+            # (relaton-api-js#155); refuse the file before importing it.
+            node tools/sql_file_guard.mjs "$f" || return 1
             for attempt in 1 2 3; do
               echo "importing $f (attempt $attempt)"
               if npx wrangler d1 execute "$TARGET" --remote --file="$f" --yes; then
@@ -115,6 +118,7 @@ jobs:
         run: |
           set -e
           rec="bulk-sql/${{ inputs.flavor }}-reconcile.sql"
+          node tools/sql_file_guard.mjs "$rec"
           for attempt in 1 2 3; do
             echo "importing $rec (attempt $attempt)"
             if npx wrangler d1 execute "$TARGET" --remote --file="$rec" --yes; then
@@ -189,6 +193,9 @@ jobs:
           ok=1
           import_one() {
             f="$1"
+            # A raw NUL byte truncates wrangler's D1 import stream and exits 0
+            # (relaton-api-js#155); refuse the file before importing it.
+            node tools/sql_file_guard.mjs "$f" || return 1
             for attempt in 1 2 3; do
               echo "catch-up: importing $f into $prev (attempt $attempt)"
               if npx wrangler d1 execute "$prev" --remote --file="$f" --yes; then

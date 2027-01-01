@@ -15,7 +15,8 @@ import { insertLaneRow } from "./lane-rows";
 import { laneKeysOf } from "@pubid/pubid/dist/lane-keys.js";
 import { parseId } from "../src/pubid/engine";
 import { recordGrammarMiss } from "../src/lib/obs";
-import { resolveId } from "../src/lib/resolve";
+import { ftsTextLaneSql, resolveId } from "../src/lib/resolve";
+import { LANE_CANDIDATES } from "../src/lib/rank";
 import { PhaseTimings } from "../src/lib/timing";
 import type { Env } from "../src/env";
 
@@ -683,5 +684,13 @@ describe("GET /v3/resolve", { timeout: 60_000 }, () => {
     expect(schema?.properties).toHaveProperty("parse_ok");
     expect(schema?.properties).toHaveProperty("next_cursor");
     expect((doc.paths["/v3/resolve"]?.get?.parameters ?? []).map((p) => p.name)).toContain("cursor");
+  });
+
+  it("bounds the FTS text lane's bm25 scoring to LANE_CANDIDATES (relaton-api-js#295)", () => {
+    const sql = ftsTextLaneSql();
+    expect(sql).toContain(`LIMIT ${LANE_CANDIDATES}`);
+    expect(sql).toMatch(new RegExp(`\\) ORDER BY score LIMIT \\?`));
+    // The full-match bm25 sort is gone; the bounded subquery limits first.
+    expect(sql).not.toMatch(/MATCH \?\s+ORDER BY bm25/);
   });
 });

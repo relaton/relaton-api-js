@@ -5,7 +5,8 @@
 import { canonicalize, yearOf } from "../pubid/index.ts";
 import { lastPublisherKey, normKey, undatedKey } from "../pubid/keys.ts";
 import { lanesFor, placeholders, type LaneProbe } from "../pubid/lanes.ts";
-import { fuseLanes, RANK_CONTRACT, type RankedLanes } from "./rank";
+import { fuseLanes, LANE_CANDIDATES, RANK_CONTRACT, type RankedLanes } from "./rank";
+export { LANE_CANDIDATES };
 import { identifierCandidateRows } from "./resolve";
 import { multiRealizationFlavorsByKey } from "./realizations";
 import { availabilityCounts, availabilityOf, availabilityWhere, type Availability } from "./availability";
@@ -201,11 +202,7 @@ export async function hybridSearch(
 // cannot filter at query time and is filtered in the hydrate step instead.
 
 // How many raw FTS matches a lane takes before it scores or orders anything
-// (relaton-api-js#402). FTS5's `ORDER BY bm25()` / `ORDER BY rank` scores
-// every match before LIMIT — 100-400 ms of D1 for a common term with 100k-
-// 390k matches. The candidate limit bounds that; a query with no more
-// matches than the limit keeps the exact ranking.
-export const LANE_CANDIDATES = RANK_CONTRACT.laneCandidates;
+// (relaton-api-js#402): see LANE_CANDIDATES in lib/rank.
 
 /**
  * The keyword lane's SQL: `bm25()` over at most LANE_CANDIDATES raw matches

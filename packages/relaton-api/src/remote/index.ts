@@ -31,7 +31,7 @@ export {
 } from "./config";
 export { REMOTE_ADAPTERS, doiAdapter, doiFlavorOf, type AdapterContext, type AdapterResult, type RemoteAdapter } from "./adapters/doi";
 export { ISBN_GRAMMAR_VERSION, isbnAdapter, isbnFlavorOf, openLibraryItemOf } from "./adapters/isbn";
-export { REMOTE_BATCH_FETCH_MAX, lookupRemoteDocuments, type RemoteLookupOptions } from "./lookup";
+export { REMOTE_BATCH_FETCH_MAX, lookupRemoteDocuments, type RemoteLookupOptions, type RemoteLookupResult } from "./lookup";
 export { crossrefItemOf, CROSSREF_TYPES, CROSSREF_RELATION_TYPES } from "./adapters/crossref_item";
 export {
   REMOTE_MODEL_VERSION,
@@ -50,11 +50,13 @@ export {
   REMOTE_UNAVAILABLE_PROBLEM_TYPE,
   readRemoteDocument,
   readRemoteItem,
+  readRemoteItemState,
   refreshRemoteEntry,
   resolveRemoteKey,
   XML_TYPE as REMOTE_XML_TYPE,
   YAML_TYPE as REMOTE_YAML_TYPE,
   type RemoteItemDocument,
+  type RemoteItemState,
   type RemoteReadOutcome,
   type RemoteReadRequest,
   type ResolvedRemoteKey,

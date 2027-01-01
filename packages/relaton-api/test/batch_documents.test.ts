@@ -129,7 +129,7 @@ interface BatchResult {
 
 interface BatchBody {
   results: BatchResult[];
-  summary: { total: number; found: number; not_found: number; errors: number };
+  summary: { total: number; found: number; not_found: number; deferred: number; errors: number };
 }
 
 function auth(init: RequestInit = {}): RequestInit {
@@ -271,7 +271,7 @@ describe("POST /v3/documents/batch", () => {
     const body = await batchOk({ queries });
 
     expect(body.results.map((r) => r.query)).toEqual(queries);
-    expect(body.summary).toEqual({ total: 11, found: 10, not_found: 1, errors: 0 });
+    expect(body.summary).toEqual({ total: 11, found: 10, not_found: 1, deferred: 0, errors: 0 });
 
     const slot = (i: number) => body.results[i]!;
     expect([slot(0).status, slot(0).key, slot(0).flavor, slot(0).matched_by]).toEqual(["found", "ISO 9001:2015", "iso", "key"]);
@@ -376,7 +376,7 @@ describe("POST /v3/documents/batch", () => {
   it("accepts the full 100-query batch and resolves a hit behind the first parameter chunk", async () => {
     const queries = [...Array.from({ length: 99 }, (_, i) => `NOPE ${i}`), "ISO 9001:2015"];
     const body = await batchOk({ queries });
-    expect(body.summary).toEqual({ total: 100, found: 1, not_found: 99, errors: 0 });
+    expect(body.summary).toEqual({ total: 100, found: 1, not_found: 99, deferred: 0, errors: 0 });
     expect(body.results[99]).toMatchObject({ query: "ISO 9001:2015", status: "found", key: "ISO 9001:2015", matched_by: "key" });
   });
 
@@ -419,6 +419,7 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
 
   it("answers publication-date ranges exactly as GET does", async () => {
     const body = await batchOk({
+      access: true,
       queries: [
         { query: "ISO 9001", publication_date_before: "2010-01-01" },
         { query: "ISO 9001", publication_date_after: "2010-01-01" },
@@ -427,7 +428,7 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
         { query: "ISO 9001", publication_date_before: "1950-01-01" },
       ],
     });
-    expect(body.summary).toEqual({ total: 5, found: 4, not_found: 1, errors: 0 });
+    expect(body.summary).toEqual({ total: 5, found: 4, not_found: 1, deferred: 0, errors: 0 });
     const [before, after, both, dated, none] = body.results;
     expect([before!.key, before!.flavor, before!.matched_by]).toEqual(["ISO 9001:2008", "iso", "range"]);
     expect(after!.key).toBe("ISO 9001:2015");
@@ -442,6 +443,7 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
 
   it("resolves all-parts aggregates exactly as GET does", async () => {
     const body = await batchOk({
+      access: true,
       queries: [
         { query: "ISO 19115", all_parts: true },
         "ISO 19115 (all parts)",
@@ -451,7 +453,7 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
         { query: "ISO 99999", all_parts: true },
       ],
     });
-    expect(body.summary).toEqual({ total: 6, found: 4, not_found: 2, errors: 0 });
+    expect(body.summary).toEqual({ total: 6, found: 4, not_found: 2, deferred: 0, errors: 0 });
     const [option, suffix, bare, flavored, wrongFlavor, unknown] = body.results;
     for (const result of [option!, suffix!, bare!, flavored!]) {
       expect(result.status).toBe("found");
@@ -469,6 +471,7 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
 
   it("selects a publisher realization with flavor exactly as GET does", async () => {
     const body = await batchOk({
+      access: true,
       queries: [
         { query: "ISO/IEC DIR 1", flavor: "iec" },
         { query: "ISO/IEC DIR 1", flavor: "iso" },
@@ -477,7 +480,7 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
         { query: "ISO/IEC DIR 1", flavor: "bsi" },
       ],
     });
-    expect(body.summary).toEqual({ total: 5, found: 4, not_found: 1, errors: 0 });
+    expect(body.summary).toEqual({ total: 5, found: 4, not_found: 1, deferred: 0, errors: 0 });
     const [iec, iso, m27001Iec, m27001Iso, missing] = body.results;
     expect([iec!.key, iec!.flavor, iec!.matched_by]).toEqual(["ISO/IEC DIR 1", "iec", "key"]);
     expect(iso!.flavor).toBe("iso");
@@ -490,8 +493,8 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
     await expectParity(m27001Iso!, "/v3/documents/ISO%2FIEC%2027001%3A2013?flavor=iso");
   });
 
-  it("returns the access links GET returns", async () => {
-    const body = await batchOk({ queries: ["ISO 9001:2015", { query: "ISO/IEC DIR 1", flavor: "iec" }] });
+  it("returns the access links GET returns when access is asked for", async () => {
+    const body = await batchOk({ queries: ["ISO 9001:2015", { query: "ISO/IEC DIR 1", flavor: "iec" }], access: true });
     const [plain, shared] = body.results;
     expect(plain!.access).toEqual([
       { role: "publisher", url: "https://www.iso.org/standard/62085.html", flavor: "iso", key: "ISO 9001:2015" },
@@ -505,6 +508,24 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
     await expectParity(shared!, "/v3/documents/ISO%2FIEC%20DIR%201?flavor=iec");
   });
 
+  it("omits access by default; access: true adds GET's links to JSON results only", async () => {
+    const queries = ["ISO 9001:2015", { query: "ISO/IEC DIR 1", flavor: "iec" }];
+    const plain = await batchOk({ queries });
+    expect(plain.results[0]!.access).toBeUndefined();
+    expect(plain.results[1]!.access).toBeUndefined();
+    expect(plain.results[0]!.record).toBeDefined();
+
+    const asked = await batchOk({ queries, access: true });
+    expect(asked.results[0]!.access?.length).toBeGreaterThan(0);
+    await expectParity(asked.results[0]!, "/v3/documents/ISO%209001%3A2015");
+    await expectParity(asked.results[1]!, "/v3/documents/ISO%2FIEC%20DIR%201?flavor=iec");
+
+    // Non-JSON formats carry content, never access.
+    const yaml = await batchOk({ queries: ["ISO 9001:2015"], format: "yaml", access: true });
+    expect(yaml.results[0]!.access).toBeUndefined();
+    expect(yaml.results[0]!.content).toBeDefined();
+  });
+
   it("surfaces invalid query options per item without failing the batch", async () => {
     const body = await batchOk({
       queries: [
@@ -514,7 +535,7 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
         "NOPE 999",
       ],
     });
-    expect(body.summary).toEqual({ total: 4, found: 1, not_found: 1, errors: 2 });
+    expect(body.summary).toEqual({ total: 4, found: 1, not_found: 1, deferred: 0, errors: 2 });
     expect(body.results[0]!.status).toBe("found");
     expect(body.results[1]).toEqual({
       query: "ISO 9001:2015",
@@ -559,8 +580,8 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
       "ISO 9001:2015", "ISO 9001:2008", "ISO 19115 (all parts)", "ISO/IEC DIR 1", null, null, "RFC 8446",
     ]);
     expect(body.summary.total).toBe(100);
-    expect(body.summary.found + body.summary.not_found + body.summary.errors).toBe(100);
-    expect(body.summary).toEqual({ total: 100, found: 5, not_found: 94, errors: 1 });
+    expect(body.summary.found + body.summary.not_found + body.summary.deferred + body.summary.errors).toBe(100);
+    expect(body.summary).toEqual({ total: 100, found: 5, not_found: 94, deferred: 0, errors: 1 });
   });
 
   it("advertises the query options and result fields in the OpenAPI document", async () => {
@@ -579,6 +600,7 @@ describe("POST /v3/documents/batch per-query options (relaton-api-js#406)", () =
       expect(resultSchema, kind).toContain(`"${kind}"`);
     }
     expect(Object.keys(schemas.BatchDocumentResult?.properties ?? {})).toEqual(expect.arrayContaining(["error", "access", "status"]));
+    expect(Object.keys(schemas.BatchDocumentsRequest?.properties ?? {})).toEqual(expect.arrayContaining(["queries", "format", "select", "access"]));
     expect(Object.keys(schemas.BatchDocumentsResponse?.properties ?? {})).toContain("summary");
     expect(Object.keys(schemas.BatchAccessLink?.properties ?? {}).sort()).toEqual(["flavor", "key", "role", "url"]);
     expect(JSON.stringify(schemas.BatchDocumentsResponse)).toContain("errors");

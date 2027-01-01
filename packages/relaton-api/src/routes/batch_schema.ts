@@ -68,6 +68,13 @@ export const BatchDocumentsRequestSchema = z.object({
       "Top-level record fields kept in each `json` `record` (a field mask, e.g. `[\"docidentifier\",\"title\",\"date\"]`); " +
       "unlisted fields are omitted. Only valid with `format: json`.",
   }),
+  access: z.boolean().optional().openapi({
+    description:
+      "Include the `access` links in `json` results — the same list `GET /v3/documents/{key}` returns: the record's " +
+      "own page and recorded preview link, and the other realizations of the Work (none for an all-parts aggregate). " +
+      "Off by default: each found document reads its realization and sibling records, so a hundred-document JSON " +
+      "batch skips them unless asked; a follow-up `GET /v3/documents/{key}` carries the links as well.",
+  }),
 }).openapi("BatchDocumentsRequest");
 
 export const BatchMatchKindSchema = z.enum(["key", "lookup", "slug", "docid", "undated", "all_parts", "range", "remote"]).openapi({
@@ -90,12 +97,18 @@ export const BatchAccessLinkSchema = z.object({
 
 export const BatchDocumentResultSchema = z.object({
   query: z.string().openapi({ description: "The query as sent" }),
-  status: z.enum(["found", "not_found", "error"]).openapi({
+  status: z.enum(["found", "not_found", "deferred", "error"]).openapi({
     description:
-      "found: the record is in `record` (or `content`); not_found: no stored record answered (and no remote-cache " +
-      "entry); error: the query's options were invalid (see `error`; the rest of the batch still answers)",
+      "found: the record is in `record` (or `content`); not_found: the lookup was checked and no record answered (a " +
+      "dataset miss with no remote-cache entry, or an upstream-confirmed remote miss); deferred: a cold remote-cache " +
+      "key (DOI, ISBN) the per-request remote fetch budget of 8 left for the next request — retry can answer it; " +
+      "error: the query's options were invalid (see `error`; the rest of the batch still answers)",
   }),
   error: z.string().optional().openapi({ description: "The per-query option error (status error), e.g. an invalid publication_date_before value" }),
+  reason: z.enum(["remote_fetch_budget"]).optional().openapi({
+    description: "Why the result is deferred (status deferred): `remote_fetch_budget` — the first 8 cold remote keys of the request used the upstream fetch budget; retrying after those are stored answers the rest",
+  }),
+  retryable: z.boolean().optional().openapi({ description: "True on a deferred result: retrying the same request can answer the key" }),
   key: z.string().optional().openapi({ description: "The stored record key (`GET /v3/documents/{key}` serves it)" }),
   flavor: z.string().optional().openapi({ description: "The publishing SDO flavor of the record" }),
   matched_by: BatchMatchKindSchema.optional(),
@@ -103,8 +116,9 @@ export const BatchDocumentResultSchema = z.object({
   availability: z.enum(AVAILABILITY_VALUES).optional().openapi({ description: "The flavour's availability class (open | preview | commercial | unknown)" }),
   access: z.array(BatchAccessLinkSchema).optional().openapi({
     description:
-      "JSON only: the places the document can be obtained — the record's own page, any recorded preview link, and the " +
-      "other realizations of the same Work — the same `access` list `GET /v3/documents/{key}` returns",
+      "JSON only, when the request sets `access: true`: the places the document can be obtained — the record's own " +
+      "page, any recorded preview link, and the other realizations of the same Work — the same `access` list " +
+      "`GET /v3/documents/{key}` returns",
   }),
   record: z.record(z.string(), z.unknown()).optional().openapi({ description: "The stored model JSON (format=json), projected to `select` when given" }),
   content: z.string().optional().openapi({ description: "The rendered representation (format=yaml | bibtex | ris | csl-json)" }),
@@ -116,6 +130,7 @@ export const BatchDocumentsResponseSchema = z.object({
     total: z.number().int(),
     found: z.number().int(),
     not_found: z.number().int(),
+    deferred: z.number().int().openapi({ description: "Cold remote-cache keys the per-request fetch budget deferred (status deferred); not counted in not_found" }),
     errors: z.number().int().openapi({ description: "Queries with invalid options (status error)" }),
   }),
 }).openapi("BatchDocumentsResponse");

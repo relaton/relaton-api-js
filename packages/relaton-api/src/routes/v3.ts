@@ -41,7 +41,7 @@ import { rankedSearch } from "../lib/search2";
 import { canFuzzyLaneAddRecords, collectionFuzzyQuery, ftsPhrase, otherTitlesHighlights, searchCollectionByText, textCondition } from "../lib/collection_search";
 import { recordGrammarMiss } from "../lib/obs";
 import { datasetHorizon, horizonHeaders } from "../lib/dataset_horizon";
-import { readRemoteDocument, REMOTE_RETRY_AFTER_SECONDS, REMOTE_UNAVAILABLE_PROBLEM_TYPE } from "../remote/read";
+import { readRemoteDocument, resolveRemoteKey, REMOTE_RETRY_AFTER_SECONDS, REMOTE_UNAVAILABLE_PROBLEM_TYPE } from "../remote/read";
 import { lookupRemoteDocuments } from "../remote/lookup";
 import { CITE_STYLES, isCiteStyle, renderCitation } from "../lib/cite";
 import { MAX_REFERENCES, reportMarkdown, splitReferences, validateReferences } from "../lib/validate";
@@ -314,7 +314,7 @@ const batchRoute = createRoute({
   responses: {
     200: {
       description:
-        "One result per query, in request order: the found record (its stored model JSON in `record`, or the rendered text in `content` for the yaml and citation-export formats) with its key, flavor, availability, access links (JSON), generation and matching lane; `not_found`; or `error` for a query whose options are invalid (the other queries still answer). A query carries GET /v3/documents/{key} parity options: `flavor`, `publication_date_before`/`after` and `all_parts`. Many lookups in one request share one D1 batch of index probes and parallel body reads instead of one round trip per key.",
+        "One result per query, in request order: the found record (its stored model JSON in `record`, or the rendered text in `content` for the yaml and citation-export formats) with its key, flavor, availability, access links (JSON), generation and matching lane; `not_found` (checked, no record); `deferred` for a cold remote-cache key (DOI, ISBN) the per-request fetch budget of 8 left for the next request (`reason: \"remote_fetch_budget\"`, `retryable: true`); or `error` for a query whose options are invalid (the other queries still answer). A query carries GET /v3/documents/{key} parity options: `flavor`, `publication_date_before`/`after` and `all_parts`. Many lookups in one request share one D1 batch of index probes and parallel body reads instead of one round trip per key.",
       content: { "application/json": { schema: BatchDocumentsResponseSchema } },
     },
     400: { description: "Malformed body: queries missing, empty, malformed or over the 100-query limit", content: { "application/problem+json": { schema: z.any() } } },
@@ -1102,6 +1102,9 @@ v3Routes.openapi(batchRoute, async (c) => {
   if (body.select && format !== "json") {
     return problem(c, 422, "Unprocessable Content", "select applies to format=json only");
   }
+  // The access links read the realization and sibling records of every found
+  // document; a JSON batch includes them on request only (`access: true`).
+  const includeAccess = format === "json" && body.access === true;
   const matches = await lookupDocumentsBatch(c.env.DB, c.env.BUCKET, body.queries);
   // A query the dataset missed that names a remote identity (a DOI, an ISBN)
   // is answered from the remote cache: stored entries answer freely, the
@@ -1120,6 +1123,7 @@ v3Routes.openapi(batchRoute, async (c) => {
   );
   let found = 0;
   let notFound = 0;
+  let deferredCount = 0;
   let errors = 0;
   // Access links read the realization rows and sibling bodies of each found
   // Work; bounded in flight so a 100-query batch does not fan out all at once.
@@ -1146,10 +1150,23 @@ v3Routes.openapi(batchRoute, async (c) => {
         ...(match.allParts ? { allParts: true } : {}),
       };
     } else if (match.remoteEligible !== false) {
-      const doc = remote.get(match.query);
+      const doc = remote.docs.get(match.query);
       const options = batchQueryOf(body.queries[index]!);
       if (doc && (!options.flavor || options.flavor === doc.flavor)) {
         hit = { key: doc.key, flavor: doc.flavor, indexedAt: doc.indexedAt, data: doc.data, matchedBy: "remote" };
+      } else if (!doc && remote.deferred.has(match.query.trim())) {
+        // A cold remote key the fetch budget left for the next request: not a
+        // miss. A `flavor` that the key's namespace cannot carry answers
+        // not_found as GET does.
+        let flavorEligible = !options.flavor;
+        if (!flavorEligible) {
+          const resolved = await resolveRemoteKey(c.env, match.query);
+          flavorEligible = Boolean(resolved && resolved.adapter.flavorOf(resolved.key.identifier) === options.flavor);
+        }
+        if (flavorEligible) {
+          deferredCount += 1;
+          return { query: match.query, status: "deferred" as const, reason: "remote_fetch_budget" as const, retryable: true };
+        }
       }
     }
     if (!hit) {
@@ -1175,6 +1192,7 @@ v3Routes.openapi(batchRoute, async (c) => {
             .map((field) => [field, data[field]]),
         )
         : data;
+      if (!includeAccess) return { ...item, record };
       const docForAccess: StorageV2Doc = { key: hit.key, flavor: hit.flavor, file: "", data, indexedAt: hit.indexedAt };
       const realizations = hit.allParts
         ? []
@@ -1187,7 +1205,7 @@ v3Routes.openapi(batchRoute, async (c) => {
   });
   return c.json({
     results,
-    summary: { total: results.length, found, not_found: notFound, errors },
+    summary: { total: results.length, found, not_found: notFound, deferred: deferredCount, errors },
   }, 200);
 }, (result, c) => {
   if (!result.success) {

@@ -213,24 +213,36 @@ function relationFields(): GraphQLFieldConfigMap<unknown, GqlContext> {
   };
 }
 
+/** The status of one loader lookup: `deferred` is a cold remote key the per-operation fetch budget left for the next call. */
+export type DocumentLookupStatus = "found" | "not_found" | "deferred";
+
+export interface DocumentLookup {
+  doc: StorageV2Doc | null;
+  status: DocumentLookupStatus;
+}
+
 /**
  * Per-request document loader: every document a single GraphQL operation
  * touches is fetched in batches instead of one D1 round trip per field.
  * `load` resolves identifiers and keys through the PUBID-aware batch lookup
  * (same lanes as GET /v3/documents/{key}); calls made in the same tick share
  * one lookup batch. `loadExact` fetches stored keys in one D1 batch.
+ * `lookup` additionally reports whether a remote-cache miss was deferred by
+ * the per-operation remote fetch budget (relaton-api-js#407) rather than
+ * checked.
  */
 export interface DocumentLoader {
   load(query: string): Promise<StorageV2Doc | null>;
+  lookup(query: string): Promise<DocumentLookup>;
   loadExact(keys: string[]): Promise<(StorageV2Doc | null)[]>;
 }
 
 export function createDocumentLoader(env: Env): DocumentLoader {
-  let queue: { query: string; resolve: (doc: StorageV2Doc | null) => void; reject: (reason: unknown) => void }[] = [];
+  let queue: { query: string; resolve: (result: DocumentLookup) => void; reject: (reason: unknown) => void }[] = [];
   let scheduled = false;
   // One answer per identifier for the life of the request: a document named
   // by several fields (documentsByKeys, several relations) is fetched once.
-  const cache = new Map<string, Promise<StorageV2Doc | null>>();
+  const cache = new Map<string, Promise<DocumentLookup>>();
   const exactCache = new Map<string, Promise<StorageV2Doc | null>>();
 
   const flush = async () => {
@@ -246,39 +258,49 @@ export function createDocumentLoader(env: Env): DocumentLoader {
       }
       // A query the dataset missed that names a remote identity (a DOI, an
       // ISBN) is answered from the remote cache (lib/remote/lookup): stored
-      // entries freely, the first cold keys of the operation upstream.
+      // entries freely, the first cold keys of the operation upstream; the
+      // cold keys past the budget are deferred, not misses.
+      const deferred = new Set<string>();
       const missed = queries.filter((query) => !byQuery.has(query));
       if (missed.length) {
         const remote = await lookupRemoteDocuments(env, missed);
         for (const query of missed) {
-          const doc = remote.get(query);
+          const doc = remote.docs.get(query);
           if (doc) byQuery.set(query, { key: doc.key, flavor: doc.flavor, file: "", data: doc.data, indexedAt: doc.indexedAt });
+          else if (remote.deferred.has(query.trim())) deferred.add(query.trim());
         }
       }
-      for (const item of batch) item.resolve(byQuery.get(item.query.trim()) ?? null);
+      for (const item of batch) {
+        const key = item.query.trim();
+        const doc = byQuery.get(key) ?? null;
+        item.resolve({ doc, status: doc ? "found" : deferred.has(key) ? "deferred" : "not_found" });
+      }
     } catch (error) {
       for (const item of batch) item.reject(error);
     }
   };
 
+  const request = (query: string): Promise<DocumentLookup> => {
+    const key = query.trim();
+    let cached = cache.get(key);
+    if (!cached) {
+      cached = new Promise<DocumentLookup>((resolve, reject) => {
+        queue.push({ query: key, resolve, reject });
+        if (!scheduled) {
+          scheduled = true;
+          queueMicrotask(() => {
+            void flush();
+          });
+        }
+      });
+      cache.set(key, cached);
+    }
+    return cached;
+  };
+
   return {
-    load(query) {
-      const key = query.trim();
-      let cached = cache.get(key);
-      if (!cached) {
-        cached = new Promise<StorageV2Doc | null>((resolve, reject) => {
-          queue.push({ query: key, resolve, reject });
-          if (!scheduled) {
-            scheduled = true;
-            queueMicrotask(() => {
-              void flush();
-            });
-          }
-        });
-        cache.set(key, cached);
-      }
-      return cached;
-    },
+    lookup: request,
+    load: (query) => request(query).then((result) => result.doc),
     async loadExact(keys) {
       const missing = [...new Set(keys.filter((key) => key.length > 0 && !exactCache.has(key)))];
       if (missing.length) {
@@ -373,6 +395,25 @@ const documentConnectionType = new GraphQLObjectType({
   },
 });
 
+const documentLookupStatusType = new GraphQLObjectType({
+  name: "DocumentLookupStatus",
+  description:
+    "One key of documentsByKeysStatus: its status, whether the remote fetch budget deferred it, and the record when found.",
+  fields: {
+    key: { type: new GraphQLNonNull(GraphQLID), description: "The key as sent" },
+    status: {
+      type: new GraphQLNonNull(GraphQLString),
+      description:
+        "found (a dataset document or a remote-cache entry), not_found (the lookup was checked: no record), or " +
+        "deferred (a cold remote-cache key a DOI or ISBN the per-operation remote fetch budget of 8 left for the next call)",
+    },
+    deferred: { type: new GraphQLNonNull(GraphQLBoolean), description: "True when status is deferred: retrying can answer the key" },
+    retryable: { type: new GraphQLNonNull(GraphQLBoolean), description: "True when retrying the same operation can answer the key (status deferred)" },
+    reason: { type: GraphQLString, description: "remote_fetch_budget when deferred" },
+    item: { type: typeByName.get(ROOT)!, description: "The record when found; null otherwise" },
+  },
+});
+
 const queryType = new GraphQLObjectType({
   name: "Query",
   fields: {
@@ -386,13 +427,33 @@ const queryType = new GraphQLObjectType({
     documentsByKeys: {
       type: new GraphQLNonNull(new GraphQLList(typeByName.get(ROOT)!)),
       description:
-        "Resolve many identifiers or keys at once; results align with keys and are null where unknown. A DOI or ISBN key answers through the remote cache: stored entries freely, the first 8 cold remote keys of the operation from the upstream.",
+        "Resolve many identifiers or keys at once; results align with keys and are null where unknown. A DOI or ISBN key answers through the remote cache: stored entries freely, the first 8 cold remote keys of the operation from the upstream; a cold remote key past that budget is null here as well (documentsByKeysStatus marks it deferred, retryable).",
       args: { keys: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLID))) } },
       resolve: async (_p: unknown, args: { keys: string[] }, ctx: GqlContext) => {
         if (args.keys.length > DOCUMENTS_BY_KEYS_MAX) {
           throw new GraphQLError(`documentsByKeys accepts at most ${DOCUMENTS_BY_KEYS_MAX} keys`);
         }
         return Promise.all(args.keys.map((key) => ctx.loader.load(key)));
+      },
+    },
+    documentsByKeysStatus: {
+      type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(documentLookupStatusType))),
+      description:
+        "The same lookup as documentsByKeys with each key's status: found (the record is in `item`), not_found (the lookup was checked: no record), or deferred — a cold remote-cache key (DOI or ISBN) the per-operation remote fetch budget of 8 left for the next call (`deferred: true`, `retryable: true`, `reason: \"remote_fetch_budget\"`). Retrying the same operation after the fetched keys are stored answers the remaining ones. documentsByKeys keeps the list-of-items shape, null for both a miss and a deferred key.",
+      args: { keys: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLID))) } },
+      resolve: async (_p: unknown, args: { keys: string[] }, ctx: GqlContext) => {
+        if (args.keys.length > DOCUMENTS_BY_KEYS_MAX) {
+          throw new GraphQLError(`documentsByKeysStatus accepts at most ${DOCUMENTS_BY_KEYS_MAX} keys`);
+        }
+        const lookups = await Promise.all(args.keys.map((key) => ctx.loader.lookup(key)));
+        return lookups.map((lookup, i) => ({
+          key: args.keys[i]!,
+          status: lookup.status,
+          deferred: lookup.status === "deferred",
+          retryable: lookup.status === "deferred",
+          ...(lookup.status === "deferred" ? { reason: "remote_fetch_budget" } : {}),
+          item: lookup.doc,
+        }));
       },
     },
     documents: {

@@ -20,6 +20,7 @@ import { exactMatch, subsetMatch } from "@pubid/pubid/dist/model/subset-match.js
 import { normKey } from "../pubid/keys.ts";
 import { encodeCursor } from "./cursor";
 import { lanesFromParse, placeholders, type LaneProbe } from "../pubid/lanes.ts";
+import { LANE_CANDIDATES } from "./rank";
 import {
   componentsOf,
   editionYearOf,
@@ -384,6 +385,22 @@ function likeEscape(s: string): string {
 // plain-text phrases ("quality management systems") use word-tokenized
 // documents_search_fts first (~45ms vs ~330ms on 24-trigram intersection,
 // relaton-api-js#246) and fall back to trigram only when FTS yields no rows.
+// FTS5's ORDER BY bm25()/rank scores every match before LIMIT, so the FTS
+// lane scores at most LANE_CANDIDATES matches and the trigram lane takes
+// its matches in FTS match order (relaton-api-js#402, #295).
+export function ftsTextLaneSql(): string {
+  return `SELECT s.key, s.flavor, s.docid, s.title, s.year
+    FROM (
+      SELECT rid, score FROM (
+        SELECT rowid AS rid, bm25(documents_search_fts) AS score
+        FROM documents_search_fts
+        WHERE documents_search_fts MATCH ?
+        LIMIT ${LANE_CANDIDATES}
+      ) ORDER BY score LIMIT ?
+    ) f JOIN documents_search s ON s.rowid = f.rid
+    ORDER BY f.score`;
+}
+
 async function textLanes(
   db: D1Database,
   input: string,
@@ -395,20 +412,8 @@ async function textLanes(
     if (/\s/.test(input) && !/[:/]/.test(input)) {
       try {
         const ftsLanes = await db.batch<Row>([
-          db.prepare(
-            `SELECT s.key, s.flavor, s.docid, s.title, s.year
-             FROM documents_search_fts f
-             JOIN documents_search s ON s.rowid = f.rowid
-             WHERE documents_search_fts MATCH ?
-             ORDER BY bm25(documents_search_fts) LIMIT ?`,
-          ).bind(`{docid}: ${quoted}`, limit),
-          db.prepare(
-            `SELECT s.key, s.flavor, s.docid, s.title, s.year
-             FROM documents_search_fts f
-             JOIN documents_search s ON s.rowid = f.rowid
-             WHERE documents_search_fts MATCH ?
-             ORDER BY bm25(documents_search_fts) LIMIT ?`,
-          ).bind(quoted, limit),
+          db.prepare(ftsTextLaneSql()).bind(`{docid}: ${quoted}`, limit),
+          db.prepare(ftsTextLaneSql()).bind(quoted, limit),
         ]);
         timings.d1(ftsLanes);
         const [subFts, fuzzyFts] = ftsLanes;
@@ -427,14 +432,14 @@ async function textLanes(
          FROM documents_search_trigram t
          JOIN documents_search s ON s.rowid = t.rowid
          WHERE documents_search_trigram MATCH ?
-         ORDER BY rank LIMIT ?`,
+         LIMIT ?`,
       ).bind(`{docid}: ${quoted}`, limit),
       db.prepare(
         `SELECT s.key, s.flavor, s.docid, s.title, s.year
          FROM documents_search_trigram t
          JOIN documents_search s ON s.rowid = t.rowid
          WHERE documents_search_trigram MATCH ?
-         ORDER BY rank LIMIT ?`,
+         LIMIT ?`,
       ).bind(quoted, limit),
     ]);
     timings.d1(trigramLanes);
@@ -475,8 +480,8 @@ function rank(hits: { row: Row; match: MatchTier }[]): ResolveCandidate[] {
   const out: ResolveCandidate[] = [];
   for (const tier of TIER_ORDER) {
     const list = byTier.get(tier)!;
-    // Text lanes keep their lane order (trigram rank); the others go primary
-    // publisher first, then newest first.
+    // Text lanes keep their lane order (FTS match order); the others go
+    // primary publisher first, then newest first.
     if (tier !== "substring" && tier !== "fuzzy") {
       list.sort((a, b) => resellerRank(a) - resellerRank(b)
         || (b.year ?? 0) - (a.year ?? 0) || a.key.localeCompare(b.key));

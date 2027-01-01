@@ -32,6 +32,7 @@ import {
 } from "../lib/export_formats";
 import { DOC_ALIAS_CACHE, currentFlavorEpoch, docAliasCacheKey, readDocAliasPointer } from "../lib/edge_doc_alias";
 import { timingsFor, type PhaseTimings } from "../lib/timing";
+import { clientAcceptEncoding, wantsGzip } from "../lib/representation_encoding";
 import { buildTimeline, type TimelineNode } from "../lib/timeline";
 import { diffRecords, previousEdition, relationBetween, type DiffSide } from "../lib/edition_diff";
 import { renderAtomFeed } from "../lib/atom";
@@ -193,17 +194,6 @@ function ifNoneMatchSatisfied(header: string | undefined, etag: string): boolean
 
 const COMPRESS_MIN_BYTES = 1024;
 
-/** Whether Accept-Encoding allows gzip (an explicit `q=0` for gzip declines it). */
-function acceptsGzip(header: string | undefined): boolean {
-  if (!header) return false;
-  return header.split(",").some((part) => {
-    const [name = "", ...params] = part.trim().toLowerCase().split(";");
-    if (name.trim() !== "gzip") return false;
-    const q = params.map((p) => p.trim()).find((p) => p.startsWith("q="));
-    return q === undefined || Number(q.slice(2)) > 0;
-  });
-}
-
 async function gzipText(text: string): Promise<Uint8Array> {
   const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
   return new Uint8Array(await new Response(stream).arrayBuffer());
@@ -220,6 +210,12 @@ function varyOf(type: string): string {
  * Cloudflare's automatic compression; XML, YAML and the citation exports are
  * not compressed by the edge, so the worker does it with CompressionStream.
  * The ETag stays the tag of the uncompressed body.
+ *
+ * The gzipped response carries `encodeBody: "manual"` (relaton-api-js#409):
+ * the body is already encoded, and without the flag the Workers runtime
+ * encodes it again per the Content-Encoding header for clients that accept
+ * gzip (a gzip of the gzip) and hands the raw gzip bytes to the clients that
+ * do not (an undeclared gzip body).
  */
 async function encodedResponse(
   c: any,
@@ -228,7 +224,8 @@ async function encodedResponse(
   headers: Record<string, string>,
 ): Promise<Response> {
   const bytes = new TextEncoder().encode(body);
-  const compress = type !== JSON_TYPE && bytes.length >= COMPRESS_MIN_BYTES && acceptsGzip(c.req.header("accept-encoding"));
+  const compress = type !== JSON_TYPE && bytes.length >= COMPRESS_MIN_BYTES &&
+    wantsGzip(clientAcceptEncoding(c.req), c.req.header("accept-encoding"));
   if (!compress) return c.body(body, 200, { "Content-Type": type, ...headers });
   const gzipped = await gzipText(body);
   // A small body deflates to more bytes than it had (gzip framing): answer
@@ -237,6 +234,7 @@ async function encodedResponse(
   return new Response(gzipped as unknown as BodyInit, {
     status: 200,
     headers: { "Content-Type": type, ...headers, "Content-Encoding": "gzip" },
+    encodeBody: "manual",
   });
 }
 

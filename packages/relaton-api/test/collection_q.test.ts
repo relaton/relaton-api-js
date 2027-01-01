@@ -14,7 +14,10 @@ import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 import {
   canFuzzyLaneAddRecords,
+  collectionFilteredScanQuery,
   collectionFuzzyQuery,
+  collectionFlavorWindowQuery,
+  collectionMatchQuery,
   collectionRowidFetchQuery,
   collectionScanQuery,
   collectionTextQuery,
@@ -417,6 +420,44 @@ describe("GET /v3/documents?q= with more candidates than the fetch limit", () =>
     );
     expect(rowsRead).toBeGreaterThan(0);
     expect(rowsRead).toBeLessThan(200);
+  });
+});
+
+describe("GET /v3/documents?q= with a term sparse in a flavor slice (relaton-api-js#295)", () => {
+  // More rows than the filtered scan window (8,000): the true matches sit
+  // beyond it, so the bounded flavor walk returns an empty page, the window
+  // check sees the slice continues, and the match set answers (or, without
+  // a flavor, the match set answers directly).
+  const ROWS = 8500;
+
+  beforeAll(async () => {
+    const numbers = `WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ${ROWS})`;
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO documents_v2 (key, flavor, file, data, indexed_at)
+        ${numbers} SELECT printf('XFT %05d', n), 'xft', 'data/' || n, '{}', '2026-01-01' FROM numbers`),
+      env.DB.prepare(`INSERT INTO documents_search (key, flavor, file, docid, title, year, norm, undated_norm, allparts_norm)
+        ${numbers} SELECT printf('XFT %05d', n), 'xft', 'data/' || n, printf('XFT %05d', n),
+          CASE WHEN n IN (8100, 8300) THEN 'Narwhal tusk census' ELSE 'Tusk narwhal census' END,
+          2021, 'N' || n, 'N' || n, 'N' || n FROM numbers`),
+    ]);
+  });
+
+  it("finds the matches beyond the flavor window", async () => {
+    const q = encodeURIComponent("narwhal tusk census");
+    const expected = ["XFT 08100", "XFT 08300"];
+    for (const query of [`q=${q}&flavor=xft`, `q=${q}&year=2021`, `q=${q}&flavor=xft&year=2021`]) {
+      expect((await collection(query)).items.map((item) => item.key), query).toEqual(expected);
+    }
+  });
+
+  it("pages the match-driven answer in key order with the cursor", async () => {
+    const q = encodeURIComponent("narwhal tusk census");
+    const first = await collection(`q=${q}&flavor=xft&limit=1`);
+    expect(first.items.map((i) => i.key)).toEqual(["XFT 08100"]);
+    expect(first.next_cursor).toBeTruthy();
+    const second = await collection(`q=${q}&flavor=xft&limit=1&cursor=${first.next_cursor}`);
+    expect(second.items.map((i) => i.key)).toEqual(["XFT 08300"]);
+    expect(second.next_cursor).toBeNull();
   });
 });
 

@@ -433,10 +433,85 @@ export async function listRealizations(
     .sort((a, b) => Number(b.primary) - Number(a.primary) || a.flavor.localeCompare(b.flavor));
 }
 
+/** The stored realization flavours of a row's key as a select column: a
+ * correlated scalar subquery over document_realizations (comma-separated
+ * flavours, NULL when the key has none). Read in the same D1 statement as the
+ * row it belongs to, so a /v3/search page learns its stored realizations
+ * without a second round trip (relaton-api-js#359). */
+export function realizationFlavorsColumn(alias: string): string {
+  return `(SELECT GROUP_CONCAT(r.flavor) FROM document_realizations r WHERE r.key = ${alias}.key) AS realization_flavors`;
+}
+
+/** The flavours of a realizationFlavorsColumn() value. */
+export function realizationFlavorsOf(value: string | null | undefined): string[] {
+  return value ? value.split(",").filter(Boolean) : [];
+}
+
+/** The realization list of one key — primary first, then the other flavours
+ * alphabetically — or null when the key has no second flavour. */
+function realizationListOf(primary: string, flavors: Iterable<string>): string[] | null {
+  const set = new Set(flavors);
+  set.add(primary);
+  if (set.size <= 1) return null;
+  return [...set].sort((a, b) => (a === primary ? -1 : b === primary ? 1 : a.localeCompare(b)));
+}
+
+/**
+ * The cross-dataset root-document siblings of the co-published Work keys
+ * among `keys` (relaton-api-js#245): the flavours of the documents_v2 rows
+ * whose Work base and edition year match the key's. Single-publisher keys
+ * have no Work base and cost no query — an empty map means no D1 statement.
+ */
+async function siblingFlavorsByKey(
+  db: D1Database,
+  keys: { key: string }[],
+  timings?: PhaseTimings,
+): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>();
+  const copubBases = new Map<string, { base: string; keys: { key: string; year: string | null }[] }>();
+  for (const { key } of keys) {
+    const parsed = workBaseAndYear(key);
+    if (!parsed) continue;
+    let entry = copubBases.get(parsed.base);
+    if (!entry) {
+      entry = { base: parsed.base, keys: [] };
+      copubBases.set(parsed.base, entry);
+    }
+    entry.keys.push({ key, year: parsed.year });
+  }
+  if (!copubBases.size) return out;
+  const entries = [...copubBases.values()];
+  const batchRes = await db.batch<{ key: string; flavor: string }>(
+    entries.map((entry) =>
+      db
+        .prepare("SELECT key, flavor FROM documents_v2 WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT 50")
+        .bind(entry.base, `${entry.base};`),
+    ),
+  );
+  timings?.d1(batchRes);
+  entries.forEach((entry, idx) => {
+    for (const r of batchRes[idx]?.results ?? []) {
+      const parsed = workBaseAndYear(r.key);
+      if (!parsed || parsed.base !== entry.base) continue;
+      for (const target of entry.keys) {
+        if (target.year !== parsed.year) continue;
+        let set = out.get(target.key);
+        if (!set) {
+          set = new Set<string>();
+          out.set(target.key, set);
+        }
+        set.add(r.flavor);
+      }
+    }
+  });
+  return out;
+}
+
 /**
  * Batch lookup of realization flavors for a set of Work keys (for /v3/resolve
- * and /v3/search). Returns only keys with >1 realization, primary first.
- * Includes cross-dataset root-document siblings for co-published works (#245).
+ * and the batch and GraphQL callers). Returns only keys with >1 realization,
+ * primary first. Includes cross-dataset root-document siblings for
+ * co-published works (#245).
  */
 export async function multiRealizationFlavorsByKey(
   db: D1Database,
@@ -470,55 +545,87 @@ export async function multiRealizationFlavorsByKey(
           .bind(...chunk),
       );
     }
-    const copubBases = new Map<string, { base: string; keys: { key: string; year: string | null }[] }>();
-    for (const k of uniqueKeys) {
-      const parsed = workBaseAndYear(k);
-      if (!parsed) continue;
-      let entry = copubBases.get(parsed.base);
-      if (!entry) {
-        entry = { base: parsed.base, keys: [] };
-        copubBases.set(parsed.base, entry);
-      }
-      entry.keys.push({ key: k, year: parsed.year });
-    }
-    const siblingQueries: { idx: number; entry: { base: string; keys: { key: string; year: string | null }[] } }[] = [];
-    for (const entry of copubBases.values()) {
-      siblingQueries.push({ idx: stmts.length, entry });
-      stmts.push(
-        db
-          .prepare("SELECT key, flavor FROM documents_v2 WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT 50")
-          .bind(entry.base, `${entry.base};`),
-      );
-    }
-
     const batchRes = await db.batch<{ key: string; flavor: string }>(stmts);
     timings?.d1(batchRes);
     for (const idx of exactChunks) {
       for (const r of batchRes[idx]?.results ?? []) addFlavor(r.key, r.flavor);
     }
-    for (const { idx, entry } of siblingQueries) {
-      const sibRows = batchRes[idx]?.results ?? [];
-      for (const r of sibRows) {
-        const parsed = workBaseAndYear(r.key);
-        if (!parsed || parsed.base !== entry.base) continue;
-        for (const target of entry.keys) {
-          if (target.year === parsed.year) addFlavor(target.key, r.flavor);
-        }
-      }
-    }
+    const siblings = await siblingFlavorsByKey(db, keys, timings);
+    for (const [k, set] of siblings) for (const flavor of set) addFlavor(k, flavor);
 
     for (const [k, set] of grouped) {
-      const primary = primaryOf.get(k);
-      if (primary) set.add(primary);
-      if (set.size > 1) {
-        out.set(
-          k,
-          [...set].sort((a, b) => (a === primary ? -1 : b === primary ? 1 : a.localeCompare(b))),
-        );
-      }
+      const list = realizationListOf(primaryOf.get(k)!, set);
+      if (list) out.set(k, list);
     }
   } catch {
     // Table may be absent in minimal pre-0018 test schemas.
+  }
+  return out;
+}
+
+/**
+ * The realization flavours of a /v3/search page, for the lane queries that
+ * read each candidate row's stored realizations in the same statement
+ * (realizationFlavorsColumn, relaton-api-js#359). Returns only keys with >1
+ * realization, primary first.
+ *
+ * `prefetched` maps a page key to its row's realization_flavors value: null
+ * for a key with no stored realizations, undefined when the row did not carry
+ * the column (those keys fall back to the exact document_realizations
+ * lookup). Only co-published Work keys have cross-dataset siblings to ask
+ * documents_v2 for, so a page of ordinary keys runs no D1 statement after
+ * the lane batch.
+ */
+export async function pageRealizationFlavorsByKey(
+  db: D1Database,
+  keys: { key: string; flavor: string }[],
+  prefetched: Map<string, string | null | undefined>,
+  timings?: PhaseTimings,
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  if (!keys.length) return out;
+  const primaryOf = new Map(keys.map((k) => [k.key, k.flavor]));
+  const missing = keys.filter((k) => prefetched.get(k.key) === undefined).map((k) => k.key);
+  const copub = keys.filter((k) => workBaseAndYear(k.key) !== null);
+  const grouped = new Map<string, Set<string>>();
+  const add = (k: string, flavors: Iterable<string>) => {
+    let set = grouped.get(k);
+    if (!set) {
+      set = new Set<string>();
+      grouped.set(k, set);
+    }
+    for (const flavor of flavors) set.add(flavor);
+  };
+
+  try {
+    for (const k of keys) {
+      const value = prefetched.get(k.key);
+      if (value !== undefined) add(k.key, realizationFlavorsOf(value));
+    }
+    if (missing.length) {
+      const stmts: D1PreparedStatement[] = [];
+      for (let i = 0; i < missing.length; i += 80) {
+        const chunk = missing.slice(i, i + 80);
+        stmts.push(
+          db
+            .prepare(`SELECT key, flavor FROM document_realizations WHERE key IN (${chunk.map(() => "?").join(", ")})`)
+            .bind(...chunk),
+        );
+      }
+      const batchRes = await db.batch<{ key: string; flavor: string }>(stmts);
+      timings?.d1(batchRes);
+      for (const res of batchRes) for (const r of res.results ?? []) add(r.key, [r.flavor]);
+    }
+    if (copub.length) {
+      const siblings = await siblingFlavorsByKey(db, copub, timings);
+      for (const [k, set] of siblings) add(k, set);
+    }
+  } catch {
+    // Table may be absent in minimal pre-0018 test schemas.
+  }
+  for (const k of keys) {
+    const list = realizationListOf(primaryOf.get(k.key)!, grouped.get(k.key) ?? []);
+    if (list) out.set(k.key, list);
   }
   return out;
 }

@@ -19,8 +19,9 @@ W3C, 3GPP, …).
   order, per-query `flavor` / `publication_date_before` / `publication_date_after` /
   `all_parts` options matching `GET /v3/documents/{key}`, optional `format`,
   JSON `select` projection and `access: true` for GET's `access` links; a cold
-  remote-cache key past the per-request fetch budget answers `status: "deferred"`,
-  not `not_found`),
+  remote-cache key past the per-request fetch budget — or one whose upstream could
+  not answer the fetch (`reason: "remote_upstream_unavailable"`) — answers
+  `status: "deferred"`, not `not_found`),
   `/v3/documents/keys` (every key
   of a flavor in large pages, with its `doc_count`), `/v3/resolve` (identifier string
   → pubid parse + ranked candidate keys; types `ResolveResponse` /
@@ -37,7 +38,8 @@ W3C, 3GPP, …).
   `documentsByKeys(keys: [ID!]!)` resolves up to 100 identifiers or keys in
   one operation (results aligned with the input), `documentsByKeysStatus(keys)`
   reports each key's `found` / `not_found` / `deferred` status (a cold remote
-  key past the fetch budget is `deferred`, retryable), and per-request batching
+  key past the fetch budget, or one whose upstream could not answer, is
+  `deferred`, retryable), and per-request batching
   fetches the documents of one operation in a single D1 batch.
 - **MCP** — read-only server at `/mcp` (relaton_search / relaton_fetch /
   relaton_cite / relaton_create_record / relaton_verify).

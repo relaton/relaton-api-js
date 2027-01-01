@@ -316,6 +316,49 @@ describe("POST /v3/documents/batch answers remote-cache keys", () => {
     expect(body.results[0]).toEqual({ query: `isbn:${ISBN13}`, status: "not_found" });
     expect(upstreamCalls).toEqual([]);
   });
+
+  it("classifies an upstream that cannot answer as deferred, never not_found (relaton-api-js#359)", async () => {
+    const failing = isbn13For("978030640688");
+    const confirmed = isbn13For("978030640677");
+    const rejected = isbn13For("978030640666");
+    responder = (url) => {
+      if (url.includes(`/isbn/${failing}.json`)) {
+        // A 5xx with a Retry-After past the retry cap: one call, then the
+        // failure surfaces as upstream-unavailable.
+        return new Response("upstream exploded", { status: 500, headers: { "Retry-After": "5" } });
+      }
+      if (url.includes(`/isbn/${confirmed}.json`)) return json({ records: {} });
+      if (url.includes(`/isbn/${rejected}.json`)) {
+        return json({ records: { "/books/OL1M": { ...VOLUME, details: { bib_key: "ISBN:9780199681624" } } } });
+      }
+      return openLibraryOk();
+    };
+    const { body } = await batch([`isbn:${failing}`, `isbn:${confirmed}`, `isbn:${rejected}`]);
+    // The upstream could not answer the failing key and rejected the rejected
+    // key's payload: neither was checked, so neither is a checked miss.
+    expect(body.results[0]).toEqual({
+      query: `isbn:${failing}`, status: "deferred", reason: "remote_upstream_unavailable", retryable: true,
+    });
+    expect(body.results[1]).toEqual({ query: `isbn:${confirmed}`, status: "not_found" });
+    expect(body.results[2]).toEqual({
+      query: `isbn:${rejected}`, status: "deferred", reason: "remote_upstream_unavailable", retryable: true,
+    });
+    expect(body.summary).toEqual({ total: 3, found: 0, not_found: 1, deferred: 2, errors: 0 });
+    // Only the source-confirmed miss was stored (as a negative entry).
+    const stored = await env.DB.prepare("SELECT key, status FROM remote_cache ORDER BY key").all<{ key: string; status: string }>();
+    expect(stored.results).toEqual([{ key: `isbn:${confirmed}`, status: "not_found" }]);
+
+    // Once the upstream answers, the retry fetches the previously unavailable
+    // keys without any stored entry.
+    upstreamCalls = [];
+    responder = (url) => {
+      const isbn = /isbn\/(\d{13})\.json$/.exec(url)?.[1];
+      return json({ records: { "/books/OL1M": { ...VOLUME, details: { bib_key: `ISBN:${isbn}` } } } });
+    };
+    const retry = await batch([`isbn:${failing}`, `isbn:${rejected}`]);
+    expect(retry.body.results.map((r) => r.status)).toEqual(["found", "found"]);
+    expect(retry.body.summary).toEqual({ total: 2, found: 2, not_found: 0, deferred: 0, errors: 0 });
+  });
 });
 
 describe("GraphQL answers remote-cache keys", () => {
@@ -340,6 +383,27 @@ describe("GraphQL answers remote-cache keys", () => {
     const off = await gql(`{ document(key: "isbn:9780306406157") { key } }`, { REMOTE_CACHE_NAMESPACES: "doi" });
     expect(off.data!.document).toBeNull();
     expect(upstreamCalls).toEqual([]);
+  });
+
+  it("classifies an upstream that cannot answer as deferred in documentsByKeysStatus, not not_found (relaton-api-js#359)", async () => {
+    const failing = isbn13For("978030640644");
+    const confirmed = isbn13For("978030640633");
+    responder = (url) => {
+      if (url.includes(`/isbn/${failing}.json`)) {
+        return new Response("upstream exploded", { status: 500, headers: { "Retry-After": "5" } });
+      }
+      return json({ records: {} });
+    };
+    const res = await gql(`{ documentsByKeysStatus(keys: ["isbn:${failing}", "isbn:${confirmed}"]) { key status deferred retryable reason item { key } } }`);
+    expect(res.errors).toBeUndefined();
+    expect(res.data!.documentsByKeysStatus).toEqual([
+      { key: `isbn:${failing}`, status: "deferred", deferred: true, retryable: true, reason: "remote_upstream_unavailable", item: null },
+      { key: `isbn:${confirmed}`, status: "not_found", deferred: false, retryable: false, reason: null, item: null },
+    ]);
+    // documentsByKeys keeps its list-of-items shape: null for both an
+    // unavailable key and a checked miss.
+    const many = await gql(`{ documentsByKeys(keys: ["isbn:${failing}", "isbn:${confirmed}"]) { key } }`);
+    expect(many.data!.documentsByKeys).toEqual([null, null]);
   });
 });
 

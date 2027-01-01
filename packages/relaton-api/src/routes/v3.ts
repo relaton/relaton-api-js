@@ -315,7 +315,7 @@ const batchRoute = createRoute({
   responses: {
     200: {
       description:
-        "One result per query, in request order: the found record (its stored model JSON in `record`, or the rendered text in `content` for the yaml and citation-export formats) with its key, flavor, availability, access links (JSON), generation and matching lane; `not_found` (checked, no record); `deferred` for a cold remote-cache key (DOI, ISBN) the per-request fetch budget of 8 left for the next request (`reason: \"remote_fetch_budget\"`, `retryable: true`); or `error` for a query whose options are invalid (the other queries still answer). A query carries GET /v3/documents/{key} parity options: `flavor`, `publication_date_before`/`after` and `all_parts`. Many lookups in one request share one D1 batch of index probes and parallel body reads instead of one round trip per key.",
+        "One result per query, in request order: the found record (its stored model JSON in `record`, or the rendered text in `content` for the yaml and citation-export formats) with its key, flavor, availability, access links (JSON), generation and matching lane; `not_found` (checked, no record); `deferred` for a cold remote-cache key (DOI, ISBN) the per-request fetch budget of 8 left for the next request (`reason: \"remote_fetch_budget\"`, `retryable: true`) or whose upstream could not answer the fetch (`reason: \"remote_upstream_unavailable\"`, `retryable: true`); or `error` for a query whose options are invalid (the other queries still answer). A query carries GET /v3/documents/{key} parity options: `flavor`, `publication_date_before`/`after` and `all_parts`. Many lookups in one request share one D1 batch of index probes and parallel body reads instead of one round trip per key.",
       content: { "application/json": { schema: BatchDocumentsResponseSchema } },
     },
     400: { description: "Malformed body: queries missing, empty, malformed or over the 100-query limit", content: { "application/problem+json": { schema: z.any() } } },
@@ -1173,20 +1173,31 @@ v3Routes.openapi(batchRoute, async (c) => {
     } else if (match.remoteEligible !== false) {
       const doc = remote.docs.get(match.query);
       const options = batchQueryOf(body.queries[index]!);
+      const trimmed = match.query.trim();
       if (doc && (!options.flavor || options.flavor === doc.flavor)) {
         hit = { key: doc.key, flavor: doc.flavor, indexedAt: doc.indexedAt, data: doc.data, matchedBy: "remote" };
-      } else if (!doc && remote.deferred.has(match.query.trim())) {
-        // A cold remote key the fetch budget left for the next request: not a
-        // miss. A `flavor` that the key's namespace cannot carry answers
-        // not_found as GET does.
-        let flavorEligible = !options.flavor;
-        if (!flavorEligible) {
-          const resolved = await resolveRemoteKey(c.env, match.query);
-          flavorEligible = Boolean(resolved && resolved.adapter.flavorOf(resolved.key.identifier) === options.flavor);
-        }
-        if (flavorEligible) {
-          deferredCount += 1;
-          return { query: match.query, status: "deferred" as const, reason: "remote_fetch_budget" as const, retryable: true };
+      } else if (!doc) {
+        // A cold remote key the fetch budget left for the next request
+        // (`remote_fetch_budget`), or one fetched within the budget whose
+        // upstream could not answer — a transient failure or a rejected
+        // payload (`remote_upstream_unavailable`, the GET 503 cases): neither
+        // was checked, so neither is a miss. A `flavor` that the key's
+        // namespace cannot carry answers not_found as GET does.
+        const reason = remote.deferred.has(trimmed)
+          ? "remote_fetch_budget" as const
+          : remote.unavailable.has(trimmed)
+            ? "remote_upstream_unavailable" as const
+            : null;
+        if (reason) {
+          let flavorEligible = !options.flavor;
+          if (!flavorEligible) {
+            const resolved = await resolveRemoteKey(c.env, match.query);
+            flavorEligible = Boolean(resolved && resolved.adapter.flavorOf(resolved.key.identifier) === options.flavor);
+          }
+          if (flavorEligible) {
+            deferredCount += 1;
+            return { query: match.query, status: "deferred" as const, reason, retryable: true };
+          }
         }
       }
     }

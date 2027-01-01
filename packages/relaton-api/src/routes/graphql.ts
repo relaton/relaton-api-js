@@ -213,12 +213,17 @@ function relationFields(): GraphQLFieldConfigMap<unknown, GqlContext> {
   };
 }
 
-/** The status of one loader lookup: `deferred` is a cold remote key the per-operation fetch budget left for the next call. */
+/** The status of one loader lookup: `deferred` is a cold remote key the per-operation fetch budget left for the next call, or one whose upstream could not answer the fetch. */
 export type DocumentLookupStatus = "found" | "not_found" | "deferred";
+
+/** Why a lookup is deferred: the fetch budget, or an upstream that could not answer the fetch (relaton-api-js#359). */
+export type DocumentLookupDeferral = "remote_fetch_budget" | "remote_upstream_unavailable";
 
 export interface DocumentLookup {
   doc: StorageV2Doc | null;
   status: DocumentLookupStatus;
+  /** Set when status is deferred: which deferral it is. */
+  reason?: DocumentLookupDeferral;
 }
 
 /**
@@ -228,8 +233,9 @@ export interface DocumentLookup {
  * (same lanes as GET /v3/documents/{key}); calls made in the same tick share
  * one lookup batch. `loadExact` fetches stored keys in one D1 batch.
  * `lookup` additionally reports whether a remote-cache miss was deferred by
- * the per-operation remote fetch budget (relaton-api-js#407) rather than
- * checked.
+ * the per-operation remote fetch budget (relaton-api-js#407) or answered by
+ * an upstream that could not answer the fetch (relaton-api-js#359) rather
+ * than checked.
  */
 export interface DocumentLoader {
   load(query: string): Promise<StorageV2Doc | null>;
@@ -259,21 +265,29 @@ export function createDocumentLoader(env: Env): DocumentLoader {
       // A query the dataset missed that names a remote identity (a DOI, an
       // ISBN) is answered from the remote cache (lib/remote/lookup): stored
       // entries freely, the first cold keys of the operation upstream; the
-      // cold keys past the budget are deferred, not misses.
-      const deferred = new Set<string>();
+      // cold keys past the budget are deferred, not misses, and so is a key
+      // whose upstream could not answer the fetch (relaton-api-js#359).
+      const deferred = new Map<string, DocumentLookupDeferral>();
       const missed = queries.filter((query) => !byQuery.has(query));
       if (missed.length) {
         const remote = await lookupRemoteDocuments(env, missed);
         for (const query of missed) {
           const doc = remote.docs.get(query);
+          const trimmed = query.trim();
           if (doc) byQuery.set(query, { key: doc.key, flavor: doc.flavor, file: "", data: doc.data, indexedAt: doc.indexedAt });
-          else if (remote.deferred.has(query.trim())) deferred.add(query.trim());
+          else if (remote.deferred.has(trimmed)) deferred.set(trimmed, "remote_fetch_budget");
+          else if (remote.unavailable.has(trimmed)) deferred.set(trimmed, "remote_upstream_unavailable");
         }
       }
       for (const item of batch) {
         const key = item.query.trim();
         const doc = byQuery.get(key) ?? null;
-        item.resolve({ doc, status: doc ? "found" : deferred.has(key) ? "deferred" : "not_found" });
+        const reason = deferred.get(key);
+        item.resolve({
+          doc,
+          status: doc ? "found" : reason ? "deferred" : "not_found",
+          ...(reason && !doc ? { reason } : {}),
+        });
       }
     } catch (error) {
       for (const item of batch) item.reject(error);
@@ -398,18 +412,19 @@ const documentConnectionType = new GraphQLObjectType({
 const documentLookupStatusType = new GraphQLObjectType({
   name: "DocumentLookupStatus",
   description:
-    "One key of documentsByKeysStatus: its status, whether the remote fetch budget deferred it, and the record when found.",
+    "One key of documentsByKeysStatus: its status, whether it is deferred, and the record when found.",
   fields: {
     key: { type: new GraphQLNonNull(GraphQLID), description: "The key as sent" },
     status: {
       type: new GraphQLNonNull(GraphQLString),
       description:
         "found (a dataset document or a remote-cache entry), not_found (the lookup was checked: no record), or " +
-        "deferred (a cold remote-cache key a DOI or ISBN the per-operation remote fetch budget of 8 left for the next call)",
+        "deferred (a cold remote-cache key a DOI or ISBN the per-operation remote fetch budget of 8 left for the " +
+        "next call, or whose upstream could not answer the fetch — see reason)",
     },
     deferred: { type: new GraphQLNonNull(GraphQLBoolean), description: "True when status is deferred: retrying can answer the key" },
     retryable: { type: new GraphQLNonNull(GraphQLBoolean), description: "True when retrying the same operation can answer the key (status deferred)" },
-    reason: { type: GraphQLString, description: "remote_fetch_budget when deferred" },
+    reason: { type: GraphQLString, description: "remote_fetch_budget or remote_upstream_unavailable when deferred" },
     item: { type: typeByName.get(ROOT)!, description: "The record when found; null otherwise" },
   },
 });
@@ -427,7 +442,7 @@ const queryType = new GraphQLObjectType({
     documentsByKeys: {
       type: new GraphQLNonNull(new GraphQLList(typeByName.get(ROOT)!)),
       description:
-        "Resolve many identifiers or keys at once; results align with keys and are null where unknown. A DOI or ISBN key answers through the remote cache: stored entries freely, the first 8 cold remote keys of the operation from the upstream; a cold remote key past that budget is null here as well (documentsByKeysStatus marks it deferred, retryable).",
+        "Resolve many identifiers or keys at once; results align with keys and are null where unknown. A DOI or ISBN key answers through the remote cache: stored entries freely, the first 8 cold remote keys of the operation from the upstream; a cold remote key past that budget is null here as well (documentsByKeysStatus marks it deferred, retryable), as is a cold key whose upstream could not answer the fetch.",
       args: { keys: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLID))) } },
       resolve: async (_p: unknown, args: { keys: string[] }, ctx: GqlContext) => {
         if (args.keys.length > DOCUMENTS_BY_KEYS_MAX) {
@@ -439,7 +454,7 @@ const queryType = new GraphQLObjectType({
     documentsByKeysStatus: {
       type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(documentLookupStatusType))),
       description:
-        "The same lookup as documentsByKeys with each key's status: found (the record is in `item`), not_found (the lookup was checked: no record), or deferred — a cold remote-cache key (DOI or ISBN) the per-operation remote fetch budget of 8 left for the next call (`deferred: true`, `retryable: true`, `reason: \"remote_fetch_budget\"`). Retrying the same operation after the fetched keys are stored answers the remaining ones. documentsByKeys keeps the list-of-items shape, null for both a miss and a deferred key.",
+        "The same lookup as documentsByKeys with each key's status: found (the record is in `item`), not_found (the lookup was checked: no record), or deferred — a cold remote-cache key (DOI or ISBN) the per-operation remote fetch budget of 8 left for the next call (`reason: \"remote_fetch_budget\"`), or one fetched within the budget whose upstream could not answer (`reason: \"remote_upstream_unavailable\"`); both carry `deferred: true`, `retryable: true`. Retrying the same operation after the fetched keys are stored answers the remaining ones. documentsByKeys keeps the list-of-items shape, null for both a miss and a deferred key.",
       args: { keys: { type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLID))) } },
       resolve: async (_p: unknown, args: { keys: string[] }, ctx: GqlContext) => {
         if (args.keys.length > DOCUMENTS_BY_KEYS_MAX) {
@@ -451,7 +466,7 @@ const queryType = new GraphQLObjectType({
           status: lookup.status,
           deferred: lookup.status === "deferred",
           retryable: lookup.status === "deferred",
-          ...(lookup.status === "deferred" ? { reason: "remote_fetch_budget" } : {}),
+          ...(lookup.status === "deferred" ? { reason: lookup.reason ?? "remote_fetch_budget" } : {}),
           item: lookup.doc,
         }));
       },

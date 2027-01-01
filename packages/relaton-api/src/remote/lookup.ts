@@ -14,8 +14,12 @@
 // The cold keys past the budget are DEFERRED, not misses: the result names
 // their spellings so the caller can mark them retryable — a retry finds the
 // fetched keys stored (they answer without spending the budget) and the
-// budget reaches the deferred ones. A stored negative entry or an
-// upstream-confirmed miss is a settled not-found and is never deferred.
+// budget reaches the deferred ones. A cold key fetched within the budget
+// whose upstream could not answer (a transient failure or a rejected
+// payload — what GET answers 503 remote-unavailable for) was not checked
+// either, so it is unavailable, never not found. Only a stored negative
+// entry, an upstream-confirmed miss or a key no enabled namespace claims is
+// a settled not-found (relaton-api-js#359).
 
 import type { Env } from "../env";
 import type { PhaseTimings } from "../lib/timing";
@@ -42,6 +46,14 @@ export interface RemoteLookupResult {
    * so the answer is unknown rather than not found.
    */
   deferred: Set<string>;
+  /**
+   * The query spellings (trimmed, as given) whose cold remote key was fetched
+   * within the budget but whose upstream could not answer (a transient
+   * failure or a rejected payload — the GET 503 remote-unavailable cases):
+   * the lookup was not checked, so the answer is unknown rather than not
+   * found.
+   */
+  unavailable: Set<string>;
 }
 
 /**
@@ -57,6 +69,7 @@ export async function lookupRemoteDocuments(
 ): Promise<RemoteLookupResult> {
   const out = new Map<string, RemoteItemDocument>();
   const deferred = new Set<string>();
+  const unavailable = new Set<string>();
   const maxFetch = opts.maxFetch ?? REMOTE_BATCH_FETCH_MAX;
   const spellings = new Map<string, string[]>();
   const order: string[] = [];
@@ -73,7 +86,7 @@ export async function lookupRemoteDocuments(
       order.push(remote.key);
     }
   }
-  if (!order.length) return { docs: out, deferred };
+  if (!order.length) return { docs: out, deferred, unavailable };
 
   const base = {
     now: opts.now ?? (() => Date.now()),
@@ -99,11 +112,13 @@ export async function lookupRemoteDocuments(
   // the cold keys past it are deferred.
   const cold = coldCandidates.slice(0, Math.max(0, maxFetch));
   const deferredKeys = new Set(coldCandidates.slice(cold.length));
+  const unavailableKeys = new Set<string>();
   if (cold.length) {
     const fetched = await Promise.all(cold.map((remoteKey) => readRemoteItemState(env, remoteKey, { ...base, fetchOnMiss: true })));
     cold.forEach((remoteKey, i) => {
       const state = fetched[i]!;
       docs.set(remoteKey, state.kind === "item" ? state.item : null);
+      if (state.kind === "unavailable") unavailableKeys.add(remoteKey);
     });
   }
   for (const remoteKey of order) {
@@ -112,7 +127,9 @@ export async function lookupRemoteDocuments(
       for (const query of spellings.get(remoteKey) ?? []) out.set(query, doc);
     } else if (deferredKeys.has(remoteKey)) {
       for (const query of spellings.get(remoteKey) ?? []) deferred.add(query);
+    } else if (unavailableKeys.has(remoteKey)) {
+      for (const query of spellings.get(remoteKey) ?? []) unavailable.add(query);
     }
   }
-  return { docs: out, deferred };
+  return { docs: out, deferred, unavailable };
 }

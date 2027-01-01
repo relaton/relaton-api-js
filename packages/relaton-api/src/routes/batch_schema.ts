@@ -100,13 +100,19 @@ export const BatchDocumentResultSchema = z.object({
   status: z.enum(["found", "not_found", "deferred", "error"]).openapi({
     description:
       "found: the record is in `record` (or `content`); not_found: the lookup was checked and no record answered (a " +
-      "dataset miss with no remote-cache entry, or an upstream-confirmed remote miss); deferred: a cold remote-cache " +
-      "key (DOI, ISBN) the per-request remote fetch budget of 8 left for the next request — retry can answer it; " +
-      "error: the query's options were invalid (see `error`; the rest of the batch still answers)",
+      "dataset miss with no remote-cache entry, or an upstream-confirmed remote miss); deferred: the lookup could not " +
+      "answer now and retrying can — a cold remote-cache key (DOI, ISBN) the per-request remote fetch budget of 8 " +
+      "left for the next request (`reason: \"remote_fetch_budget\"`), or a cold key whose upstream could not answer the " +
+      "fetch (`reason: \"remote_upstream_unavailable\"`, the GET 503 remote-unavailable cases); error: the query's " +
+      "options were invalid (see `error`; the rest of the batch still answers)",
   }),
   error: z.string().optional().openapi({ description: "The per-query option error (status error), e.g. an invalid publication_date_before value" }),
-  reason: z.enum(["remote_fetch_budget"]).optional().openapi({
-    description: "Why the result is deferred (status deferred): `remote_fetch_budget` — the first 8 cold remote keys of the request used the upstream fetch budget; retrying after those are stored answers the rest",
+  reason: z.enum(["remote_fetch_budget", "remote_upstream_unavailable"]).optional().openapi({
+    description:
+      "Why the result is deferred (status deferred): `remote_fetch_budget` — the first 8 cold remote keys of the " +
+      "request used the upstream fetch budget, retrying after those are stored answers the rest; " +
+      "`remote_upstream_unavailable` — the cold key was fetched within the budget but the upstream could not answer " +
+      "(a transient failure or a rejected payload), so the lookup was not checked",
   }),
   retryable: z.boolean().optional().openapi({ description: "True on a deferred result: retrying the same request can answer the key" }),
   key: z.string().optional().openapi({ description: "The stored record key (`GET /v3/documents/{key}` serves it)" }),
@@ -130,7 +136,7 @@ export const BatchDocumentsResponseSchema = z.object({
     total: z.number().int(),
     found: z.number().int(),
     not_found: z.number().int(),
-    deferred: z.number().int().openapi({ description: "Cold remote-cache keys the per-request fetch budget deferred (status deferred); not counted in not_found" }),
+    deferred: z.number().int().openapi({ description: "Cold remote-cache keys the per-request fetch budget deferred, or whose upstream could not answer the fetch (status deferred, retryable); not counted in not_found" }),
     errors: z.number().int().openapi({ description: "Queries with invalid options (status error)" }),
   }),
 }).openapi("BatchDocumentsResponse");

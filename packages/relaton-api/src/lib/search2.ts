@@ -200,6 +200,93 @@ export async function hybridSearch(
 // clause, so a filter never drops out of one lane; the semantic lane
 // cannot filter at query time and is filtered in the hydrate step instead.
 
+// How many raw FTS matches a lane takes before it scores or orders anything
+// (relaton-api-js#402). FTS5's `ORDER BY bm25()` / `ORDER BY rank` scores
+// every match before LIMIT — 100-400 ms of D1 for a common term with 100k-
+// 390k matches. The candidate limit bounds that; a query with no more
+// matches than the limit keeps the exact ranking.
+export const LANE_CANDIDATES = RANK_CONTRACT.laneCandidates;
+
+/**
+ * The keyword lane's SQL: `bm25()` over at most LANE_CANDIDATES raw matches
+ * (the first matches of the FTS scan; for a filtered query the first matches
+ * that pass the filter, joined before the candidate limit), then the top
+ * `depth` joined to documents_search (relaton-api-js#249, #402). The snippet
+ * of column 3 (other_titles) is the highlight when the match is in an
+ * other-language title (#369).
+ */
+export function keywordLaneSql(filterSql: string, depth: number): string {
+  return filterSql
+    ? `SELECT key, flavor, docid, title, year, doctype, status, hl_other
+       FROM (
+         SELECT s0.key AS key, s0.flavor AS flavor, s0.docid AS docid, s0.title AS title,
+                s0.year AS year, s0.doctype AS doctype, s0.status AS status,
+                bm25(documents_search_fts) AS score,
+                snippet(documents_search_fts, 3, '<mark>', '</mark>', '…', 12) AS hl_other
+         FROM documents_search_fts JOIN documents_search s0 ON s0.rowid = documents_search_fts.rowid
+         WHERE documents_search_fts MATCH ?${filterSql}
+         LIMIT ${LANE_CANDIDATES}
+       ) ORDER BY score LIMIT ${depth}`
+    : `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status, f.hl_other
+       FROM (
+         SELECT rid, score, hl_other FROM (
+           SELECT rowid AS rid, bm25(documents_search_fts) AS score,
+                  snippet(documents_search_fts, 3, '<mark>', '</mark>', '…', 12) AS hl_other
+           FROM documents_search_fts
+           WHERE documents_search_fts MATCH ?
+           LIMIT ${LANE_CANDIDATES}
+         ) ORDER BY score LIMIT ${depth}
+       ) f JOIN documents_search s ON s.rowid = f.rid
+       ORDER BY f.score`;
+}
+
+/**
+ * The trigram lane's SQL: the first `depth` matches of the trigram phrase in
+ * FTS match order, joined to documents_search. Highlights come from the
+ * display columns only (0 docid, 1 title): column 2 is the internal
+ * normalized key, never shown to a reader. There is no `ORDER BY rank`: FTS5
+ * rank initialises trigram term statistics over the whole index on every
+ * query (tens of ms even for a handful of rows) and scored every match
+ * before LIMIT for common terms (relaton-api-js#314, #402). A filter joins
+ * before the limit so the first `depth` filtered matches are kept.
+ */
+export function trigramLaneSql(filterSql: string, depth: number): string {
+  return filterSql
+    ? `SELECT key, flavor, docid, title, year, hl_docid, hl_title
+       FROM (
+         SELECT s0.key AS key, s0.flavor AS flavor, s0.docid AS docid, s0.title AS title, s0.year AS year,
+                snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
+                snippet(documents_search_trigram, 1, '<mark>', '</mark>', '…', 12) AS hl_title
+         FROM documents_search_trigram JOIN documents_search s0 ON s0.rowid = documents_search_trigram.rowid
+         WHERE documents_search_trigram MATCH ?${filterSql}
+         LIMIT ${depth}
+       )`
+    : `SELECT s.key, s.flavor, s.docid, s.title, s.year, f.hl_docid, f.hl_title
+       FROM (
+         SELECT rowid AS rid,
+                snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
+                snippet(documents_search_trigram, 1, '<mark>', '</mark>', '…', 12) AS hl_title
+         FROM documents_search_trigram
+         WHERE documents_search_trigram MATCH ?
+         LIMIT ${depth}
+       ) f JOIN documents_search s ON s.rowid = f.rid`;
+}
+
+/**
+ * The facet rows of a filtered search: the unfiltered keyword lane's top
+ * `depth` rows (the same bounded candidates, relaton-api-js#249, #402).
+ */
+export function keywordFacetSql(depth: number): string {
+  return `SELECT s.flavor, s.doctype, s.status FROM (
+            SELECT rid, score FROM (
+              SELECT rowid AS rid, bm25(documents_search_fts) AS score
+              FROM documents_search_fts
+              WHERE documents_search_fts MATCH ?
+              LIMIT ${LANE_CANDIDATES}
+            ) ORDER BY score LIMIT ${depth}
+          ) f JOIN documents_search s ON s.rowid = f.rid`;
+}
+
 export interface RankedParams {
   q: string;
   flavor?: string;
@@ -208,7 +295,7 @@ export interface RankedParams {
   year?: number | null;
   /** Only documents of this availability level (a flavour class, lib/availability). */
   availability?: Availability;
-  /** Default on; the lane still needs the AI + VECTORIZE bindings. */
+  /** Opt-in: only `true` runs the semantic lane; it needs the AI + VECTORIZE bindings. */
   semantic?: boolean;
   limit: number;
   offset: number;
@@ -284,63 +371,21 @@ export async function rankedSearch(
   const hasTrigram = q.length >= 3;
   const dims = ["flavor", "doctype", "status"] as const;
   const textOnly = buildWhere({ q }, {}, match.length > 0);
+  const filterS0 = filterClause(p, "s0");
 
   // Run all D1 lanes (keyword, trigram, facets) in one batch in parallel with
   // the batched identity lanes and optional semantic lane (relaton-api-js#214).
+  // Each lane scores or orders at most LANE_CANDIDATES matches
+  // (relaton-api-js#402).
   const batchStmts: D1PreparedStatement[] = [];
   const kwIdx = match
     ? batchStmts.push(
-        db.prepare(
-          // Rank inside the FTS subquery, then join only the top rows to
-          // read the output columns: joining the whole match set reads every
-          // matched documents_search row (relaton-api-js#249). A filter must
-          // apply before the lane's limit, so a filtered query keeps the
-          // plain join. The snippet of column 3 (other_titles) is the
-          // highlight when the match is in another-language title (#369).
-          filter.sql
-            ? `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status,
-                      snippet(documents_search_fts, 3, '<mark>', '</mark>', '…', 12) AS hl_other
-               FROM documents_search_fts f JOIN documents_search s ON s.rowid = f.rowid
-               WHERE documents_search_fts MATCH ?${filter.sql}
-               ORDER BY bm25(documents_search_fts) LIMIT ${depth}`
-            : `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status, f.hl_other
-               FROM (
-                 SELECT rowid, bm25(documents_search_fts) AS score,
-                        snippet(documents_search_fts, 3, '<mark>', '</mark>', '…', 12) AS hl_other
-                 FROM documents_search_fts
-                 WHERE documents_search_fts MATCH ?
-                 ORDER BY score LIMIT ${depth}
-               ) f JOIN documents_search s ON s.rowid = f.rowid
-               ORDER BY f.score`,
-        ).bind(match, ...(filter.sql ? filter.bind : [])),
+        db.prepare(keywordLaneSql(filterS0.sql, depth)).bind(match, ...(filter.sql ? filterS0.bind : [])),
       ) - 1
     : -1;
   const triIdx = hasTrigram
     ? batchStmts.push(
-        db.prepare(
-          // Highlights come from the display columns only (0 docid, 1 title):
-          // column 2 is the internal normalized key, never shown to a reader.
-          // As with the keyword lane, an unfiltered query ranks in the FTS
-          // subquery and joins only the top rows (relaton-api-js#249); a
-          // filter must apply before the lane's limit, so it joins first.
-          filter.sql
-            ? `SELECT s.key, s.flavor, s.docid, s.title, s.year,
-                      snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
-                      snippet(documents_search_trigram, 1, '<mark>', '</mark>', '…', 12) AS hl_title
-               FROM documents_search_trigram t JOIN documents_search s ON s.rowid = t.rowid
-               WHERE documents_search_trigram MATCH ?${filter.sql}
-               ORDER BY rank LIMIT ${depth}`
-            : `SELECT s.key, s.flavor, s.docid, s.title, s.year, f.hl_docid, f.hl_title
-               FROM (
-                 SELECT rowid AS rid, rank AS rnk,
-                        snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
-                        snippet(documents_search_trigram, 1, '<mark>', '</mark>', '…', 12) AS hl_title
-                 FROM documents_search_trigram
-                 WHERE documents_search_trigram MATCH ?
-                 ORDER BY rank LIMIT ${depth}
-               ) f JOIN documents_search s ON s.rowid = f.rid
-               ORDER BY f.rnk`,
-        ).bind(ftsPhrase(q), ...(filter.sql ? filter.bind : [])),
+        db.prepare(trigramLaneSql(filterS0.sql, depth)).bind(ftsPhrase(q), ...(filter.sql ? filterS0.bind : [])),
       ) - 1
     : -1;
   const facetStart = batchStmts.length;
@@ -350,18 +395,10 @@ export async function rankedSearch(
     // Facets count the keyword-lane hits (the unfiltered top `depth` rows),
     // not a scan of every match (relaton-api-js#249). Without filters the
     // keyword lane rows already are that list; a filtered query asks for
-    // the unfiltered hit list separately.
+    // the unfiltered hit list separately — the same bounded candidate query
+    // as the unfiltered keyword lane (relaton-api-js#402).
     if (filter.sql) {
-      facetIdx = batchStmts.push(
-        db.prepare(
-          `SELECT s.flavor, s.doctype, s.status FROM (
-             SELECT rowid, bm25(documents_search_fts) AS score
-             FROM documents_search_fts
-             WHERE documents_search_fts MATCH ?
-             ORDER BY score LIMIT ${depth}
-           ) f JOIN documents_search s ON s.rowid = f.rowid`,
-        ).bind(match),
-      ) - 1;
+      facetIdx = batchStmts.push(db.prepare(keywordFacetSql(depth)).bind(match)) - 1;
     }
   } else {
     for (const dim of dims) {
@@ -388,7 +425,7 @@ export async function rankedSearch(
     identifierCandidateRows(db, q, timings),
     db.batch(batchStmts),
     (async (): Promise<string[]> => {
-      if (!env || p.semantic === false) return [];
+      if (!env || p.semantic !== true) return [];
       const run = async (): Promise<string[]> => {
         const { semanticSearchV2 } = await import("./semantic");
         return (await semanticSearchV2(env, q, depth)).map((h) => h.key);

@@ -27,7 +27,7 @@ describe("search evaluation set", () => {
 
   for (const c of cases) {
     it(`hybrid: "${c.q}" has ${c.expect.join(", ")} in the top ${c.k}`, async () => {
-      const res = await rankedSearch(env.DB, await stubSemanticEnv(), { q: c.q, limit: c.k, offset: 0 });
+      const res = await rankedSearch(env.DB, await stubSemanticEnv(), { q: c.q, limit: c.k, offset: 0, semantic: true });
       expect(res.items.map((h) => h.key)).toEqual(expect.arrayContaining(c.expect));
     });
 

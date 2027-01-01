@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { compareHits, fuseLanes, RANK_CONTRACT } from "../src/lib/rank";
+import { keywordFacetSql, keywordLaneSql, LANE_CANDIDATES, trigramLaneSql } from "../src/lib/search2";
 
 // The rank contract (issue #179, docs/search-rank-contract.md) as a pure
 // function: identifier pin, weighted reciprocal-rank fusion, tie-breaks,
@@ -12,6 +13,31 @@ describe("RANK_CONTRACT", () => {
     expect(RANK_CONTRACT.weights).toEqual({ keyword: 1.0, trigram: 0.6, semantic: 0.8 });
     expect(RANK_CONTRACT.k).toBe(60);
     expect(RANK_CONTRACT.window).toBe(200);
+    expect(RANK_CONTRACT.laneCandidates).toBe(4000);
+  });
+});
+
+describe("the lane candidate bound (relaton-api-js#402)", () => {
+  it("pins the candidate limit to the contract", () => {
+    expect(LANE_CANDIDATES).toBe(RANK_CONTRACT.laneCandidates);
+  });
+
+  it("bounds the keyword lane's bm25 scoring for filtered and unfiltered queries", () => {
+    for (const filterSql of ["", " AND s0.flavor = ?"]) {
+      const sql = keywordLaneSql(filterSql, RANK_CONTRACT.depth);
+      expect(sql).toContain(`LIMIT ${LANE_CANDIDATES}`);
+      expect(sql).toContain(`) ORDER BY score LIMIT ${RANK_CONTRACT.depth}`);
+    }
+    expect(keywordFacetSql(RANK_CONTRACT.depth)).toContain(`LIMIT ${LANE_CANDIDATES}`);
+    expect(keywordFacetSql(RANK_CONTRACT.depth)).toContain(`ORDER BY score LIMIT ${RANK_CONTRACT.depth}`);
+  });
+
+  it("drops the trigram lane's rank sort and limits it to depth", () => {
+    for (const filterSql of ["", " AND s0.flavor = ?"]) {
+      const sql = trigramLaneSql(filterSql, RANK_CONTRACT.depth);
+      expect(sql).not.toMatch(/ORDER BY\s+rank/i);
+      expect(sql).toContain(`LIMIT ${RANK_CONTRACT.depth}`);
+    }
   });
 });
 

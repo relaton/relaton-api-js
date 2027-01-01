@@ -1,4 +1,4 @@
-# Search rank contract — v1.0.0
+# Search rank contract — v1.1.0
 
 `GET /v3/search` (issue #179, epic #175) returns documents in an order this
 document defines. The constants live in one module,
@@ -16,7 +16,7 @@ walks and exports. Use `/v3/search` when the order must mean relevance.
 | `flavor`, `doctype`, `status`, `year` | Exact filters. They apply to every lane, the identifier pin included. |
 | `limit` | 1–100, default 25. |
 | `cursor` | The opaque `next_cursor` of the previous page. |
-| `semantic` | `0`/`false` turns the semantic lane off. Default on. |
+| `semantic` | `1`/`true` turns the semantic lane on; `0`/`false` turns it off. Default off: the lane's Workers AI + Vectorize round trip does not fit the 200 ms budget, so it is opt-in (`?semantic=1`) and still capped by its own time limit when asked for. |
 
 ## The order
 
@@ -33,14 +33,25 @@ walks and exports. Use `/v3/search` when the order must mean relevance.
 
    | Lane | Source | Lane order | Weight |
    |---|---|---|---|
-   | `keyword` | FTS5 `documents_search_fts` (docid, title, abstract, other_titles — the titles in other languages), prefix-AND tokens | `bm25()` | 1.0 |
-   | `trigram` | FTS5 trigram `documents_search_trigram` (docid, title, norm), phrase-quoted, `q` of 3+ characters | FTS5 `rank` | 0.6 |
+   | `keyword` | FTS5 `documents_search_fts` (docid, title, abstract, other_titles — the titles in other languages), prefix-AND tokens | `bm25()` over at most `laneCandidates` = 4,000 matches | 1.0 |
+   | `trigram` | FTS5 trigram `documents_search_trigram` (docid, title, norm), phrase-quoted, `q` of 3+ characters | FTS5 match order (no rank sort; the first `depth` matches) | 0.6 |
    | `semantic` | Vectorize `relaton-records`, BGE base embeddings of docid + title + abstract | cosine | 0.8 |
 
    Only ranks fuse. Raw scores never do, because bm25, trigram rank and
    cosine are on different scales.
 
-   The keyword and trigram lanes apply the filters inside their queries.
+   **Lane candidates.** Each lane takes at most `laneCandidates` = 4,000 raw
+   FTS matches from the FTS scan before it scores or orders anything. FTS5's
+   `ORDER BY bm25()` / `ORDER BY rank` scores every match before `LIMIT`, which
+   for a common term (100k–390k matches) cost 100–400 ms of D1; the candidate
+   limit bounds it. A query with no more matches than the limit keeps the
+   exact `bm25()` order; a common term is ordered by `bm25()` within its
+   first 4,000 matches. The trigram lane has no `ORDER BY rank` (its rank
+   initialises term statistics over the whole trigram index on every query);
+   it returns the first `depth` matches in FTS match order.
+
+   The keyword and trigram lanes apply the filters inside their queries (a
+   filter applies before the lane's candidate limit and `depth` limit).
    The semantic lane cannot: Vectorize returns its top 100 for the whole
    census, and the filters then remove the neighbours that do not match.
    With a narrow filter, the semantic lane can therefore add few or no
@@ -56,15 +67,15 @@ walks and exports. Use `/v3/search` when the order must mean relevance.
 
 ```json
 {
-  "rank_contract": "1.0.0",
+  "rank_contract": "1.1.0",
   "q": "quality management",
-  "semantic": true,
+  "semantic": false,
   "items": [
     {
       "key": "ISO 9001:2015", "flavor": "iso", "docid": "ISO 9001:2015",
       "title": "Quality management systems — Requirements", "year": 2015,
       "score": 0.038573, "pinned": false,
-      "lanes": { "keyword": 1, "trigram": 2, "semantic": 4 },
+      "lanes": { "keyword": 1, "trigram": 2 },
       "highlight": "<mark>Quality management</mark> systems — Requirements",
       "api": "/v3/documents/ISO%209001%3A2015",
       "availability": "preview"
@@ -78,7 +89,8 @@ walks and exports. Use `/v3/search` when the order must mean relevance.
 - `lanes` gives the rank of the item in each lane that holds it, and the
   identifier tier when it is pinned. It explains the position of the item.
 - `highlight` is the matched text: the keyword lane's `other_titles` snippet when the match is in a title in another language (the matched words in `<mark>`; relaton-api-js#369), else the trigram lane's docid/title snippet when that lane matched.
-- `semantic` is `true` only when the semantic lane ran and answered. Without
+- `semantic` is `true` only when the semantic lane was asked for
+  (`?semantic=1`) and answered. The lane is off by default; without
   the AI and Vectorize bindings, or when they fail, the other lanes answer
   alone. This is never an error.
 - `facets` count the keyword-lane hits — the unfiltered top `depth` (100)
@@ -126,7 +138,9 @@ Change `RANK_CONTRACT`, this document and the evaluation set in one PR, and
 bump the version:
 
 - **patch**: a tie-break, depth or window change;
-- **minor**: a weight or `k` change;
+- **minor**: a weight or `k` change, or a lane candidate-limit / default change
+  that leaves the lane set and pin rule as they are (1.1.0: `laneCandidates`,
+  semantic lane opt-in);
 - **major**: a lane added or removed, or a change to the pin rule.
 
 A weight change must keep every evaluation case green. Add a case for the

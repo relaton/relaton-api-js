@@ -6,6 +6,7 @@ import { getDocumentWithExactRealizations, getRealization, getRealizationByDocid
 import { batchQueryOf, lookupDocumentsBatch, mapPool } from "../lib/batch_lookup";
 import { BatchDocumentsRequestSchema, BatchDocumentsResponseSchema } from "./batch_schema";
 import { AVAILABILITY_VALUES, accessLinksFor, availabilityFacet, availabilityOf } from "../lib/availability";
+import { aggregateFacetCells, readFacetCells } from "../lib/facet_cells";
 import {
   allPartsBaseOf,
   applyPublicationDateFilter,
@@ -635,6 +636,26 @@ v3Routes.openapi(facetsRoute, async (c) => {
         return c.json(await hit.json(), 200, headers);
       }
     } catch { /* cache unavailable in this runtime — answer from D1 */ }
+  }
+  // A `q`-less facet answer is served from the materialised facet cells
+  // (migration 0029, relaton-api-js#359): the cells of the filter aggregate
+  // to the same facets the group-bys below produce, reading a few thousand
+  // rows instead of the whole projection per dimension. A schema without the
+  // cells table falls through to the group-bys.
+  if (cacheable) {
+    const cells = await readFacetCells(c.env.DB, {
+      ...(q.flavor ? { flavor: q.flavor } : {}),
+      ...(q.year ? { year: q.year } : {}),
+      ...(q.doctype ? { doctype: q.doctype } : {}),
+    });
+    if (cells) {
+      const headers: Record<string, string> = { "Cache-Control": FACETS_CACHE, "X-Relaton-Cache": "miss" };
+      const res = c.json({ facets: aggregateFacetCells(cells) }, 200, headers);
+      try {
+        c.executionCtx.waitUntil(edge.put(cacheKey, res.clone()));
+      } catch { /* no execution context — skip caching */ }
+      return res;
+    }
   }
   const conditions: string[] = [];
   const binds: (string | number)[] = [];

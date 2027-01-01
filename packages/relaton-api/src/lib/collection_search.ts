@@ -141,6 +141,31 @@ function textMatchConditions(
 }
 
 /**
+ * The text conditions of a key-order walk query. For ASCII text of a trigram
+ * length or more, the trigram phrase match is the ASCII-folded substring test
+ * itself (the equivalence the dense-query scan already relies on), so the walk
+ * tests `instr(lower(...))` directly: the trigram subquery materializes its
+ * whole match set before the walk reads its first row (83,182 rowids for
+ * "standard", relaton-api-js#359). The other-language keyword lane stays a
+ * subquery — its match set is the keyword index's own. Non-ASCII text keeps
+ * the trigram lanes: lower() folds ASCII only.
+ */
+function walkTextConditions(
+  filters: CollectionTextFilters,
+  bind: (value: string | number) => string,
+  rid: string,
+): string[] {
+  const q = withoutControlCharacters(filters.q);
+  if (!isAscii(q) || [...q].length < TRIGRAM_LENGTH) return textMatchConditions(filters, bind, rid);
+  const lowered = q.toLowerCase();
+  const text = `(instr(lower(s.docid), ${bind(lowered)}) > 0 OR instr(lower(s.title), ${bind(lowered)}) > 0)`;
+  const other = otherTitlesMatch(q);
+  if (!other) return [text];
+  const otherLane = `+${rid} IN (SELECT rowid FROM documents_search_fts WHERE documents_search_fts MATCH ${bind(other)})`;
+  return [`(${text} OR ${otherLane})`];
+}
+
+/**
  * The key-ordered collection query for `/v3/documents?q=`. A `q` of three or
  * more characters goes through the trigram index on the primary docid and the
  * main title, and the keyword index on the titles in other languages
@@ -157,7 +182,7 @@ export function collectionTextQuery(filters: CollectionTextFilters): BoundQuery 
   if ([...withoutControlCharacters(filters.q)].length < TRIGRAM_LENGTH) {
     conditions.push(textCondition(filters.q, bind));
   } else {
-    conditions.push(...textMatchConditions(filters, bind, "s.rowid"));
+    conditions.push(...walkTextConditions(filters, bind, "s.rowid"));
   }
   if (filters.cursor) conditions.push(`s.key > ${bind(filters.cursor)}`);
   if (filters.flavor) conditions.push(`s.flavor = ${bind(filters.flavor)}`);
@@ -288,35 +313,36 @@ export function collectionRowidFetchQuery(rowids: number[], filters: CollectionT
 }
 
 /**
- * The bounded flavor-slice walk of a filtered text query (relaton-api-js#295):
- * the first `maxRows` rows of the flavor (after the cursor) in key order, with
- * the text conditions and the other filters applied to that window.
+ * The bounded walk of a filtered text query (relaton-api-js#295, #359): the
+ * first `maxRows` rows of the filter's key order (the flavor slice through
+ * idx_ds_flavor_key when a flavor is given, the whole key order otherwise),
+ * with the text conditions and the other filters applied to that window.
  *
- * While the term occurs in the flavor this walks a few thousand rows and
- * fills the page (the trigram match set is materialized once, as the
- * unfiltered key-order walk does); a term that is sparse or absent in the
- * flavor stops at the window. The caller checks whether the window held the
- * whole remaining slice (collectionFlavorWindowQuery): when it did, the short
+ * While the term occurs inside the window this walks a few thousand rows and
+ * fills the page (for ASCII text the walk tests the substring with instr, so
+ * the trigram match set is never materialized); a term that is sparse or
+ * absent stops at the window. The caller checks whether the window held the
+ * whole remaining slice (collectionScanWindowQuery): when it did, the short
  * page is exact; when it did not, collectionMatchQuery answers exactly from
  * the matches instead of reading the rest of the slice (the flavor-slice walk
  * read 184,860 rows for "corrosion" in ietf, which has no such document).
  */
 export function collectionFilteredScanQuery(filters: CollectionTextFilters, maxRows: number): BoundQuery {
-  const flavor = filters.flavor;
-  if (!flavor) throw new Error("collectionFilteredScanQuery needs a flavor filter");
   const binds: (string | number)[] = [];
   const bind = (value: string | number): string => `?${binds.push(value)}`;
-  const inner = [`flavor = ${bind(flavor)}`];
+  const inner: string[] = [];
+  if (filters.flavor) inner.push(`flavor = ${bind(filters.flavor)}`);
   if (filters.cursor) inner.push(`key > ${bind(filters.cursor)}`);
   const maxRowsBind = bind(maxRows);
-  const conditions = textMatchConditions(filters, bind, "s.rid");
+  const where = inner.length ? `WHERE ${inner.join(" AND ")} ` : "";
+  const conditions = walkTextConditions(filters, bind, "s.rid");
   if (filters.year) conditions.push(`s.year = ${bind(filters.year)}`);
   if (filters.doctype) conditions.push(`s.doctype = ${bind(filters.doctype)}`);
   if (filters.status) conditions.push(`s.status = ${bind(filters.status)}`);
   return {
     sql: `SELECT s.key, s.flavor, s.file, s.docid, s.title FROM (
        SELECT key, flavor, file, docid, title, year, doctype, status, rowid AS rid FROM documents_search
-       WHERE ${inner.join(" AND ")} ORDER BY key LIMIT ${maxRowsBind}
+       ${where}ORDER BY key LIMIT ${maxRowsBind}
      ) s
      WHERE ${conditions.join(" AND ")} ORDER BY s.key LIMIT ${bind(filters.limit + 1)}`,
     binds,
@@ -324,26 +350,24 @@ export function collectionFilteredScanQuery(filters: CollectionTextFilters, maxR
 }
 
 /**
- * Whether the flavor slice still has a row after the bounded window: the
- * (maxRows + 1)th row after the cursor. A covering index seek over
- * idx_ds_flavor_key; true means collectionFilteredScanQuery saw only a prefix
- * of the slice. Bound parameters: flavor, optional cursor, maxRows.
+ * Whether the walked slice still has a row after the bounded window: the
+ * (maxRows + 1)th row after the cursor, of the flavor slice when a flavor is
+ * given (a covering index seek over idx_ds_flavor_key) or of the whole key
+ * order. True means collectionFilteredScanQuery saw only a prefix of the
+ * slice. Bound parameters: optional flavor, optional cursor, maxRows.
  */
-export function collectionFlavorWindowQuery(
+export function collectionScanWindowQuery(
   filters: Pick<CollectionTextFilters, "flavor" | "cursor">,
   maxRows: number,
 ): BoundQuery {
-  const flavor = filters.flavor;
-  if (!flavor) throw new Error("collectionFlavorWindowQuery needs a flavor filter");
-  const binds: (string | number)[] = [flavor];
-  let where = "flavor = ?1";
-  if (filters.cursor) {
-    binds.push(filters.cursor);
-    where += ` AND key > ?${binds.length}`;
-  }
-  binds.push(maxRows);
+  const binds: (string | number)[] = [];
+  const bind = (value: string | number): string => `?${binds.push(value)}`;
+  const inner: string[] = [];
+  if (filters.flavor) inner.push(`flavor = ${bind(filters.flavor)}`);
+  if (filters.cursor) inner.push(`key > ${bind(filters.cursor)}`);
+  const where = inner.length ? `WHERE ${inner.join(" AND ")} ` : "";
   return {
-    sql: `SELECT 1 AS more FROM documents_search WHERE ${where} ORDER BY key LIMIT 1 OFFSET ?${binds.length}`,
+    sql: `SELECT 1 AS more FROM documents_search ${where}ORDER BY key LIMIT 1 OFFSET ${bind(maxRows)}`,
     binds,
   };
 }
@@ -435,13 +459,16 @@ export async function otherTitlesHighlights(
  *   rowids in chunks (one D1 batch), key-sorted per chunk and merged; no
  *   second MATCH runs.
  * - Very common terms (>=2001 hits, e.g. "ISO"): fall back to
- *   collectionTextQuery's +s.rowid key-order walk over both indexes.
- * - Very common terms with a flavor filter: a bounded walk of the flavor
- *   slice (collectionFilteredScanQuery, FILTERED_SCAN_ROWS) answers when the
- *   term occurs in the flavor; when the window does not fill the page and the
- *   slice continues, collectionMatchQuery reads the match set instead of the
- *   rest of the slice. Filters without a flavor (year, doctype, status) have
- *   no key-ordered index and go straight to collectionMatchQuery.
+ *   collectionTextQuery's key-order walk. For ASCII text the walk tests the
+ *   substring with instr (walkTextConditions) instead of materializing the
+ *   trigram match set, and the other-language lane is its keyword subquery.
+ * - Very common terms with filters: a bounded walk of the filter's key order
+ *   (collectionFilteredScanQuery, FILTERED_SCAN_ROWS) — the flavor slice
+ *   through idx_ds_flavor_key when a flavor is given, the whole key order
+ *   otherwise — answers when the term fills its page inside the window; when
+ *   the window does not fill the page and the slice continues,
+ *   collectionMatchQuery reads the match set instead of the rest of the
+ *   slice. Non-ASCII text without a flavor goes straight to the match set.
  */
 export async function searchCollectionByText(
   db: D1Database,
@@ -536,13 +563,18 @@ export async function searchCollectionByText(
   }
 
   if (hasFilters) {
-    if (filters.flavor) {
+    // A flavor filter walks the flavor's key slice; the year, doctype and
+    // status filters walk the whole key order. For ASCII text the walk tests
+    // the substring with instr, so a common term fills its page inside the
+    // window; non-ASCII text has no flavor-less walk (lower() folds ASCII
+    // only) and goes to the match set.
+    if (filters.flavor || isAscii(q)) {
       const walk = collectionFilteredScanQuery(filters, FILTERED_SCAN_ROWS);
       const found = await rowsOf(db.prepare(walk.sql).bind(...walk.binds));
       if (found.length > filters.limit) return found;
       // A short page is exact only when the window saw the whole remaining
       // slice; otherwise the rest of the slice is read through the matches.
-      const window = collectionFlavorWindowQuery(filters, FILTERED_SCAN_ROWS);
+      const window = collectionScanWindowQuery(filters, FILTERED_SCAN_ROWS);
       const beyond = await db.prepare(window.sql).bind(...window.binds).all<{ more?: number }>();
       timings?.d1(beyond);
       if (!(beyond.results ?? []).length) return found;

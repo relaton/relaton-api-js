@@ -222,7 +222,7 @@ describe("POST /v3/documents/batch answers remote-cache keys", () => {
   it("resolves ISBN spellings from the remote cache with matched_by remote", async () => {
     const { status, body } = await batch([`isbn:${ISBN13}`, `ISBN 0-306-40615-2`, "NOPE 1"]);
     expect(status).toBe(200);
-    expect(body.summary).toEqual({ total: 3, found: 2, not_found: 1 });
+    expect(body.summary).toEqual({ total: 3, found: 2, not_found: 1, errors: 0 });
     expect(body.results.map((r) => [r.query, r.status, r.key, r.flavor, r.matched_by])).toEqual([
       [`isbn:${ISBN13}`, "found", KEY.key, "isbn", "remote"],
       ["ISBN 0-306-40615-2", "found", KEY.key, "isbn", "remote"],

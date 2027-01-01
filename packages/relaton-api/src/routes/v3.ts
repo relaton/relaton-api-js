@@ -38,7 +38,8 @@ import { diffRecords, previousEdition, relationBetween, type DiffSide } from "..
 import { renderAtomFeed } from "../lib/atom";
 import { RANK_CONTRACT } from "../lib/rank";
 import { rankedSearch } from "../lib/search2";
-import { canFuzzyLaneAddRecords, collectionFuzzyQuery, ftsPhrase, otherTitlesHighlights, searchCollectionByText, textCondition } from "../lib/collection_search";
+import { canFuzzyLaneAddRecords, collectionFuzzyQuery, ftsPhrase, otherTitlesHighlights, searchCollectionByText } from "../lib/collection_search";
+import { FACET_DIMENSION_LIMIT, facetCountSql, type FacetDimension } from "../lib/facets";
 import { recordGrammarMiss } from "../lib/obs";
 import { datasetHorizon, horizonHeaders } from "../lib/dataset_horizon";
 import { readRemoteDocument, resolveRemoteKey, REMOTE_RETRY_AFTER_SECONDS, REMOTE_UNAVAILABLE_PROBLEM_TYPE } from "../remote/read";
@@ -636,28 +637,22 @@ v3Routes.openapi(facetsRoute, async (c) => {
       }
     } catch { /* cache unavailable in this runtime — answer from D1 */ }
   }
-  const conditions: string[] = [];
-  const binds: (string | number)[] = [];
-  const bind = (v: string | number): string => `?${binds.push(v)}`;
-  if (q.flavor) conditions.push(`flavor = ${bind(q.flavor)}`);
-  if (q.year) conditions.push(`year = ${bind(q.year)}`);
-  if (q.doctype) conditions.push(`doctype = ${bind(q.doctype)}`);
-  if (q.q) conditions.push(textCondition(q.q, bind, "documents_search"));
-  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  const withWhere = conditions.length ? `${where} AND` : "WHERE";
-  const facetStmt = (column: string) => c.env.DB.prepare(
-    `SELECT ${column} AS value, COUNT(*) AS n FROM documents_search ${withWhere} ${column} IS NOT NULL GROUP BY +${column} ORDER BY n DESC LIMIT 15`,
-  ).bind(...binds);
-  // The flavor facet is cut to 15, but the availability facet is a fold of
-  // every flavour present (a flavour class, lib/availability) — one group-by
-  // answers both. All four group-bys run in one D1 batch (relaton-api-js#384).
+  // The flavor facet is cut to FACET_DIMENSION_LIMIT, but the availability
+  // facet is a fold of every flavour present (a flavour class,
+  // lib/availability) — one group-by answers both. All four group-bys run in
+  // one D1 batch (relaton-api-js#384). Without a `q`, they read the
+  // materialised counts (migration 0029, relaton-api-js#359); with a `q`,
+  // the projection under the text condition (lib/facets).
+  const filters = { q: q.q, flavor: q.flavor, year: q.year, doctype: q.doctype };
+  const facetStmt = (column: FacetDimension, limit: number | null = FACET_DIMENSION_LIMIT) => {
+    const query = facetCountSql(filters, column, limit);
+    return c.env.DB.prepare(query.sql).bind(...query.binds);
+  };
   const [publisherRes, doctypeRes, yearsRes, flavorRes] = await c.env.DB.batch<{ value: string | number; n: number }>([
     facetStmt("publisher"),
     facetStmt("doctype"),
     facetStmt("year"),
-    c.env.DB.prepare(
-      `SELECT flavor AS value, COUNT(*) AS n FROM documents_search ${withWhere} flavor IS NOT NULL GROUP BY +flavor ORDER BY n DESC`,
-    ).bind(...binds),
+    facetStmt("flavor", null),
   ]);
   const publisher = publisherRes?.results ?? [];
   const doctype = doctypeRes?.results ?? [];
@@ -668,7 +663,7 @@ v3Routes.openapi(facetsRoute, async (c) => {
     facets: {
       publisher,
       doctype,
-      flavor: flavorCounts.slice(0, 15),
+      flavor: flavorCounts.slice(0, FACET_DIMENSION_LIMIT),
       year: years,
       availability: availabilityFacet(flavorCounts),
     },

@@ -10,6 +10,7 @@ import trigramSql from "../migrations/0013_documents_search_trigram.sql?raw";
 import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
+import facetCountsSql from "../migrations/0029_documents_search_facet_counts.sql?raw";
 import { splitSqlStatements } from "./split-sql";
 
 // API v3 (TODO.api/03) over storage v2: seeded through the ingest-v2 admin
@@ -55,7 +56,7 @@ async function seed() {
 }
 
 beforeAll(async () => {
-  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, otherTitlesFtsSql, dropV1Sql, trigramSql, realizationsSql, realizationsDigestSql, storeProtocolSql]) {
+  for (const sql of [schemaSql, storageV2Sql, searchV2Sql, otherTitlesSql, otherTitlesFtsSql, dropV1Sql, trigramSql, realizationsSql, realizationsDigestSql, storeProtocolSql, facetCountsSql]) {
     const statements = splitSqlStatements(sql);
     await env.DB.batch(statements.map((s) => env.DB.prepare(s)));
   }

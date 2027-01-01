@@ -222,7 +222,7 @@ describe("POST /v3/documents/batch answers remote-cache keys", () => {
   it("resolves ISBN spellings from the remote cache with matched_by remote", async () => {
     const { status, body } = await batch([`isbn:${ISBN13}`, `ISBN 0-306-40615-2`, "NOPE 1"]);
     expect(status).toBe(200);
-    expect(body.summary).toEqual({ total: 3, found: 2, not_found: 1, errors: 0 });
+    expect(body.summary).toEqual({ total: 3, found: 2, not_found: 1, deferred: 0, errors: 0 });
     expect(body.results.map((r) => [r.query, r.status, r.key, r.flavor, r.matched_by])).toEqual([
       [`isbn:${ISBN13}`, "found", KEY.key, "isbn", "remote"],
       ["ISBN 0-306-40615-2", "found", KEY.key, "isbn", "remote"],
@@ -247,6 +247,19 @@ describe("POST /v3/documents/batch answers remote-cache keys", () => {
     const foundFirst = first.body.results.filter((r) => r.status === "found").length;
     expect(foundFirst).toBe(REMOTE_BATCH_FETCH_MAX);
     expect(upstreamCalls).toHaveLength(REMOTE_BATCH_FETCH_MAX);
+    // The cold keys past the budget are deferred, not misses (relaton-api-js#407).
+    expect(first.body.results.slice(REMOTE_BATCH_FETCH_MAX)).toEqual(
+      unique.slice(REMOTE_BATCH_FETCH_MAX).map((isbn) => ({
+        query: `isbn:${isbn}`,
+        status: "deferred",
+        reason: "remote_fetch_budget",
+        retryable: true,
+      })),
+    );
+    expect(first.body.summary).toEqual({
+      total: unique.length, found: REMOTE_BATCH_FETCH_MAX, not_found: 0,
+      deferred: unique.length - REMOTE_BATCH_FETCH_MAX, errors: 0,
+    });
 
     // The same request again: the cached keys answer without an upstream call
     // and the budget now reaches the remaining cold keys.
@@ -254,6 +267,48 @@ describe("POST /v3/documents/batch answers remote-cache keys", () => {
     const second = await batch(queries);
     expect(second.body.results.every((r) => r.status === "found")).toBe(true);
     expect(upstreamCalls).toHaveLength(unique.length - REMOTE_BATCH_FETCH_MAX);
+    expect(second.body.summary).toEqual({ total: unique.length, found: unique.length, not_found: 0, deferred: 0, errors: 0 });
+  });
+
+  it("marks only the cold keys past the budget deferred; a stored negative stays not_found (relaton-api-js#407)", async () => {
+    // Twelve cold ISBNs: 8 fetched, 4 deferred; retrying answers the next 4.
+    const twelve = Array.from({ length: REMOTE_BATCH_FETCH_MAX + 4 }, (_, i) => isbn13For(`9780306406${String(i).padStart(2, "0")}`));
+    responder = (url) => {
+      const isbn = /isbn\/(\d{13})\.json$/.exec(url)?.[1];
+      return json({ records: { "/books/OL1M": { ...VOLUME, details: { bib_key: `ISBN:${isbn}` } } } });
+    };
+    const queries = twelve.map((isbn) => `isbn:${isbn}`);
+    const first = await batch(queries);
+    expect(first.body.results.slice(0, 8).map((r) => r.status)).toEqual(Array(8).fill("found"));
+    expect(first.body.results.slice(8).map((r) => r.status)).toEqual(Array(4).fill("deferred"));
+    expect(first.body.summary).toEqual({ total: 12, found: 8, not_found: 0, deferred: 4, errors: 0 });
+    expect(upstreamCalls).toHaveLength(8);
+
+    upstreamCalls = [];
+    const retry = await batch(queries);
+    expect(retry.body.results.map((r) => r.status)).toEqual(Array(12).fill("found"));
+    expect(retry.body.summary).toEqual({ total: 12, found: 12, not_found: 0, deferred: 0, errors: 0 });
+    // The retry fetched only the four deferred keys: the first eight were stored.
+    expect(upstreamCalls).toHaveLength(4);
+
+    // A source-confirmed negative entry is a checked answer, not a cold key:
+    // it stays not_found even when it sorts past the budget.
+    await env.DB.prepare("DELETE FROM remote_cache").run();
+    const negative = isbn13For("978030640699");
+    responder = (url) => (url.includes(`/isbn/${negative}.json`) ? json({ records: {} }) : json({}));
+    const seed = await batch([`isbn:${negative}`]);
+    expect(seed.body.results[0]).toEqual({ query: `isbn:${negative}`, status: "not_found" });
+    upstreamCalls = [];
+    responder = (url) => {
+      const isbn = /isbn\/(\d{13})\.json$/.exec(url)?.[1];
+      return json({ records: { "/books/OL1M": { ...VOLUME, details: { bib_key: `ISBN:${isbn}` } } } });
+    };
+    const cold = Array.from({ length: 8 }, (_, i) => isbn13For(`9780306406${String(i + 20).padStart(2, "0")}`));
+    const mixed = await batch([...cold.map((isbn) => `isbn:${isbn}`), `isbn:${negative}`]);
+    expect(mixed.body.results.slice(0, 8).map((r) => r.status)).toEqual(Array(8).fill("found"));
+    expect(mixed.body.results[8]).toEqual({ query: `isbn:${negative}`, status: "not_found" });
+    expect(mixed.body.summary).toEqual({ total: 9, found: 8, not_found: 1, deferred: 0, errors: 0 });
+    expect(upstreamCalls).toHaveLength(8);
   });
 
   it("answers a remote key only when its namespace is allowlisted", async () => {
@@ -285,5 +340,70 @@ describe("GraphQL answers remote-cache keys", () => {
     const off = await gql(`{ document(key: "isbn:9780306406157") { key } }`, { REMOTE_CACHE_NAMESPACES: "doi" });
     expect(off.data!.document).toBeNull();
     expect(upstreamCalls).toEqual([]);
+  });
+});
+
+
+describe("GraphQL documentsByKeysStatus marks deferred remote keys (relaton-api-js#407)", () => {
+  it("answers 8 cold ISBNs and marks the rest deferred; a retry answers them", async () => {
+    const unique = Array.from({ length: REMOTE_BATCH_FETCH_MAX + 2 }, (_, i) => isbn13For(`97803064063${i}`));
+    responder = (url) => {
+      const isbn = /isbn\/(\d{13})\.json$/.exec(url)?.[1];
+      return json({ records: { "/books/OL1M": { ...VOLUME, details: { bib_key: `ISBN:${isbn}` } } } });
+    };
+    const keys = [...unique.map((isbn) => `isbn:${isbn}`), "NOPE 1"];
+    const query = `query($keys: [ID!]!) {
+      documentsByKeysStatus(keys: $keys) { key status deferred retryable reason item { key flavor } }
+      documentsByKeys(keys: $keys) { key }
+    }`;
+    const res = await app.request(`${ORIGIN}/graphql`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query, variables: { keys } }),
+    }, envWith(ON));
+    const body = await res.json<{ data?: Record<string, any>; errors?: unknown }>();
+    expect(body.errors).toBeUndefined();
+    const statuses = body.data!.documentsByKeysStatus as Record<string, unknown>[];
+    expect(statuses.slice(0, REMOTE_BATCH_FETCH_MAX).map((s) => [s.status, s.deferred, s.retryable])).toEqual(
+      Array(REMOTE_BATCH_FETCH_MAX).fill(["found", false, false]),
+    );
+    expect(statuses.slice(0, REMOTE_BATCH_FETCH_MAX).map((s) => (s.item as { flavor: string }).flavor)).toEqual(
+      Array(REMOTE_BATCH_FETCH_MAX).fill("isbn"),
+    );
+    expect(statuses.slice(REMOTE_BATCH_FETCH_MAX, REMOTE_BATCH_FETCH_MAX + 2)).toEqual(
+      unique.slice(REMOTE_BATCH_FETCH_MAX).map((isbn) => ({
+        key: `isbn:${isbn}`,
+        status: "deferred",
+        deferred: true,
+        retryable: true,
+        reason: "remote_fetch_budget",
+        item: null,
+      })),
+    );
+    expect(statuses[REMOTE_BATCH_FETCH_MAX + 2]).toEqual({
+      key: "NOPE 1", status: "not_found", deferred: false, retryable: false, reason: null, item: null,
+    });
+    // documentsByKeys keeps the list-of-items shape: null for deferred and miss.
+    expect((body.data!.documentsByKeys as unknown[]).slice(REMOTE_BATCH_FETCH_MAX).every((x) => x === null)).toBe(true);
+    expect(upstreamCalls).toHaveLength(REMOTE_BATCH_FETCH_MAX);
+
+    upstreamCalls = [];
+    const retry = await app.request(`${ORIGIN}/graphql`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: `query($keys: [ID!]!) { documentsByKeysStatus(keys: $keys) { key status deferred } }`, variables: { keys } }),
+    }, envWith(ON));
+    const retryBody = await retry.json<{ data?: Record<string, any> }>();
+    const retried = retryBody.data!.documentsByKeysStatus as Record<string, unknown>[];
+    expect(retried.slice(0, REMOTE_BATCH_FETCH_MAX + 2).map((s) => s.status)).toEqual(Array(REMOTE_BATCH_FETCH_MAX + 2).fill("found"));
+    expect(retried[REMOTE_BATCH_FETCH_MAX + 2]).toEqual({ key: "NOPE 1", status: "not_found", deferred: false });
+    expect(upstreamCalls).toHaveLength(2);
+  });
+
+  it("caps documentsByKeysStatus at 100 keys", async () => {
+    const keys = Array.from({ length: 101 }, (_, i) => `"NOPE ${i}"`).join(", ");
+    const res = await gql(`{ documentsByKeysStatus(keys: [${keys}]) { key } }`, ON);
+    expect(res.errors?.[0]?.message).toContain("at most 100 keys");
+    expect(res.data ?? null).toBeNull();
   });
 });

@@ -479,19 +479,46 @@ export async function lookupDocumentsBatch(
   // Stage 2: the undated lane for the queries the identity lanes missed —
   // only an identifier with no edition year of its own enters it.
   const missed = laneQueries.map((query, i) => (picked[i] || !query ? -1 : i)).filter((i) => i >= 0);
+  // The lane positions of the misses whose all-parts lane token has rows in
+  // the projection (GET's miss fallback: a bare family code answers its
+  // aggregate). One batch of probes for every miss replaces a query per miss.
+  const familyPositions = new Set<number>();
   if (missed.length) {
     const candidates: { index: number; lanes: string[] }[] = [];
+    const allPartsByIndex = new Map<number, string[]>();
+    const allPartsTokens = new Set<string>();
     for (const index of missed) {
       const query = laneQueries[index]!;
-      let lanes: string[] = [];
+      let probe;
       try {
-        const parsed = await parseId(query, undefined);
-        if (!parsed.ok || editionYearOf(parsed.id) != null) continue;
-        lanes = (await lanesFor(query, null)).undated;
+        probe = await lanesFor(query, null);
       } catch {
         continue;
       }
-      if (lanes.length) candidates.push({ index, lanes });
+      if (probe.allParts.length) {
+        allPartsByIndex.set(index, probe.allParts);
+        for (const token of probe.allParts) allPartsTokens.add(token);
+      }
+      let undatedEligible = false;
+      try {
+        const parsed = await parseId(query, undefined);
+        undatedEligible = parsed.ok && editionYearOf(parsed.id) == null;
+      } catch {
+        // Not an undated identifier query.
+      }
+      if (undatedEligible && probe.undated.length) candidates.push({ index, lanes: probe.undated });
+    }
+    if (allPartsTokens.size) {
+      const probeStmts = chunks([...allPartsTokens], IN_CHUNK).map((chunk) =>
+        db.prepare(`SELECT DISTINCT allparts_norm AS lane FROM documents_search WHERE allparts_norm IN (${marks(chunk.length)})`)
+          .bind(...chunk));
+      const probeRes = await db.batch<{ lane: string }>(probeStmts);
+      const present = new Set(probeRes.flatMap((res) => res.results ?? []).map((row) => row.lane));
+      if (present.size) {
+        for (const [index, tokens] of allPartsByIndex) {
+          if (tokens.some((token) => present.has(token))) familyPositions.add(index);
+        }
+      }
     }
     if (candidates.length) {
       const laneTokens = [...new Set(candidates.flatMap((candidate) => candidate.lanes))];
@@ -534,11 +561,18 @@ export async function lookupDocumentsBatch(
     const match = picked[laneIndex];
     if (!match) {
       // GET's miss fallback: a bare code of an all-parts family (GB/T 15843)
-      // answers as its family aggregate.
-      const aggregate = await resolveAllPartsDocument(db, query, bucket, { flavorHint: item.flavor });
-      results[resultIndex] = aggregate
-        ? { status: "found", query: item.query, matchedBy: "all_parts", doc: aggregate, allParts: true }
-        : { status: "not_found", query: item.query };
+      // answers as its family aggregate — only for a miss whose all-parts
+      // lane token matched a row in the probe above.
+      if (familyPositions.has(laneIndex)) {
+        const aggregate = await resolveAllPartsDocument(db, query, bucket, { flavorHint: item.flavor });
+        if (aggregate) {
+          results[resultIndex] = {
+            status: "found", query: item.query, matchedBy: "all_parts", doc: aggregate, allParts: true,
+          };
+          return;
+        }
+      }
+      results[resultIndex] = { status: "not_found", query: item.query };
       return;
     }
     let doc = docs.get(docKeyOf(match.row));

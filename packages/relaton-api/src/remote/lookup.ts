@@ -1,4 +1,5 @@
-// Remote-cache lookups for the batch and GraphQL surfaces (relaton-api-js#308).
+// Remote-cache lookups for the batch and GraphQL surfaces (relaton-api-js#308,
+// #407).
 //
 // POST /v3/documents/batch and the GraphQL document loader resolve dataset
 // documents through the PUBID-aware batch lookup; a query the dataset misses
@@ -9,11 +10,17 @@
 // order — the upstream is paced (lib/remote/upstream) and one fan-out
 // request must not turn into a burst against it. A cached key never spends
 // that budget.
+//
+// The cold keys past the budget are DEFERRED, not misses: the result names
+// their spellings so the caller can mark them retryable — a retry finds the
+// fetched keys stored (they answer without spending the budget) and the
+// budget reaches the deferred ones. A stored negative entry or an
+// upstream-confirmed miss is a settled not-found and is never deferred.
 
 import type { Env } from "../env";
 import type { PhaseTimings } from "../lib/timing";
 import { canonicalizeRemoteKey } from "./keys";
-import { readRemoteItem, type RemoteItemDocument } from "./read";
+import { readRemoteItemState, type RemoteItemDocument } from "./read";
 
 /** At most this many cold remote keys of one fan-out request reach the upstream. */
 export const REMOTE_BATCH_FETCH_MAX = 8;
@@ -26,17 +33,30 @@ export interface RemoteLookupOptions {
   timings?: PhaseTimings;
 }
 
+export interface RemoteLookupResult {
+  /** The query spellings (trimmed, as given) that answered: stored entries and the keys fetched within the budget. */
+  docs: Map<string, RemoteItemDocument>;
+  /**
+   * The query spellings (trimmed, as given) whose remote key is cold and was
+   * left for a later request by the fetch budget: the upstream was not asked,
+   * so the answer is unknown rather than not found.
+   */
+  deferred: Set<string>;
+}
+
 /**
  * Resolve the remote-cache queries among `queries`: a map from the query (as
- * given, trimmed) to its item. Queries that are not remote keys are skipped;
- * several spellings of one identity resolve once.
+ * given, trimmed) to its item, and the spellings the fetch budget deferred.
+ * Queries that are not remote keys are skipped; several spellings of one
+ * identity resolve once.
  */
 export async function lookupRemoteDocuments(
   env: Env,
   queries: string[],
   opts: RemoteLookupOptions = {},
-): Promise<Map<string, RemoteItemDocument>> {
+): Promise<RemoteLookupResult> {
   const out = new Map<string, RemoteItemDocument>();
+  const deferred = new Set<string>();
   const maxFetch = opts.maxFetch ?? REMOTE_BATCH_FETCH_MAX;
   const spellings = new Map<string, string[]>();
   const order: string[] = [];
@@ -53,26 +73,46 @@ export async function lookupRemoteDocuments(
       order.push(remote.key);
     }
   }
-  if (!order.length) return out;
+  if (!order.length) return { docs: out, deferred };
 
   const base = {
     now: opts.now ?? (() => Date.now()),
     ...(opts.waitUntil ? { waitUntil: opts.waitUntil } : {}),
     ...(opts.timings ? { timings: opts.timings } : {}),
   };
-  // Pass 1: the stored entries only (no upstream, no write).
-  const stored = await Promise.all(order.map((remoteKey) => readRemoteItem(env, remoteKey, { ...base, fetchOnMiss: false })));
-  const docs = new Map<string, RemoteItemDocument | null>(order.map((remoteKey, i) => [remoteKey, stored[i] ?? null] as const));
-  // Pass 2: the first cold keys, in request order, within the fetch budget.
-  const cold = order.filter((remoteKey) => docs.get(remoteKey) === null).slice(0, Math.max(0, maxFetch));
+  // Pass 1: the stored entries only (no upstream, no write). A key with no
+  // current stored answer is cold; a stored negative or an unresolvable key is
+  // settled (not_found) and never reaches pass 2.
+  const stored = await Promise.all(order.map((remoteKey) => readRemoteItemState(env, remoteKey, { ...base, fetchOnMiss: false })));
+  const docs = new Map<string, RemoteItemDocument | null>();
+  const coldCandidates: string[] = [];
+  order.forEach((remoteKey, i) => {
+    const state = stored[i]!;
+    if (state.kind === "item") {
+      docs.set(remoteKey, state.item);
+      return;
+    }
+    docs.set(remoteKey, null);
+    if (state.kind === "cold") coldCandidates.push(remoteKey);
+  });
+  // Pass 2: the first cold keys, in request order, within the fetch budget;
+  // the cold keys past it are deferred.
+  const cold = coldCandidates.slice(0, Math.max(0, maxFetch));
+  const deferredKeys = new Set(coldCandidates.slice(cold.length));
   if (cold.length) {
-    const fetched = await Promise.all(cold.map((remoteKey) => readRemoteItem(env, remoteKey, { ...base, fetchOnMiss: true })));
-    cold.forEach((remoteKey, i) => docs.set(remoteKey, fetched[i] ?? null));
+    const fetched = await Promise.all(cold.map((remoteKey) => readRemoteItemState(env, remoteKey, { ...base, fetchOnMiss: true })));
+    cold.forEach((remoteKey, i) => {
+      const state = fetched[i]!;
+      docs.set(remoteKey, state.kind === "item" ? state.item : null);
+    });
   }
   for (const remoteKey of order) {
     const doc = docs.get(remoteKey);
-    if (!doc) continue;
-    for (const query of spellings.get(remoteKey) ?? []) out.set(query, doc);
+    if (doc) {
+      for (const query of spellings.get(remoteKey) ?? []) out.set(query, doc);
+    } else if (deferredKeys.has(remoteKey)) {
+      for (const query of spellings.get(remoteKey) ?? []) deferred.add(query);
+    }
   }
-  return out;
+  return { docs: out, deferred };
 }

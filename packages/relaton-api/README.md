@@ -17,8 +17,10 @@ W3C, 3GPP, …).
   (key-ordered cursor paging with filters), `POST /v3/documents/batch` (up to
   100 identifiers or keys resolved in one request, one result per query in
   order, per-query `flavor` / `publication_date_before` / `publication_date_after` /
-  `all_parts` options matching `GET /v3/documents/{key}`, optional `format` and
-  JSON `select` projection),
+  `all_parts` options matching `GET /v3/documents/{key}`, optional `format`,
+  JSON `select` projection and `access: true` for GET's `access` links; a cold
+  remote-cache key past the per-request fetch budget answers `status: "deferred"`,
+  not `not_found`),
   `/v3/documents/keys` (every key
   of a flavor in large pages, with its `doc_count`), `/v3/resolve` (identifier string
   → pubid parse + ranked candidate keys; types `ResolveResponse` /
@@ -33,7 +35,9 @@ W3C, 3GPP, …).
   `unmodeled` (undeclared or shape-mismatched stored properties — lossless),
   opt-in `xml`, and `relation { target item }` traversal.
   `documentsByKeys(keys: [ID!]!)` resolves up to 100 identifiers or keys in
-  one operation (results aligned with the input), and per-request batching
+  one operation (results aligned with the input), `documentsByKeysStatus(keys)`
+  reports each key's `found` / `not_found` / `deferred` status (a cold remote
+  key past the fetch budget is `deferred`, retryable), and per-request batching
   fetches the documents of one operation in a single D1 batch.
 - **MCP** — read-only server at `/mcp` (relaton_search / relaton_fetch /
   relaton_cite / relaton_create_record / relaton_verify).

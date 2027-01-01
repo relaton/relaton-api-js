@@ -1,6 +1,6 @@
 {
  "name": "relaton-api contract fixtures",
- "version": "2.4.2",
+ "version": "2.4.3",
  "description": "Executable contract (TODO.api/12), v3-only since the /api/v1 cutover: every fixture is a GET against a base URL, unless it names a `method` (a `body` is sent as JSON). Assertions are the stable contract surface only \u2014 status, headers, and pinned identifiers \u2014 never titles or dates, which drift with the datasets.",
  "baseUrlEnv": "RELATON_API_BASE_URL",
  "fixtures": [
@@ -528,6 +528,51 @@
      "summary.found": "4",
      "summary.not_found": "0",
      "summary.errors": "1"
+    }
+   }
+  },
+  {
+   "name": "batch: the summary carries deferred and errors counts; access links are opt-in",
+   "path": "/v3/documents/batch",
+   "method": "POST",
+   "body": {
+    "queries": [
+     "ISO 9001:2015",
+     "NOPE 999"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "json": {
+     "summary.total": "2",
+     "summary.found": "1",
+     "summary.not_found": "1",
+     "summary.deferred": "0",
+     "summary.errors": "0",
+     "results.0.access": "undefined",
+     "results.0.key": "ISO 9001:2015"
+    }
+   }
+  },
+  {
+   "name": "batch: access: true returns GET's access links",
+   "path": "/v3/documents/batch",
+   "method": "POST",
+   "body": {
+    "queries": [
+     "ISO 9001:2015"
+    ],
+    "access": true
+   },
+   "expect": {
+    "status": 200,
+    "contentType": "application/json",
+    "json": {
+     "results.0.access.0.role": "publisher",
+     "results.0.access.0.flavor": "iso",
+     "results.0.access.0.key": "ISO 9001:2015",
+     "results.0.access.2.role": "preview"
     }
    }
   }

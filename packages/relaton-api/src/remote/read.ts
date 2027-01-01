@@ -583,18 +583,28 @@ export interface RemoteItemDocument {
 }
 
 /**
- * Resolve a remote key to its item JSON — the JSON representation the
- * document route serves — or null when the key is not a remote key of an
- * enabled namespace, the upstream confirms a miss, or (with `fetchOnMiss:
- * false`) no fresh or stale entry is stored.
+ * The state of one remote key for a fan-out lookup (lib/remote/lookup):
+ * - item: answered from a stored entry or a miss fetch;
+ * - miss: a settled not-found — a stored negative entry, the upstream
+ *   confirming no such record, or a key no enabled remote namespace claims;
+ * - cold: a remote key of an enabled namespace with no current stored entry
+ *   on a serve-only call (`fetchOnMiss: false`) — the key an upstream fetch
+ *   would answer;
+ * - unavailable: the upstream could not answer and nothing was stored.
  */
-export async function readRemoteItem(
+export type RemoteItemState =
+  | { kind: "item"; item: RemoteItemDocument }
+  | { kind: "miss" }
+  | { kind: "cold" }
+  | { kind: "unavailable" };
+
+export async function readRemoteItemState(
   env: Env,
   keyText: string,
   opts: { fetchOnMiss?: boolean; now?: () => number; waitUntil?: (promise: Promise<unknown>) => void; timings?: PhaseTimings } = {},
-): Promise<RemoteItemDocument | null> {
+): Promise<RemoteItemState> {
   const resolved = await resolveRemoteKey(env, keyText);
-  if (!resolved) return null;
+  if (!resolved) return { kind: "miss" };
   const now = opts.now ?? (() => Date.now());
   const outcome = await readRemoteDocument({
     env,
@@ -607,19 +617,46 @@ export async function readRemoteItem(
     ...(opts.waitUntil ? { waitUntil: opts.waitUntil } : {}),
     ...(opts.timings ? { timings: opts.timings } : {}),
   });
-  if (outcome.kind !== "document" || outcome.status !== 200 || outcome.body === null) return null;
-  let data: unknown;
-  try {
-    data = JSON.parse(outcome.body);
-  } catch {
-    return null;
+  if (outcome.kind === "document") {
+    if (outcome.status !== 200 || outcome.body === null) return { kind: "miss" };
+    let data: unknown;
+    try {
+      data = JSON.parse(outcome.body);
+    } catch {
+      return { kind: "miss" };
+    }
+    if (data === null || typeof data !== "object" || Array.isArray(data)) return { kind: "miss" };
+    return {
+      kind: "item",
+      item: {
+        key: resolved.key.key,
+        flavor: resolved.adapter.flavorOf(resolved.key.identifier),
+        data: data as Record<string, unknown>,
+        indexedAt: new Date(now()).toISOString(),
+        cache: outcome.cache,
+      },
+    };
   }
-  if (data === null || typeof data !== "object" || Array.isArray(data)) return null;
-  return {
-    key: resolved.key.key,
-    flavor: resolved.adapter.flavorOf(resolved.key.identifier),
-    data: data as Record<string, unknown>,
-    indexedAt: new Date(now()).toISOString(),
-    cache: outcome.cache,
-  };
+  if (outcome.kind === "not_applicable") {
+    // The key resolved (an enabled namespace), the representation is JSON and
+    // no flavor is asked, so the only not_applicable left is a serve-only
+    // call with no current stored answer: the key is cold.
+    return opts.fetchOnMiss === false ? { kind: "cold" } : { kind: "miss" };
+  }
+  if (outcome.kind === "unavailable") return { kind: "unavailable" };
+  return { kind: "miss" };
+}
+
+/**
+ * Resolve a remote key to its item JSON — the JSON representation the
+ * document route serves — or null when it is not answered (see
+ * readRemoteItemState).
+ */
+export async function readRemoteItem(
+  env: Env,
+  keyText: string,
+  opts: { fetchOnMiss?: boolean; now?: () => number; waitUntil?: (promise: Promise<unknown>) => void; timings?: PhaseTimings } = {},
+): Promise<RemoteItemDocument | null> {
+  const state = await readRemoteItemState(env, keyText, opts);
+  return state.kind === "item" ? state.item : null;
 }

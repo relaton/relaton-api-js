@@ -12,7 +12,16 @@ import realizationsSql from "../migrations/0018_document_realizations.sql?raw";
 import realizationsDigestSql from "../migrations/0026_document_realizations_digest.sql?raw";
 import storeProtocolSql from "../migrations/0020_store_protocol.sql?raw";
 import { splitSqlStatements } from "./split-sql";
-import { isSecondaryRealization, primaryPublisherFlavor, workBaseAndYear } from "../src/lib/realizations";
+import {
+  isSecondaryRealization,
+  pageRealizationFlavorsByKey,
+  primaryPublisherFlavor,
+  realizationFlavorsColumn,
+  realizationFlavorsOf,
+  workBaseAndYear,
+} from "../src/lib/realizations";
+import { keywordLaneSql, trigramLaneSql } from "../src/lib/search2";
+import { PhaseTimings } from "../src/lib/timing";
 
 function auth(init: RequestInit = {}): RequestInit {
   const token = (env as unknown as { ADMIN_TOKEN?: string }).ADMIN_TOKEN;
@@ -358,5 +367,81 @@ describe("One Work, multiple publisher realizations (#241)", () => {
     const resolveBody = await resolveRes.json<{ candidates: { key: string; realizations?: string[] }[] }>();
     const dir2 = resolveBody.candidates.find((c) => c.key === "ISO/IEC DIR 2");
     expect(dir2?.realizations).toEqual(["iso", "iec"]);
+
+    const searchRes = await SELF.fetch("http://localhost/v3/search?q=ISO%2FIEC%20DIR%202");
+    expect(searchRes.status).toBe(200);
+    const searchBody = await searchRes.json<{ items: { key: string; flavor: string; realizations?: string[] }[] }>();
+    const searchDir2 = searchBody.items.find((c) => c.key === "ISO/IEC DIR 2");
+    expect(searchDir2?.realizations).toEqual(["iso", "iec"]);
+  });
+});
+
+describe("pageRealizationFlavorsByKey: the /v3/search realization fold (relaton-api-js#359)", () => {
+  // The lane statements carry each candidate row's stored realization
+  // flavours (realizationFlavorsColumn) in the same wave as the row, so the
+  // page lookup only queries D1 for a co-published Work key's cross-dataset
+  // siblings or for a key whose row did not carry the column.
+  const rowsRead = async (run: (timings: PhaseTimings) => Promise<unknown>): Promise<{ rows: number; timings: PhaseTimings }> => {
+    const timings = new PhaseTimings();
+    await run(timings);
+    return { rows: timings.totals().rowsRead, timings };
+  };
+
+  it("answers a page of ordinary keys from the prefetched flavours alone", async () => {
+    const { rows } = await rowsRead(() => pageRealizationFlavorsByKey(
+      env.DB,
+      [{ key: "XSF P1", flavor: "xsf" }],
+      new Map([["XSF P1", "xsf"]]),
+    ));
+    expect(rows).toBe(0);
+  });
+
+  it("returns the prefetched multi-flavour list primary first", async () => {
+    const out = await pageRealizationFlavorsByKey(
+      env.DB,
+      [{ key: "XSF P2", flavor: "iso" }],
+      new Map([["XSF P2", "bsi,iec,iso"]]),
+    );
+    expect(out.get("XSF P2")).toEqual(["iso", "bsi", "iec"]);
+  });
+
+  it("returns only keys with more than one realization", async () => {
+    const out = await pageRealizationFlavorsByKey(
+      env.DB,
+      [{ key: "XSF P3", flavor: "xsf" }, { key: "XSF P4", flavor: "xsf" }],
+      new Map<string, string | null>([["XSF P3", "xsf"], ["XSF P4", null]]),
+    );
+    expect(out.size).toBe(0);
+  });
+
+  it("falls back to the exact document_realizations lookup for a key whose row did not carry the column", async () => {
+    const prefetched = new Map<string, string | null | undefined>([["ISO/IEC 27001:2013", undefined]]);
+    const timings = new PhaseTimings();
+    const out = await pageRealizationFlavorsByKey(env.DB, [{ key: "ISO/IEC 27001:2013", flavor: "iso" }], prefetched, timings);
+    expect(out.get("ISO/IEC 27001:2013")).toEqual(["iso", "bsi", "iec"]);
+    expect(timings.totals().rowsRead).toBeGreaterThan(0);
+  });
+
+  it("looks up cross-dataset siblings only for co-published Work keys", async () => {
+    const prefetched = new Map<string, string | null | undefined>([["ISO/IEC DIR 2", null]]);
+    const timings = new PhaseTimings();
+    const out = await pageRealizationFlavorsByKey(env.DB, [{ key: "ISO/IEC DIR 2", flavor: "iso" }], prefetched, timings);
+    expect(out.get("ISO/IEC DIR 2")).toEqual(["iso", "iec"]);
+    expect(timings.totals().rowsRead).toBeGreaterThan(0);
+  });
+
+  it("reads the stored realization flavours in every search lane statement", () => {
+    for (const sql of [
+      keywordLaneSql("", 100),
+      keywordLaneSql(" AND s0.flavor = ?", 100),
+      trigramLaneSql("", 100),
+      trigramLaneSql(" AND s0.flavor = ?", 100),
+    ]) {
+      expect(sql).toContain("AS realization_flavors");
+    }
+    expect(realizationFlavorsColumn("s")).toContain("r.key = s.key");
+    expect(realizationFlavorsOf("iso,bsi")).toEqual(["iso", "bsi"]);
+    expect(realizationFlavorsOf(null)).toEqual([]);
+    expect(realizationFlavorsOf("")).toEqual([]);
   });
 });

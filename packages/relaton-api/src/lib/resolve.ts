@@ -35,7 +35,7 @@ import {
 } from "../pubid/engine";
 import { PARSE_COUNTERS, PhaseTimings } from "./timing";
 import { getDocument, getDocumentByDocid, getDocumentByLookupKey, type StorageV2Doc } from "./storage2";
-import { multiRealizationFlavorsByKey, isResellerRealization } from "./realizations";
+import { multiRealizationFlavorsByKey, isResellerRealization, realizationFlavorsColumn } from "./realizations";
 // The pubid-scheme slug resolver: the flavor-type registrations (worker-safe
 // set) and the fs-free pubid-urn module. Deep import: the package root drags
 // the corpus loader, which statically imports node:fs.
@@ -54,6 +54,8 @@ export interface ResolveRow {
   docid: string | null;
   title: string | null;
   year: number | null;
+  /** The stored realization flavours, when the query carried them (#359). */
+  realization_flavors?: string | null;
 }
 
 type Row = ResolveRow;
@@ -162,7 +164,14 @@ export async function identifierCandidateRows(
   db: D1Database,
   q: string,
   timings?: PhaseTimings,
+  opts: { realizations?: boolean } = {},
 ): Promise<{ row: ResolveRow; tier: ResolveTier }[]> {
+  // /v3/search reads the stored realization flavours in the same statement as
+  // the row (relaton-api-js#359): the lane is folded into its first wave.
+  const cols = opts.realizations ? `${COLS}, ${realizationFlavorsColumn("documents_search")}` : COLS;
+  const aliasCols = opts.realizations
+    ? `s.key, s.flavor, s.docid, s.title, s.year, ${realizationFlavorsColumn("s")}`
+    : "s.key, s.flavor, s.docid, s.title, s.year";
   const norm = normKey(q);
   const noHyphen = norm.replace(/-/g, "");
   const slugRender = parseSlugRender(q);
@@ -174,7 +183,7 @@ export async function identifierCandidateRows(
     stmts.push(stmt);
   };
 
-  push("exact", db.prepare(`SELECT ${COLS} FROM documents_search WHERE key = ?1`).bind(q));
+  push("exact", db.prepare(`SELECT ${cols} FROM documents_search WHERE key = ?1`).bind(q));
   // A normalized lookup key can name more than one record: a reseller
   // (BSI) prints the publisher's designation in its own spacing, so
   // "ASTM D4175 - 20a" and "ASTM D4175-20A" share the lookup key. Every
@@ -183,7 +192,7 @@ export async function identifierCandidateRows(
   push(
     "lookup",
     db.prepare(
-      `SELECT s.key, s.flavor, s.docid, s.title, s.year
+      `SELECT ${aliasCols}
        FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
        WHERE k.key = ?1 ORDER BY s.key LIMIT ${LOOKUP_ROWS}`,
     ).bind(norm),
@@ -192,7 +201,7 @@ export async function identifierCandidateRows(
     push(
       "lookup",
       db.prepare(
-        `SELECT s.key, s.flavor, s.docid, s.title, s.year
+        `SELECT ${aliasCols}
          FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
          WHERE k.key = ?1 ORDER BY s.key LIMIT ${LOOKUP_ROWS}`,
       ).bind(noHyphen),
@@ -201,11 +210,11 @@ export async function identifierCandidateRows(
   if (slugRender) {
     const slugNorm = normKey(slugRender);
     const slugNoHyphen = slugNorm.replace(/-/g, "");
-    push("slug", db.prepare(`SELECT ${COLS} FROM documents_search WHERE key = ?1`).bind(slugRender));
+    push("slug", db.prepare(`SELECT ${cols} FROM documents_search WHERE key = ?1`).bind(slugRender));
     push(
       "slug",
       db.prepare(
-        `SELECT s.key, s.flavor, s.docid, s.title, s.year
+        `SELECT ${aliasCols}
          FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
          WHERE k.key = ?1 ORDER BY s.key LIMIT 1`,
       ).bind(slugNorm),
@@ -214,7 +223,7 @@ export async function identifierCandidateRows(
       push(
         "slug",
         db.prepare(
-          `SELECT s.key, s.flavor, s.docid, s.title, s.year
+          `SELECT ${aliasCols}
            FROM doc_keys AS k JOIN documents_search AS s ON s.key = k.document
            WHERE k.key = ?1 ORDER BY s.key LIMIT 1`,
         ).bind(slugNoHyphen),
@@ -223,7 +232,7 @@ export async function identifierCandidateRows(
     push(
       "slug",
       db.prepare(
-        `SELECT s.key, s.flavor, s.docid, s.title, s.year
+        `SELECT ${aliasCols}
          FROM identifiers AS i JOIN documents_search AS s ON s.key = i.document
          WHERE i.raw = ?1 ORDER BY i.is_primary DESC, s.key DESC LIMIT 1`,
       ).bind(slugRender),
@@ -232,7 +241,7 @@ export async function identifierCandidateRows(
   push(
     "docid",
     db.prepare(
-      `SELECT s.key, s.flavor, s.docid, s.title, s.year
+      `SELECT ${aliasCols}
        FROM identifiers AS i JOIN documents_search AS s ON s.key = i.document
        WHERE i.raw = ?1 ORDER BY i.is_primary DESC, s.key DESC LIMIT 1`,
     ).bind(q),

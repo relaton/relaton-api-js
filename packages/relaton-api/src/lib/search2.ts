@@ -8,7 +8,7 @@ import { lanesFor, placeholders, type LaneProbe } from "../pubid/lanes.ts";
 import { fuseLanes, LANE_CANDIDATES, RANK_CONTRACT, type RankedLanes } from "./rank";
 export { LANE_CANDIDATES };
 import { identifierCandidateRows } from "./resolve";
-import { multiRealizationFlavorsByKey } from "./realizations";
+import { pageRealizationFlavorsByKey, realizationFlavorsColumn } from "./realizations";
 import { availabilityCounts, availabilityOf, availabilityWhere, type Availability } from "./availability";
 import { ftsPhrase, ftsTokenExpression } from "./collection_search";
 import { supplementRows } from "./supplement_match";
@@ -213,18 +213,27 @@ export async function hybridSearch(
  * other-language title (#369).
  */
 export function keywordLaneSql(filterSql: string, depth: number): string {
+  // The stored realization flavours ride the same statement (relaton-api-js#359):
+  // a correlated scalar subquery, applied to the ranked top `depth` rows only
+  // (the filtered form wraps the ranking so the subquery never runs for the
+  // LANE_CANDIDATES candidates).
   return filterSql
-    ? `SELECT key, flavor, docid, title, year, doctype, status, hl_other
+    ? `SELECT top.key, top.flavor, top.docid, top.title, top.year, top.doctype, top.status, top.hl_other,
+              (SELECT GROUP_CONCAT(r.flavor) FROM document_realizations r WHERE r.key = top.key) AS realization_flavors
        FROM (
-         SELECT s0.key AS key, s0.flavor AS flavor, s0.docid AS docid, s0.title AS title,
-                s0.year AS year, s0.doctype AS doctype, s0.status AS status,
-                bm25(documents_search_fts) AS score,
-                snippet(documents_search_fts, 3, '<mark>', '</mark>', '…', 12) AS hl_other
-         FROM documents_search_fts JOIN documents_search s0 ON s0.rowid = documents_search_fts.rowid
-         WHERE documents_search_fts MATCH ?${filterSql}
-         LIMIT ${LANE_CANDIDATES}
-       ) ORDER BY score LIMIT ${depth}`
-    : `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status, f.hl_other
+         SELECT key, flavor, docid, title, year, doctype, status, hl_other, score
+         FROM (
+           SELECT s0.key AS key, s0.flavor AS flavor, s0.docid AS docid, s0.title AS title,
+                  s0.year AS year, s0.doctype AS doctype, s0.status AS status,
+                  bm25(documents_search_fts) AS score,
+                  snippet(documents_search_fts, 3, '<mark>', '</mark>', '…', 12) AS hl_other
+           FROM documents_search_fts JOIN documents_search s0 ON s0.rowid = documents_search_fts.rowid
+           WHERE documents_search_fts MATCH ?${filterSql}
+           LIMIT ${LANE_CANDIDATES}
+         ) ORDER BY score LIMIT ${depth}
+       ) top`
+    : `SELECT s.key, s.flavor, s.docid, s.title, s.year, s.doctype, s.status, f.hl_other,
+              ${realizationFlavorsColumn("s")}
        FROM (
          SELECT rid, score, hl_other FROM (
            SELECT rowid AS rid, bm25(documents_search_fts) AS score,
@@ -249,7 +258,8 @@ export function keywordLaneSql(filterSql: string, depth: number): string {
  */
 export function trigramLaneSql(filterSql: string, depth: number): string {
   return filterSql
-    ? `SELECT key, flavor, docid, title, year, hl_docid, hl_title
+    ? `SELECT top.key, top.flavor, top.docid, top.title, top.year, top.hl_docid, top.hl_title,
+              (SELECT GROUP_CONCAT(r.flavor) FROM document_realizations r WHERE r.key = top.key) AS realization_flavors
        FROM (
          SELECT s0.key AS key, s0.flavor AS flavor, s0.docid AS docid, s0.title AS title, s0.year AS year,
                 snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
@@ -257,8 +267,9 @@ export function trigramLaneSql(filterSql: string, depth: number): string {
          FROM documents_search_trigram JOIN documents_search s0 ON s0.rowid = documents_search_trigram.rowid
          WHERE documents_search_trigram MATCH ?${filterSql}
          LIMIT ${depth}
-       )`
-    : `SELECT s.key, s.flavor, s.docid, s.title, s.year, f.hl_docid, f.hl_title
+       ) top`
+    : `SELECT s.key, s.flavor, s.docid, s.title, s.year, f.hl_docid, f.hl_title,
+              ${realizationFlavorsColumn("s")}
        FROM (
          SELECT rowid AS rid,
                 snippet(documents_search_trigram, 0, '<mark>', '</mark>', '…', 12) AS hl_docid,
@@ -327,6 +338,9 @@ interface HydratedRow {
   docid: string | null;
   title: string | null;
   year: number | null;
+  /** GROUP_CONCAT of the stored realization flavours; absent when the row's
+   * query did not carry the column (relaton-api-js#359). */
+  realization_flavors?: string | null;
 }
 
 // D1 caps a statement at 100 bound parameters.
@@ -419,7 +433,7 @@ export async function rankedSearch(
   }
 
   const [idRows, batchRes, semantic] = await Promise.all([
-    identifierCandidateRows(db, q, timings),
+    identifierCandidateRows(db, q, timings, { realizations: true }),
     db.batch(batchStmts),
     (async (): Promise<string[]> => {
       if (!env || p.semantic !== true) return [];
@@ -450,7 +464,10 @@ export async function rankedSearch(
     for (const r of (batchRes[triIdx]?.results ?? []) as TriRow[]) {
       trigram.push(r.key);
       if (!rows.has(r.key)) {
-        rows.set(r.key, { key: r.key, flavor: r.flavor, docid: r.docid, title: r.title, year: r.year });
+        rows.set(r.key, {
+          key: r.key, flavor: r.flavor, docid: r.docid, title: r.title, year: r.year,
+          realization_flavors: r.realization_flavors ?? null,
+        });
       }
       const highlight = [r.hl_docid, r.hl_title].find((h) => h?.includes("<mark>"));
       if (highlight && !highlights.has(r.key)) highlights.set(r.key, highlight);
@@ -485,7 +502,7 @@ export async function rankedSearch(
       const chunk = uniqueHydrate.slice(i, i + HYDRATE_CHUNK);
       hydrateStmts.push(
         db.prepare(
-          `SELECT key, flavor, docid, title, year FROM documents_search
+          `SELECT key, flavor, docid, title, year, ${realizationFlavorsColumn("documents_search")} FROM documents_search
            WHERE key IN (${chunk.map(() => "?").join(", ")})${hydrateFilter.sql}`,
         ).bind(...chunk, ...hydrateFilter.bind),
       );
@@ -510,11 +527,14 @@ export async function rankedSearch(
   );
 
   const pageHits = fused.slice(p.offset, p.offset + p.limit);
-  const realizationsByKey = await multiRealizationFlavorsByKey(
-    db,
-    pageHits.map((h) => ({ key: h.key, flavor: rows.get(h.key)!.flavor })),
-    timings,
-  );
+  // The stored realization flavours came with the lane rows (relaton-api-js#359):
+  // only co-published Work keys need the sibling lookup, so most pages add no
+  // D1 round trip after the lane batch.
+  const pageKeys = pageHits.map((h) => ({ key: h.key, flavor: rows.get(h.key)!.flavor }));
+  const prefetched = new Map(pageHits.map((h) => [h.key, rows.get(h.key)!.realization_flavors]));
+  const realizationsByKey = await (timings
+    ? timings.measure("realizations", () => pageRealizationFlavorsByKey(db, pageKeys, prefetched, timings))
+    : pageRealizationFlavorsByKey(db, pageKeys, prefetched));
   const items = pageHits.map((h): RankedHit => {
     const row = rows.get(h.key)!;
     const hit: RankedHit = {
